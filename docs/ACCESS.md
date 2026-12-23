@@ -1,0 +1,73 @@
+# Protection, sign-in page and status page
+
+## Blocking scanners
+
+**Protection** turns away programs that look for weak spots. HAProxy closes
+their connection at the entrance, so services never see them. Blocking and
+unblocking act at once and do not reload HAProxy.
+
+A client is blocked automatically when, within ten minutes, it
+
+- asked for three different things only an attacker wants (`/.env`,
+  `/wp-login.php`, `/.git/config` and similar) and most of its requests were
+  refused, or
+- was refused on 25 different pages, at least 80% of all it asked for, or
+- received 60 answers with code 401, at least 90% of all.
+
+The first block lasts an hour, the second a day, later ones a week. An IPv6
+client is blocked together with its /64 network.
+
+Never blocked automatically: private addresses, the networks listed under
+**Never block**, and addresses from which somebody signed in to this manager or
+to the sign-in page during the last 30 days.
+
+To block by hand, open a request on the **Requests** page, or type the address
+into the search (`Ctrl K`). Blocks survive a reload and a restart: the manager
+fills the table again.
+
+Protection starts working after the first **Apply**. It counts connections by
+their source address, so behind another proxy or a CDN everybody looks like one
+client: add the addresses of that proxy to **Never block**.
+
+## One sign-in for all services
+
+Visitors sign in once and open every service you allowed them. The services
+themselves need no changes.
+
+1. Point a name such as `login.example.com` at this server. It needs a
+   certificate, like any site.
+2. Enter it in **People, Public pages** and add people.
+3. Switch **Only after signing in** on for a service and tick who may open it.
+4. Apply the changes.
+
+How it works: after a correct password the page issues a pass, a cookie signed
+with an RSA key and valid for up to 30 days inside the chosen domain. HAProxy
+verifies the signature and the list of allowed people by itself on every
+request; the manager is asked only when somebody signs in. If the manager
+stops, people who are already in keep working.
+
+- All protected services must be inside one domain, for example
+  `photos.example.com` and `wiki.example.com` inside `example.com`.
+- Signing out, deleting a person, changing their password or pressing
+  **Sign out** next to their name cancels passes at once.
+- Taking a service away from a person is a configuration change, so it works
+  after **Apply**.
+- Applications receive the user name in the `Remote-User` header. HAProxy
+  removes this header when a visitor sends it. Trust it only if the application
+  cannot be reached past HAProxy.
+- Phone applications and webhooks cannot use a sign-in page. List their paths
+  under **Open without signing in**, and let the application protect them itself.
+- Wrong passwords are counted per address and lock it for a while, as on the
+  manager's own login page.
+
+The signing key is kept in `data/portal/`. It is part of encrypted copies.
+
+## Status page
+
+Give the page a name such as `status.example.com` in **People, Public pages**
+and tick the services to show in the last column of the table. Everybody can
+open it without signing in. It shows the names for people, the current state
+and availability by day, and never addresses, servers or figures.
+
+Both pages are served by the manager on `127.0.0.1:8405` and published by
+HAProxy. If the whole server is down, so is the status page.

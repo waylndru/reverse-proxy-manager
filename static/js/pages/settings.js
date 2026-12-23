@@ -1,8 +1,10 @@
 import { html, useState, useEffect, Lamp, Action, Button, Field, Text, Num, Area, Switch, Select, Segmented, Note, useLoad, confirmAction } from '../ui.js';
 import { t, tn, store, update, api, attempt, refresh, language, dateTime, duration, number, bytes, toast } from '../core.js';
 import { setTheme, signOut } from '../app.js';
+import { Copies } from './copies.js';
+import { SecondFactor } from './second-factor.js';
 
-const SECTIONS = [['haproxy', 'HAProxy'], ['notifications', 'Notifications'], ['import', 'Import'], ['account', 'Account'], ['look', 'Appearance']];
+const SECTIONS = [['haproxy', 'HAProxy'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import'], ['account', 'Account'], ['look', 'Appearance']];
 
 function Haproxy() {
   const settings = useLoad(() => api('/settings'), []);
@@ -43,13 +45,15 @@ function Haproxy() {
 function Notifications() {
   const { data } = useLoad(() => api('/notifications'), []);
   const [form, setForm] = useState(null);
-  useEffect(() => { if (data) setForm({ telegram_token: '', telegram_chat: data.telegram_chat, webhook: data.webhook, set: data.telegram_token_set }); }, [data]);
+  useEffect(() => { if (data) setForm({ telegram_token: '', telegram_chat: data.telegram_chat, webhook: data.webhook, bot: data.bot, weekly: data.weekly, set: data.telegram_token_set }); }, [data]);
   if (!form) return null;
-  const save = () => api('/notifications', 'PUT', { telegram_chat: form.telegram_chat, webhook: form.webhook, language, ...(form.telegram_token ? { telegram_token: form.telegram_token } : !form.set ? { telegram_token: '' } : {}) });
-  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await attempt(save, t('Saved')); }}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server stops or returns, when HAProxy itself stops, when a certificate is about to expire and when a change is undone.')}</p>
+  const save = () => api('/notifications', 'PUT', { telegram_chat: form.telegram_chat, webhook: form.webhook, bot: form.bot, weekly: form.weekly, language, ...(form.telegram_token ? { telegram_token: form.telegram_token } : !form.set ? { telegram_token: '' } : {}) });
+  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await attempt(save, t('Saved')); }}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when HAProxy itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
     <div class="form-grid"><${Field} label=${t('Telegram bot token')} hint=${t('Create a bot with @BotFather')}><${Text} type="password" autocomplete="off" placeholder=${form.set ? t('Token is set') : '123456:ABC…'} value=${form.telegram_token} onInput=${telegram_token => setForm({ ...form, telegram_token })} /><//>
       <${Field} label=${t('Telegram chat ID')}><${Text} class="mono" value=${form.telegram_chat} onInput=${telegram_chat => setForm({ ...form, telegram_chat })} /><//></div>
     ${form.set && html`<${Switch} checked=${false} onChange=${() => setForm({ ...form, set: false, telegram_token: '' })} label=${t('Forget the saved token')} />`}
+    <${Switch} checked=${form.bot} onChange=${bot => setForm({ ...form, bot })} label=${t('Let the bot take commands')} hint=${t('Only from the chat above: state of the services, closing one for maintenance, blocked clients, keeping or undoing a new configuration.')} />
+    <${Switch} checked=${form.weekly} onChange=${weekly => setForm({ ...form, weekly })} label=${t('Tell about the past week on Mondays')} />
     <${Field} label=${t('Webhook')} hint=${t('Every event is sent here as JSON')}><${Text} class="mono" value=${form.webhook} onInput=${webhook => setForm({ ...form, webhook })} placeholder="https://" /><//>
     <footer class="form-foot"><${Action} onClick=${async () => { if (await attempt(save)) await attempt(() => api('/notifications/test', 'POST'), t('Test message sent')); }}>${t('Save and send a test')}<//><button class="button primary" type="submit">${t('Save')}</button></footer></form>`;
 }
@@ -85,6 +89,7 @@ function Account() {
     <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await changePassword(); }}><h2>${t('Password')}</h2><div class="form-grid"><${Field} label=${t('Current password')}><${Text} type="password" autocomplete="current-password" value=${form.current_password} onInput=${current_password => setForm({ ...form, current_password })} required /><//>
       <${Field} label=${t('New password')} hint=${t('From 10 characters, with upper and lower case letters, a digit and a symbol')}><${Text} type="password" autocomplete="new-password" minlength="10" value=${form.new_password} onInput=${new_password => setForm({ ...form, new_password })} required /><//></div>
       <${Switch} checked=${form.revoke_other_sessions} onChange=${revoke_other_sessions => setForm({ ...form, revoke_other_sessions })} label=${t('Sign out on other devices')} /><footer class="form-foot"><button class="button primary" type="submit">${t('Change password')}</button></footer></form>
+    <${SecondFactor} />
     <section class="plate"><h2>${t('Where you are signed in')}</h2><table class="table"><tbody>${(sessions.data || []).map(item => html`<tr key=${item.id}><td><b>${item.ip_address}</b><span class="cell-sub">${item.user_agent}</span></td><td>${item.current ? t('this device') : dateTime(item.last_seen_at)}</td>
       <td class="actions">${!item.current && html`<${Action} onClick=${async () => { await attempt(() => api(`/account/sessions/${item.id}`, 'DELETE')); sessions.reload(); }}>${t('Sign out')}<//>`}</td></tr>`)}</tbody></table></section>`;
 }
@@ -97,6 +102,6 @@ function Look() {
 
 export function Settings({ target }) {
   const current = SECTIONS.some(([id]) => id === target) ? target : 'haproxy';
-  const Part = { haproxy: Haproxy, notifications: Notifications, import: Import, account: Account, look: Look }[current];
-  return html`<header class="page-head"><h1>${t('Settings')}</h1></header><div class="split settings"><aside><ul class="picker plain">${SECTIONS.map(([id, name]) => html`<li key=${id}><a href="#/settings/${id}" aria-current=${id === current ? 'true' : undefined}><b>${t(name)}</b></a></li>`)}</ul></aside><div class="split-main stack"><${Part} /></div></div>`;
+  const Part = { haproxy: Haproxy, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look }[current];
+  return html`<header class="page-head"><h1>${t('Settings')}</h1></header><nav class="tabs" aria-label=${t('Settings')}>${SECTIONS.map(([id, name]) => html`<a key=${id} href="#/settings/${id}" aria-current=${id === current ? 'page' : undefined}>${t(name)}</a>`)}</nav><div class="stack narrow"><${Part} /></div>`;
 }

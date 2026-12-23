@@ -5,6 +5,7 @@ import html
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import subprocess
@@ -96,8 +97,20 @@ def identify(address: str, port: int) -> dict | None:
     return None
 
 
-def _run(network: ipaddress.IPv4Network, known: dict[tuple[str, int], str]) -> None:
-    targets = [(str(host), port) for host in network.hosts() for port in PORTS]
+def _is_own(address: str) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((address, 0))
+        except OSError:
+            return False
+    return True
+
+
+def _run(network: ipaddress.IPv4Network, known: dict[tuple[str, int], str], own_ports: set[int]) -> None:
+    hosts = [str(host) for host in network.hosts()]
+    own = {host for host in hosts if _is_own(host)}
+    # HAProxy and the manager themselves are not applications to publish.
+    targets = [(host, port) for host in hosts for port in PORTS if host not in own or port not in own_ports]
     state["total"] = len(targets)
     try:
         # One port after another would knock a single device too hard, so mix the hosts.
@@ -123,9 +136,12 @@ def start(db: Session, value: str) -> dict:
     known = {
         (server.address, server.port): server.backend.name for server in db.query(models.Server)
     }
+    own_ports = {port for (port,) in db.query(models.Frontend.bind_port).filter_by(enabled=True)}
+    stats = db.query(models.GlobalConfig).filter_by(key="stats_port").first()
+    own_ports |= {int(os.environ.get("PORT", "8888")), int(stats.value) if stats else 8404}
     with _lock:
         if state["running"]:
             raise ValueError("A search is already running")
         state.update(running=True, network=str(network), done=0, total=0, found=[], finished=None)
-    threading.Thread(target=_run, args=(network, known), name="discovery", daemon=True).start()
+    threading.Thread(target=_run, args=(network, known, own_ports), name="discovery", daemon=True).start()
     return state

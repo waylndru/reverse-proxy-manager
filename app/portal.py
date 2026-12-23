@@ -41,7 +41,7 @@ TEXT = {
         "hello": "Hello, {name}", "services": "Your services",
         "nothing": "No service is open to you yet. Ask the owner of this server.",
         "loop": "The service did not accept your sign-in. Open it again or sign out and back in.",
-        "status": "Service status", "all_good": "Everything works", "some_bad": "Not everything works",
+        "status": "Service status", "all_good": "Everything works", "some_bad": "Not everything works", "some_paused": "Maintenance is under way",
         "ok": "works", "bad": "does not work", "paused": "closed for maintenance", "unknown": "not checked yet",
         "days": "{n} days ago", "today": "today", "no_data": "no data",
         "empty": "No services are shown here yet.", "updated": "Updated at {time}",
@@ -53,7 +53,7 @@ TEXT = {
         "hello": "Здравствуйте, {name}", "services": "Ваши сервисы",
         "nothing": "Вам пока не открыт ни один сервис. Обратитесь к владельцу сервера.",
         "loop": "Сервис не принял ваш вход. Откройте его ещё раз или выйдите и войдите заново.",
-        "status": "Состояние сервисов", "all_good": "Всё работает", "some_bad": "Работает не всё",
+        "status": "Состояние сервисов", "all_good": "Всё работает", "some_bad": "Работает не всё", "some_paused": "Идёт обслуживание",
         "ok": "работает", "bad": "не работает", "paused": "закрыт на обслуживание", "unknown": "ещё не проверялся",
         "days": "{n} дней назад", "today": "сегодня", "no_data": "нет данных",
         "empty": "Здесь пока нет ни одного сервиса.", "updated": "Обновлено в {time}",
@@ -77,7 +77,8 @@ def _page(language: str, title: str, body: str, status: int = 200, head: str = "
     )
     return HTMLResponse(page, status, headers={
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-        "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+        # "no-referrer" would turn the Origin of our own forms into "null".
+        "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
         "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; "
         "font-src 'self'; form-action 'self' https:; base-uri 'none'; frame-ancestors 'none'",
     })
@@ -308,6 +309,8 @@ def _status_page(db, language: str, text: dict) -> Response:
     for row in rows:
         known = [value for value in row["days"] if value is not None]
         share = f"{sum(known) / len(known) * 100:.2f}".rstrip("0").rstrip(".") + "%" if known else "–"
+        if language == "ru":
+            share = share.replace(".", ",")
         bars = "".join(
             f'<i class="{"none" if value is None else "ok" if value >= 0.995 else "warn" if value >= 0.95 else "bad"}"'
             f' title="{text["no_data"] if value is None else f"{value * 100:.1f}%"}"></i>'
@@ -318,11 +321,13 @@ def _status_page(db, language: str, text: dict) -> Response:
             f'<div class="bars">{bars}</div><small><span>{text["days"].format(n=len(row["days"]))}</span>'
             f'<span>{share}</span><span>{text["today"]}</span></small></li>'
         )
-    title = text["some_bad" if bad else "all_good"] if rows else text["status"]
+    paused = any(row["state"] == "paused" for row in rows)
+    tone, words = ("bad", "some_bad") if bad else ("paused", "some_paused") if paused else ("ok", "all_good")
+    title = text[words] if rows else text["status"]
     body = f'<ul class="states">{items}</ul>' if rows else f'<p>{text["empty"]}</p>'
     stamp = time.strftime("%H:%M")
     return _page(language, text["status"], (
-        f'<main class="status {"bad" if bad else "ok"}"><h1>{title}</h1>{body}'
+        f'<main class="status {tone}"><h1>{title}</h1>{body}'
         f'<footer>{text["updated"].format(time=stamp)}</footer></main>'
     ), head='<meta http-equiv="refresh" content="60">')
 

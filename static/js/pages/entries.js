@@ -1,6 +1,7 @@
 import { html, useState, useEffect, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Empty, Note, Dialog, confirmAction } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, find, number, speed, byPriority } from '../core.js';
+import { t, tn, store, api, attempt, refresh, find, number, speed, byPriority, lineStyle, titleOf } from '../core.js';
 import { History } from './overview.js';
+import { kindOf } from '../map.js';
 
 const blank = () => ({
   name: '', bind_address: '*', bind_port: 443, mode: 'http', ssl_enabled: true, ssl_cert_id: null, ssl_crt_list: false, ssl_certificate_set_id: null,
@@ -11,22 +12,21 @@ const payload = value => ({
   ...value, ssl_cert_id: value.ssl_crt_list ? null : value.ssl_cert_id, default_backend_id: value.default_backend_id ? Number(value.default_backend_id) : null,
   routing_rules: value.routing_rules.map((rule, index) => ({ ...rule, backend_id: Number(rule.backend_id), match_host: rule.rule_type.startsWith('path') ? rule.match_host || '' : '', priority: index * 10 })),
 });
-const kind = frontend => (frontend.mode === 'tcp' ? 'TCP' : frontend.ssl_enabled ? 'HTTPS' : 'HTTP');
 
 function Rules({ value, change }) {
   const [dragged, setDragged] = useState(null);
   const rules = value.routing_rules;
-  const services = store.backends.filter(backend => backend.mode === value.mode).map(backend => [backend.id, backend.name]);
+  const services = store.backends.filter(backend => backend.mode === value.mode).map(backend => [backend.id, titleOf(backend)]);
   const set = (index, patch) => change({ routing_rules: rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
   const move = (from, to) => { if (to < 0 || to >= rules.length) return; const next = [...rules]; next.splice(to, 0, ...next.splice(from, 1)); change({ routing_rules: next }); };
   const kinds = value.mode === 'tcp' ? [['sni', t('Host name (SNI)')]] : [['host', t('Host name')], ['path_prefix', t('Path begins with')], ['path', t('Exact path')]];
   return html`<fieldset><legend>${t('Where to send visitors')}</legend><p class="field-hint">${t('Rules are read from top to bottom, the first match wins.')}</p>
-    <ol class="rules">${rules.map((rule, index) => html`<li key=${index} class=${dragged === index ? 'dragged' : ''} onDragOver=${event => { if (dragged != null) { event.preventDefault(); if (dragged !== index) { move(dragged, index); setDragged(index); } } }}>
+    <ol class="rules">${rules.map((rule, index) => html`<li key=${index} class=${dragged === index ? 'dragged' : ''} style=${lineStyle(find(store.backends, rule.backend_id))} onDragOver=${event => { if (dragged != null) { event.preventDefault(); if (dragged !== index) { move(dragged, index); setDragged(index); } } }}>
       <span class="grip" draggable="true" onDragStart=${event => { event.dataTransfer.effectAllowed = 'move'; setDragged(index); }} onDragEnd=${() => setDragged(null)} aria-hidden="true">⠿</span>
       <${Select} aria-label=${t('Kind of rule')} value=${rule.rule_type} onChange=${rule_type => set(index, { rule_type })} options=${kinds} />
       <span class="rule-value">${rule.rule_type.startsWith('path') && html`<${Text} class="mono" aria-label=${t('Host name')} placeholder=${t('any host')} value=${rule.match_host} onInput=${match_host => set(index, { match_host })} />`}
         <${Text} class="mono" aria-label=${t('Value')} value=${rule.match_value} onInput=${match_value => set(index, { match_value })} placeholder=${rule.rule_type.startsWith('path') ? '/api' : 'app.example.com'} required /></span>
-      <${Select} aria-label=${t('Service')} value=${rule.backend_id} onChange=${backend_id => set(index, { backend_id })} options=${services} />
+      <i class="rule-line"></i><${Select} aria-label=${t('Service')} value=${rule.backend_id} onChange=${backend_id => set(index, { backend_id })} options=${services} />
       <span class="rule-buttons"><button type="button" class="icon-button" aria-label=${t('Move up')} disabled=${!index} onClick=${() => move(index, index - 1)}><${Icon} name="up" /></button>
       <button type="button" class="icon-button" aria-label=${t('Move down')} disabled=${index === rules.length - 1} onClick=${() => move(index, index + 1)}><${Icon} name="down" /></button>
       <button type="button" class="icon-button" aria-label=${t('Remove')} onClick=${() => change({ routing_rules: rules.filter((_, position) => position !== index) })}><${Icon} name="trash" /></button></span></li>`)}</ol>
@@ -105,20 +105,24 @@ function Editor({ frontend }) {
   const remove = async () => { if (await confirmAction({ title: t('Delete {name}?', { name: frontend.name }), text: t('HAProxy keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/frontends/${frontend.id}`, 'DELETE'), t('Deleted'))) { location.hash = '#/entries'; await refresh(); } };
   const clone = async () => { const copy = await attempt(() => api(`/frontends/${frontend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/entries/${copy.id}`; } };
   const stats = frontend && (store.live?.proxies[`hpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
-  return html`<article class="detail"><header class="detail-head"><div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p class="muted">${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div>
+  return html`<header class="page-head"><div class="gate-title">${frontend && html`<span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>`}<div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p>${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div></div>
       ${frontend && html`<div class="actions"><${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div>`}</header>
-    <form onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
+    <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
-    ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<${Passthrough} frontend=${frontend} />`}
-    ${frontend && html`<${History} metrics=${['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}</article>`;
+    ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
+    ${frontend && html`<${History} metrics=${['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
 }
 
 export function Entries({ target }) {
   const list = [...store.frontends].sort((a, b) => a.bind_port - b.bind_port);
-  const selected = target && target !== 'new' ? find(list, target) : null;
-  return html`<div class="split ${target ? 'has-target' : ''}"><aside><div class="aside-head"><a class="button primary" href="#/entries/new"><${Icon} name="plus" />${t('New entry point')}</a></div>
-      <ul class="picker">${list.map(frontend => html`<li key=${frontend.id}><a href="#/entries/${frontend.id}" aria-current=${selected?.id === frontend.id ? 'true' : undefined}>
-        <strong class="port-chip ${frontend.enabled ? '' : 'off'}">${frontend.bind_port}</strong><span><b>${frontend.name}</b><small>${frontend.enabled ? kind(frontend) : t('Switched off')}</small></span></a></li>`)}</ul></aside>
-    <div class="split-main"><a class="back" href="#/entries">${t('All entry points')}</a>${target === 'new' ? html`<${Editor} key="new" />` : selected ? html`<${Editor} key=${selected.id} frontend=${selected} />`
-      : html`<${Empty} title=${t('Entry points')}><p>${t('An entry point is a port visitors connect to. Its rules decide which service answers.')}</p><//>`}</div></div>`;
+  const back = html`<a class="back" href="#/entries">${t('All entry points')}</a>`;
+  if (target === 'new') return html`${back}<${Editor} key="new" />`;
+  const selected = target && find(list, target);
+  if (selected) return html`${back}<${Editor} key=${selected.id} frontend=${selected} />`;
+  const leads = frontend => [...new Set([...byPriority(frontend.routing_rules).map(rule => rule.backend_id), frontend.default_backend_id].filter(Boolean))].map(id => find(store.backends, id)).filter(Boolean);
+  return html`<header class="page-head"><div><h1>${t('Entry points')}</h1><p>${t('An entry point is a port visitors connect to. Its rules decide which service answers.')}</p></div><a class="button primary" href="#/entries/new"><${Icon} name="plus" />${t('New entry point')}</a></header>
+    ${list.length ? html`<ul class="gates">${list.map(frontend => { const sealed = store.passthrough.filter(route => route.frontend_id === frontend.id); return html`<li key=${frontend.id}><a href="#/entries/${frontend.id}"><span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>
+      <div><b>${frontend.name}</b>${!frontend.enabled ? html`<p class="muted">${t('Switched off')}</p>` : leads(frontend).length || sealed.length ? html`<p class="line-tags">${leads(frontend).map(backend => html`<span class="line-tag" key=${backend.id} style=${lineStyle(backend)}>${titleOf(backend)}</span>`)}${sealed.map(route => html`<span class="line-tag" style=${lineStyle(null)}>${route.name}</span>`)}</p>`
+        : html`<p class="muted">${frontend.http_to_https || /redirect scheme https/.test(frontend.extra_config) ? t('sends everyone to HTTPS') : t('leads nowhere')}</p>`}</div></a></li>`; })}</ul>`
+      : html`<${Empty} title=${t('There are no entry points yet')}><a class="button primary" href="#/entries/new">${t('Create an entry point')}</a><//>`}`;
 }

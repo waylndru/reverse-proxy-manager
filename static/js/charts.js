@@ -50,7 +50,7 @@ export function LineChart({ times, series, format, height = 220, label }) {
   const y = value => top + (1 - value / limit) * (height - top - bottom);
   const span = times[last] - times[0];
   const stamp = seconds => new Date(seconds * 1000).toLocaleString(language, span > 2 * 86400
-    ? { day: 'numeric', month: 'short' } : { hour: '2-digit', minute: '2-digit' });
+    ? { day: 'numeric', month: 'short' } : { hourCycle: 'h23', hour: '2-digit', minute: '2-digit' });
   const marks = Math.max(2, Math.min(7, Math.floor(width / 120)));
   const empty = series.every(item => item.values.every(value => value == null));
   const move = event => {
@@ -77,7 +77,7 @@ export function LineChart({ times, series, format, height = 220, label }) {
     </svg>
     ${empty && html`<p class="chart-empty">${t('No observations for this period yet')}</p>`}
     ${hover != null && !empty && html`<div class="tooltip" style=${{ left: `${Math.min(Math.max(x(hover), 90), width - 90)}px` }}>
-      <span>${new Date(times[hover] * 1000).toLocaleString(language, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+      <span>${new Date(times[hover] * 1000).toLocaleString(language, { day: 'numeric', month: 'short', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' })}</span>
       ${series.map(item => html`<b>${series.length > 1 ? `${item.name}: ` : ''}${item.values[hover] == null ? t('no data') : format(item.values[hover])}</b>`)}</div>`}
   </div>`;
 }

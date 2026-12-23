@@ -51,8 +51,8 @@ export function duration(seconds) {
 }
 const toDate = value => (typeof value === 'number' ? new Date(value * 1000)
   : new Date(/Z|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`));
-export const clock = value => toDate(value).toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-export const dateTime = value => (value ? toDate(value).toLocaleString(language, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–');
+export const clock = value => toDate(value).toLocaleTimeString(language, { hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+export const dateTime = value => (value ? toDate(value).toLocaleString(language, { day: 'numeric', month: 'short', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }) : '–');
 export const dateOnly = value => (value ? toDate(value).toLocaleDateString(language, { day: 'numeric', month: 'long', year: 'numeric' }) : '–');
 export const daysUntil = value => (value ? Math.floor((toDate(value) - Date.now()) / 86400000) : null);
 
@@ -188,6 +188,8 @@ export function connect(requests = streamRequests) {
     update({ events: [item, ...store.events] });
     if (item.kind === 'server_down') toast(t('{name} stopped answering', { name: item.subject }), 'bad');
     if (item.kind === 'server_up') toast(t('{name} answers again', { name: item.subject }));
+    if (item.kind === 'site_down') toast(t('{name} does not open', { name: item.subject }), 'bad');
+    if (item.kind === 'site_up') toast(t('{name} opens again', { name: item.subject }));
     refreshReview().catch(() => {});
   });
 }
@@ -201,18 +203,40 @@ export const find = (list, id) => list.find(item => item.id === Number(id));
 export const byPriority = rules => [...rules].sort((a, b) => a.priority - b.priority || a.id - b.id);
 export const ruleLabel = rule => (rule.rule_type.startsWith('path') ? `${rule.match_host || ''}${rule.match_value}` : rule.match_value);
 
-/** Condition of a service: down, partial, maintenance, up, unknown or off. */
+const LINES = 12;
+/** Every service keeps one of twelve line colours; the public pages use the same rule. */
+export function lineNumbers(backends) {
+  const taken = new Map();
+  const used = new Set();
+  for (const { id } of [...backends].sort((a, b) => a.id - b.id)) {
+    let line = id % LINES;
+    if (used.size < LINES) {
+      while (used.has(line)) line = (line + 1) % LINES;
+      used.add(line);
+    }
+    taken.set(id, line);
+  }
+  return taken;
+}
+export const lineStyle = backend => ({ '--line': backend ? `var(--line-${lineNumbers(store.backends).get(backend.id) ?? 0})` : 'var(--line-sealed)' });
+export const titleOf = backend => backend.title || backend.name;
+
+/** Condition of a service: down, failing, partial, slow, maintenance, up, unknown or off. */
 export function serviceState(backend, live = store.live) {
   if (!backend.enabled) return 'off';
   if (backend.maintenance) return 'maintenance';
   const states = Object.values(live?.proxies[backend.name]?.servers || {}).map(server => server.up);
-  if (!states.length || states.every(up => up === null)) return 'unknown';
-  if (states.every(up => up === false)) return 'down';
-  return states.includes(false) ? 'partial' : 'up';
+  const trouble = live?.trouble?.[backend.name];
+  if (states.length && states.every(up => up === false)) return 'down';
+  if (trouble && trouble.kind !== 'slow') return 'failing';
+  if (states.includes(false)) return 'partial';
+  if (trouble) return 'slow';
+  return !states.length || states.every(up => up === null) ? 'unknown' : 'up';
 }
-export const lampOf = { up: 'ok', down: 'bad', partial: 'warn', maintenance: 'warn', unknown: 'idle', off: 'idle' };
+export const lampOf = { up: 'ok', down: 'bad', failing: 'bad', partial: 'warn', slow: 'warn', maintenance: 'warn', unknown: 'idle', off: 'idle' };
 export const stateName = state => ({
-  up: t('Running'), down: t('Not answering'), partial: t('Partly down'),
+  up: t('Running'), down: t('Not answering'), failing: t('Answers with errors'),
+  partial: t('Lost a server'), slow: t('Slower than usual'),
   maintenance: t('Maintenance'), unknown: t('Not checked'), off: t('Switched off'),
 })[state];
 

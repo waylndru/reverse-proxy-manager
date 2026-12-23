@@ -1,8 +1,10 @@
-import { html, useState, useEffect, Button, Text, Select, Segmented, useLoad, Empty } from '../ui.js';
-import { t, tn, store, api, number, bytes, milliseconds, clock } from '../core.js';
+import { html, useState, useEffect, Button, Action, Text, Select, Segmented, useLoad, Empty } from '../ui.js';
+import { t, tn, store, api, number, bytes, milliseconds, clock, lineStyle, titleOf } from '../core.js';
+import { blockClient } from './guard.js';
 
 const tone = status => (status >= 500 || status <= 0 ? 'bad' : status >= 400 ? 'warn' : status >= 300 ? 'idle' : 'ok');
-const serviceName = name => (name.startsWith('hpm_pt_tls_') ? store.passthrough.find(route => `hpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name);
+const serviceOf = name => store.backends.find(backend => backend.name === name);
+const serviceName = name => (name.startsWith('hpm_pt_tls_') ? store.passthrough.find(route => `hpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name === 'hpm_portal' ? t('Sign-in page') : serviceOf(name) ? titleOf(serviceOf(name)) : name.startsWith('hpm_') || store.frontends.some(item => item.name === name) ? '–' : name);
 const matches = (entry, { q, status, backend }) => (!status || (entry.type === 'http' && (status === '0' ? entry.status <= 0 : String(entry.status)[0] === status[0])))
   && (!backend || entry.be === backend) && (!q || `${entry.ip} ${entry.host}${entry.path} ${entry.method} ${entry.be} ${entry.ua}`.toLowerCase().includes(q.toLowerCase()));
 
@@ -21,22 +23,24 @@ export function Requests({ query }) {
   const older = useLoad(() => api(`/requests?limit=300&q=${encodeURIComponent(filter.q)}&status=${filter.status}&backend=${encodeURIComponent(filter.backend)}`), [filter.q, filter.status, filter.backend]);
   const known = new Set();
   const all = [...(paused || store.requests), ...(older.data || [])].filter(entry => !known.has(entry.id) && known.add(entry.id) && matches(entry, filter));
-  const list = all.sort((a, b) => b.id - a.id).slice(0, 200);
+  const list = all.sort((a, b) => b.id - a.id).slice(0, 120);
   const change = patch => setFilter(value => ({ ...value, ...patch }));
   const data = summary.data;
-  return html`<header class="page-head"><h1>${t('Requests')}</h1><p class="muted">${!data ? '' : data.count >= 4999 ? t('The last {n}, since {time}', { n: number(data.count), time: clock(data.since) }) : tn('{n} request in the last hour|{n} requests in the last hour', data.count)}</p></header>
+  return html`<header class="page-head"><h1>${t('Requests')}</h1><p>${!data ? '' : data.count >= 4999 ? t('The last {n}, since {time}', { n: number(data.count), time: clock(data.since) }) : tn('{n} request in the last hour|{n} requests in the last hour', data.count)}</p></header>
     ${store.live && !store.live.log && html`<div class="note info">${t('Requests appear here once the current configuration is applied to HAProxy.')} <a href="#/changes">${t('Go to changes')}</a></div>`}
     <div class="filters"><${Text} type="search" aria-label=${t('Filter')} placeholder=${t('Address, client IP or program')} value=${filter.q} onInput=${q => change({ q })} />
       <${Segmented} label=${t('Result')} value=${filter.status} onChange=${status => change({ status })} options=${[['', t('All')], ['2xx', '2xx'], ['3xx', '3xx'], ['4xx', '4xx'], ['5xx', '5xx']]} />
-      <${Select} aria-label=${t('Service')} value=${filter.backend} onChange=${backend => change({ backend })} options=${[['', t('All services')], ...store.backends.map(item => [item.name, item.name])]} />
+      <${Select} aria-label=${t('Service')} value=${filter.backend} onChange=${backend => change({ backend })} options=${[['', t('All services')], ...store.backends.map(item => [item.name, titleOf(item)])]} />
       <${Button} icon=${paused ? 'play' : 'pause'} onClick=${() => setPaused(paused ? null : store.requests)}>${paused ? t('Continue') : t('Pause')}<//></div>
     <div class="columns requests-columns"><section class="plate flush log-frame">
       ${list.length ? html`<table class="table log"><thead><tr><th>${t('Time')}</th><th>${t('Code')}</th><th>${t('Address')}</th><th>${t('Service')}</th><th>${t('Client')}</th><th class="num">${t('Time taken')}</th><th class="num">${t('Size')}</th></tr></thead><tbody>
         ${list.map(entry => html`<tr key=${entry.id} class=${open === entry.id ? 'open' : ''} onClick=${() => setOpen(open === entry.id ? null : entry.id)}><td class="mono">${clock(entry.ts)}</td>
           <td><b class="code ${entry.type === 'tcp' ? 'idle' : tone(entry.status)}">${entry.type === 'tcp' ? 'TCP' : entry.status > 0 ? entry.status : '×'}</b></td>
-          <td class="mono wrap">${entry.type === 'tcp' ? t('connection') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}
-            ${open === entry.id && html`<dl class="request-detail"><dt>${t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd><dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd><dt>${t('How it ended')}</dt><dd>${entry.term}</dd></dl>`}</td>
-          <td>${serviceName(entry.be)}</td><td class="mono">${entry.ip}</td><td class="num">${milliseconds(entry.ms)}</td><td class="num">${bytes(entry.bytes)}</td></tr>`)}</tbody></table>`
+          <td class="mono wrap">${entry.type === 'tcp' ? t('connection') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}</td>
+          <td><span class="line-mark" style=${lineStyle(serviceOf(entry.be))}>${serviceName(entry.be)}</span></td><td class="mono">${entry.ip}</td><td class="num">${milliseconds(entry.ms)}</td><td class="num">${bytes(entry.bytes)}</td></tr>
+          ${open === entry.id && html`<tr class="open more"><td colspan="7">${html`<dl class="request-detail"><dt>${t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd><dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd><dt>${t('How it ended')}</dt><dd>${entry.term}</dd></dl>
+              <div class="actions"><${Button} onClick=${() => change({ q: entry.ip })}>${t('Everything from {ip}', { ip: entry.ip })}<//>
+              <${Action} kind="danger" onClick=${() => blockClient(entry.ip, 86400)}>${t('Block for a day')}<//><${Action} kind="danger" onClick=${() => blockClient(entry.ip)}>${t('Block forever')}<//></div>`}</td></tr>`}`)}</tbody></table>`
       : html`<${Empty} title=${t('No requests match')}><p>${t('New ones will appear here by themselves.')}</p><//>`}</section>
     ${data && html`<div class="stack"><section class="plate"><h2>${t('Clients')}</h2><${Bars} rows=${data.clients.slice(0, 7).map(item => ({ name: item.ip, value: item.count }))} onPick=${q => change({ q })} /></section>
       <section class="plate"><h2>${t('Popular pages')}</h2><${Bars} rows=${data.paths.slice(0, 7).map(([name, value]) => ({ name, value }))} onPick=${q => change({ q })} /></section>

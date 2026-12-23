@@ -1,19 +1,22 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
 import { useState, useEffect, useRef, Icon, Lamp, Button, Action, Toasts, ConfirmHost, Text, Field, confirmAction } from './ui.js';
-import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, connect, disconnect, language, addressesOf, ruleLabel, serviceState, lampOf } from './core.js';
+import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, connect, disconnect, language, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
 import { Requests } from './pages/requests.js';
+import { Guard, blockClient } from './pages/guard.js';
+import { People } from './pages/people.js';
 import { Certificates } from './pages/certificates.js';
 import { Changes } from './pages/changes.js';
 import { Trace } from './pages/trace.js';
 import { Settings } from './pages/settings.js';
 
 const PAGES = [
-  ['overview', 'Scheme', Overview], ['services', 'Services', Services], ['entries', 'Entry points', Entries],
-  ['requests', 'Requests', Requests], ['trace', 'Route check', Trace], ['certificates', 'Certificates', Certificates],
+  ['overview', 'Map', Overview], ['services', 'Services', Services], ['entries', 'Entry points', Entries],
+  ['requests', 'Requests', Requests], ['guard', 'Protection', Guard], ['people', 'People', People],
+  ['trace', 'Route check', Trace], ['certificates', 'Certificates', Certificates],
   ['changes', 'Changes', Changes], ['settings', 'Settings', Settings],
 ];
 
@@ -29,19 +32,28 @@ export function setTheme(theme) {
 }
 
 function Login() {
-  const [form, setForm] = useState({ username: '', password: '' });
+  const [form, setForm] = useState({ username: '', password: '', code: '' });
+  const [step, setStep] = useState('password');
   const [error, setError] = useState('');
   const submit = async () => {
     setError('');
     try {
-      const { user } = await api('/auth/login', 'POST', form);
+      const { code, ...rest } = form;
+      const { user } = await api('/auth/login', 'POST', step === 'code' ? { ...rest, code } : rest);
       update({ user });
       await start();
-    } catch (problem) { setError(problem.status === 401 ? t('Wrong user name or password') : problem.message); }
+    } catch (problem) {
+      if (problem.detail?.code === 'second_factor') { if (step === 'code') setError(t('This code does not fit')); setStep('code'); setForm({ ...form, code: '' }); }
+      else { setError(problem.status === 401 ? t('Wrong user name or password') : problem.message); if (problem.status === 401) setStep('password'); }
+    }
   };
-  return html`<main class="login"><form onSubmit=${event => { event.preventDefault(); submit(); }}>
-    <img src="/static/icon.svg" width="44" height="44" alt="" /><h1>HAProxy Manager</h1>
-    ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo haproxy-managerctl user create</pre>` : html`
+  return html`<main class="login"><svg class="login-lines" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g fill="none" stroke-width="16" stroke-linejoin="round">${[[0, 370, 60], [5, 390, 220], [6, 410, 560], [9, 430, 720]].map(([line, y, end]) => html`<path style=${{ stroke: `var(--line-${line})` }} d=${`M600 ${y}H${800 - Math.abs(400 - y) * 0.42}L${800 - Math.abs(400 - y) * 0.42 + Math.abs(end - y)} ${end}H1300M600 ${y}H${400 + Math.abs(400 - y) * 0.42}L${400 + Math.abs(400 - y) * 0.42 - Math.abs(end - y)} ${end}H-100`} />`)}</g></svg>
+    <form onSubmit=${event => { event.preventDefault(); submit(); }}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>HAProxy Manager</h1>
+    ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo haproxy-managerctl user create</pre>` : step === 'code' ? html`
+    <p>${t('Type the code from your phone. A recovery code works too.')}</p>
+    <${Field} label=${t('Code from the phone')} error=${error}><${Text} key="code" class="code-input" inputmode="numeric" autocomplete="one-time-code" value=${form.code} onInput=${code => setForm({ ...form, code })} autofocus required /><//>
+    <button class="button primary" type="submit">${t('Sign in')}</button><button type="button" class="link" onClick=${() => { setStep('password'); setError(''); }}>${t('Back')}</button>` : html`
     <${Field} label=${t('User name')}><${Text} value=${form.username} onInput=${username => setForm({ ...form, username })} autocomplete="username" autofocus required /><//>
     <${Field} label=${t('Password')} error=${error}><${Text} type="password" value=${form.password} onInput=${password => setForm({ ...form, password })} autocomplete="current-password" required /><//>
     <button class="button primary" type="submit">${t('Sign in')}</button>`}
@@ -87,13 +99,17 @@ function Palette({ onClose }) {
   const items = [
     ...PAGES.map(([id, name]) => ({ kind: t('Page'), name: t(name), run: go(`#/${id}`) })),
     { kind: t('Action'), name: t('Publish a service'), run: go('#/services/new') },
-    ...store.backends.map(backend => ({ kind: t('Service'), name: backend.name, extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),
+    { kind: t('Action'), name: document.documentElement.dataset.theme === 'dark' ? t('Day colours') : t('Night colours'), run: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
+    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
+    ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),
     ...store.frontends.map(frontend => ({ kind: t('Entry point'), name: frontend.name, extra: `:${frontend.bind_port}`, run: go(`#/entries/${frontend.id}`) })),
     ...store.certificates.map(certificate => ({ kind: t('Certificate'), name: certificate.domain, extra: certificate.san_domains, run: go('#/certificates') })),
   ];
   const text = query.trim().toLowerCase();
   const found = items.filter(item => `${item.name} ${item.extra || ''} ${item.kind}`.toLowerCase().includes(text)).slice(0, 12);
-  if (/[^\s]\.[^\s]/.test(text)) found.push({ kind: t('Action'), name: t('Check the route of {url}', { url: query.trim() }), run: go(`#/trace?url=${encodeURIComponent(query.trim())}`) });
+  if (/^[\d.]{7,15}$|^[0-9a-f:]*:[0-9a-f:]+$/.test(text)) {
+    found.push({ kind: t('Action'), name: t('Everything from {ip}', { ip: text }), run: go(`#/requests?q=${encodeURIComponent(text)}`) }, { kind: t('Action'), name: t('Block {ip} for a day', { ip: text }), run: () => blockClient(text, 86400) });
+  } else if (/[^\s]\.[^\s]/.test(text)) found.push({ kind: t('Action'), name: t('Check the route of {url}', { url: query.trim() }), run: go(`#/trace?url=${encodeURIComponent(query.trim())}`) });
   const choose = item => { item?.run(); onClose(); };
   const key = event => {
     if (event.key === 'ArrowDown') { event.preventDefault(); setActive(value => Math.min(found.length - 1, value + 1)); }
@@ -104,7 +120,7 @@ function Palette({ onClose }) {
     <div><label class="palette-search"><${Icon} name="search" /><input autofocus placeholder=${t('Service, address or page')} aria-label=${t('Search')} value=${query}
       onInput=${event => { setQuery(event.target.value); setActive(0); }} onKeyDown=${key} /></label>
     <ul role="listbox">${found.map((item, index) => html`<li role="option" aria-selected=${index === active} class=${index === active ? 'active' : ''} onMouseEnter=${() => setActive(index)} onClick=${() => choose(item)}>
-      ${item.lamp && html`<${Lamp} state=${item.lamp} />`}<b>${item.name}</b><span>${item.extra}</span><small>${item.kind}</small></li>`)}
+      ${item.style ? html`<i class="line-dot ${item.lamp}" style=${item.style}></i>` : html`<i></i>`}<b>${item.name}</b><span>${item.extra}</span><small>${item.kind}</small></li>`)}
       ${!found.length && html`<li class="muted">${t('Nothing found')}</li>`}</ul></div></dialog>`;
 }
 
@@ -123,22 +139,23 @@ function Shell() {
     return () => { removeEventListener('hashchange', changed); removeEventListener('keydown', key); };
   }, []);
   useEffect(() => {
-    if (store.user) connect(route.page === 'requests');
+    if (store.user) connect(['requests', 'overview'].includes(route.page));
     document.title = `${t(PAGES.find(([id]) => id === route.page)[1])} · HAProxy Manager`;
     scrollTo(0, 0);
+    const nav = document.querySelector('.rail-side nav');
+    const stop = nav?.querySelector('[aria-current]');
+    if (stop) nav.scrollLeft = stop.offsetLeft - nav.clientWidth / 2 + stop.offsetWidth / 2;
   }, [route.page, store.user]);
 
-  if (!store.ready) return html`<main class="login"><span class="lamp idle"></span></main>`;
+  if (!store.ready) return html`<main class="login"></main>`;
   if (!store.user) return html`<${Login} /><${Toasts} />`;
   const Page = PAGES.find(([id]) => id === route.page)[2];
-  return html`<header class="topbar">
-      <a class="brand" href="#/overview" aria-label="HAProxy Manager"><img src="/static/icon.svg" width="30" height="30" alt="" /></a>
-      <nav aria-label=${t('Main')}>${PAGES.map(([id, name]) => html`<a key=${id} href="#/${id}" aria-current=${id === route.page ? 'page' : undefined}>${t(name)}</a>`)}</nav>
-      <button type="button" class="icon-button" aria-label=${t('Search')} title="Ctrl K" onClick=${() => setPalette(true)}><${Icon} name="search" /></button>
-      <${ChangeStatus} />
-    </header>
+  return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>HAProxy Manager</span></a>
+      <nav aria-label=${t('Main')}>${PAGES.map(([id, name]) => html`<a key=${id} href="#/${id}" aria-current=${id === route.page ? 'page' : undefined}><i></i><span>${t(name)}</span></a>`)}</nav>
+      <div class="rail-foot"><button type="button" class="search-button" onClick=${() => setPalette(true)}><${Icon} name="search" /><span>${t('Search')}</span><kbd>Ctrl K</kbd></button><${ChangeStatus} /></div></aside>
+    <div class="content">
     <${PendingBanner} />
-    <main class="page page-${route.page}"><${Page} key=${route.page} target=${route.target} query=${route.query} /></main>
+    <main class="page page-${route.page}"><${Page} key=${route.page} target=${route.target} query=${route.query} /></main></div></div>
     ${palette && html`<${Palette} onClose=${() => setPalette(false)} />`}
     <${Toasts} /><${ConfirmHost} />`;
 }

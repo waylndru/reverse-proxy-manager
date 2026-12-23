@@ -1,7 +1,7 @@
 import { html, useState, Lamp, Segmented, useLoad, useEffect } from '../ui.js';
-import { t, tn, store, api, number, speed, bytes, milliseconds, clock, dateTime, serviceState } from '../core.js';
-import { Scheme } from '../scheme.js';
-import { LineChart, Sparkline } from '../charts.js';
+import { t, tn, store, api, number, speed, milliseconds, clock, dateTime, serviceState, titleOf } from '../core.js';
+import { NetworkMap } from '../map.js';
+import { LineChart } from '../charts.js';
 import { describeInsight, describeEvent, insightLink, toneOf } from '../insights.js';
 
 function headline() {
@@ -10,10 +10,15 @@ function headline() {
   if (!live.ok) return { state: 'bad', text: t('HAProxy is not answering') };
   const used = backends.filter(backend => backend.enabled);
   const down = used.filter(backend => serviceState(backend) === 'down');
-  if (down.length === 1) return { state: 'bad', text: t('{name} is not answering', { name: down[0].name }) };
+  if (down.length === 1) return { state: 'bad', text: t('{name} is not answering', { name: titleOf(down[0]) }) };
   if (down.length) return { state: 'bad', text: tn('{n} service is not answering|{n} services are not answering', down.length) };
+  const failing = used.filter(backend => serviceState(backend) === 'failing');
+  if (failing.length === 1) return { state: 'bad', text: t('{name} answers with errors', { name: titleOf(failing[0]) }) };
+  if (failing.length) return { state: 'bad', text: tn('{n} service answers with errors|{n} services answer with errors', failing.length) };
   const partial = used.filter(backend => serviceState(backend) === 'partial');
-  if (partial.length) return { state: 'warn', text: t('{name} has lost a server', { name: partial[0].name }) };
+  if (partial.length) return { state: 'warn', text: t('{name} has lost a server', { name: titleOf(partial[0]) }) };
+  const slow = used.filter(backend => serviceState(backend) === 'slow');
+  if (slow.length) return { state: 'warn', text: t('{name} is slower than usual', { name: titleOf(slow[0]) }) };
   if (!used.length) return { state: 'idle', text: t('No services yet') };
   return { state: 'ok', text: tn('{n} service is running|All {n} services are running', used.length) };
 }
@@ -45,26 +50,29 @@ export function EventList({ events, limit = 8 }) {
     <span>${describeEvent(event)}</span><time title=${dateTime(event.ts)}>${Date.now() / 1000 - event.ts < 43200 ? clock(event.ts) : dateTime(event.ts)}</time></li>`)}</ol>`;
 }
 
+function Alerts({ insights }) {
+  const urgent = insights;
+  if (!urgent.length) return null;
+  return html`<ul class="alerts">${urgent.slice(0, 4).map(item => { const { title, text } = describeInsight(item); return html`
+    <li class=${toneOf(item.severity)}><a href=${insightLink(item)}><b>${title}</b><span>${text}</span></a></li>`; })}</ul>`;
+}
+
 export function Overview() {
-  const { live, series, insights, events, frontends, backends } = store;
+  const { live, insights, events, frontends, backends } = store;
   const total = live?.total || {};
   const status = headline();
-  const recent = series.slice(-90);
-  return html`<div class="headline"><h1><${Lamp} state=${status.state} />${status.text}</h1>
-      <dl class="readings">
-        <div><dt>${t('requests')}</dt><dd>${number(total.rps)}<small>${t('/s')}</small></dd><${Sparkline} values=${recent.map(item => item.rps)} /></div>
-        <div><dt>${t('to visitors')}</dt><dd>${bytes(total.out)}<small>${t('/s')}</small></dd><${Sparkline} values=${recent.map(item => item.out)} /></div>
-        <div><dt>${t('connections')}</dt><dd>${number(total.sessions)}</dd><${Sparkline} values=${recent.map(item => item.sessions)} /></div>
-      </dl></div>
-    <section class="board plate">${frontends.length || backends.length ? html`<${Scheme} store=${store} />` : html`
-      <div class="empty"><h3>${t('The board is empty')}</h3><p>${t('Import the configuration HAProxy already has, or create the first entry point.')}</p>
+  const urgent = insights.filter(item => item.severity !== 'info');
+  // The first problem is already the headline: show only its explanation there.
+  const main = urgent.find(item => describeInsight(item).title === status.text);
+  const advice = insights.filter(item => item.severity === 'info');
+  return html`<header class="map-head"><div><h1 class=${status.state}>${status.text}</h1>${main && html`<p><a href=${insightLink(main)}>${describeInsight(main).text}</a></p>`}</div>
+      <dl class="readings"><div><dt>${t('requests')}</dt><dd>${number(total.rps)}${t('/s')}</dd></div><div><dt>${t('to visitors')}</dt><dd>${speed(total.out)}</dd></div>
+        <div><dt>${t('connections')}</dt><dd>${number(total.sessions)}</dd></div>${live?.turned_away > 0 && html`<div><dt>${t('turned away')}</dt><dd><a href="#/guard">${number(live.turned_away)}</a></dd></div>`}</dl></header>
+    <${Alerts} insights=${urgent.filter(item => item !== main)} />
+    <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} />` : html`
+      <div class="empty"><h3>${t('The map is empty')}</h3><p>${t('Import the configuration HAProxy already has, or create the first entry point.')}</p>
       <a class="button primary" href="#/settings/import">${t('Import a configuration')}</a> <a class="button" href="#/entries/new">${t('Create an entry point')}</a></div>`}</section>
-    <div class="columns">
-      <${History} />
-      <section class="plate"><h2>${t('Needs attention')}</h2>
-        ${insights.length ? html`<ul class="insights">${insights.slice(0, 6).map(item => { const { title, text } = describeInsight(item); return html`
-          <li><a href=${insightLink(item)}><${Lamp} state=${toneOf(item.severity)} /><span><b>${title}</b><small>${text}</small></span></a></li>`; })}</ul>`
-          : html`<p class="muted">${t('No problems found')}</p>`}
-        <h2>${t('Journal')}</h2><${EventList} events=${events} limit=${6} /></section>
-    </div>`;
+    <div class="columns"><${History} />
+      <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${events} limit=${7} />
+        ${advice.length > 0 && html`<h2>${t('Worth a look')}</h2><ul class="advice">${advice.slice(0, 5).map(item => { const { title, text } = describeInsight(item); return html`<li><a href=${insightLink(item)}>${title}</a><small>${text}</small></li>`; })}</ul>`}</section></div>`;
 }

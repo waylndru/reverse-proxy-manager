@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
-from app import auth, bot, discovery, guard, haproxy, models, offsite, passes, portal, protection, qr, totp, watch
+from app import auth, bot, discovery, guard, haproxy, models, notify, offsite, passes, portal, protection, qr, totp, watch
 
 
 class DatabaseFixture(unittest.TestCase):
@@ -142,7 +142,10 @@ class PortalTests(DatabaseFixture):
         cookie = response.headers["set-cookie"]
         for part in ("Domain=example.com", "HttpOnly", "Secure", "SameSite=lax"):
             self.assertIn(part, cookie)
-        home = self.client.get("/").text
+        page = self.client.get("/")
+        # With "no-referrer" browsers send "Origin: null" and signing in fails.
+        self.assertEqual(page.headers["referrer-policy"], "same-origin")
+        home = page.text
         self.assertIn("photos.example.com", home)
         self.assertNotIn("private.example.com", home)
         self.assertIn("Anna &lt;b&gt;", home)
@@ -274,6 +277,18 @@ class DiscoveryTests(unittest.TestCase):
         for bad in ("8.8.8.0/24", "10.0.0.0/8", "169.254.0.0/24", "fd00::/120", "x"):
             with self.assertRaises(ValueError):
                 discovery.parse_network(bad)
+
+    def test_reasons_of_a_rollback_are_translated(self):
+        event = {"kind": "rolled_back", "subject": "configuration", "data": {"reason": "no answer from a.example.com"}}
+        self.assertIn("не отвечает a.example.com", notify.message(event, "ru"))
+        self.assertIn("no answer from a.example.com", notify.message(event, "en"))
+
+    def test_the_proxy_itself_is_not_offered(self):
+        asked = []
+        with patch.object(discovery, "_is_open", lambda target: asked.append(target)), \
+                patch.object(discovery, "PORTS", (443, 3000)):
+            discovery._run(discovery.parse_network("127.0.0.0/30"), {}, {443})
+        self.assertEqual({port for _host, port in asked}, {3000})
 
 
 if __name__ == "__main__":

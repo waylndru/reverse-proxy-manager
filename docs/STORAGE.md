@@ -17,6 +17,7 @@ changed only by **Apply** on the **Changes** page.
 | `/opt/haproxy-manager/data/applied/` | State that produced the currently applied configuration |
 | `/opt/haproxy-manager/data/metrics.db` | History of figures and the journal of events |
 | `/opt/haproxy-manager/data/pending.json` | Change waiting for confirmation, if any |
+| `/opt/haproxy-manager/data/portal/` | Key that signs the passes of the sign-in page |
 | `/opt/haproxy-manager/data/tls/` | Self-signed certificate of the Web UI |
 | `/var/backups/haproxy-manager/` | Full pre-update/pre-maintenance backups made by the installer or administrator |
 
@@ -93,6 +94,36 @@ changed outside the manager. A restore of such a backup is refused with `409` un
 confirms a temporary config-only restore (`allow_config_only=true`). That mode
 installs the exact config file, does not change the database, and the next
 Apply overwrites it.
+
+## Copies on another machine
+
+**Settings, Copies** sends an encrypted copy to WebDAV (Nextcloud and most NAS)
+or SFTP every night and deletes the oldest above the chosen number. For SFTP, add
+the key shown there to `authorized_keys` of the receiving account. The same page
+downloads a copy at once.
+
+A copy holds the database, certificates with their private keys, the applied
+state and the signing key of the sign-in page. It has no history of figures and
+no request log.
+
+**Write the passphrase down somewhere else.** It is stored on this server so the
+nightly copy can run, and without it a copy cannot be opened.
+
+To move to a new server, install the manager there and run:
+
+```bash
+sudo haproxy-managerctl copy restore haproxy-manager-20260101-030000.tar.gz.enc
+```
+
+Then sign in and apply the configuration. Certbot's own files are not included:
+certificates work at once, but request Let’s Encrypt certificates again so that
+they are renewed on the new server.
+
+The file is a plain OpenSSL container, so it opens without the manager too:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in COPY.tar.gz.enc | tar xz
+```
 
 ## Immutable certificate lists
 

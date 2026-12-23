@@ -1,11 +1,13 @@
 import { html, useState, useEffect, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Dialog } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, find, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast } from '../core.js';
+import { t, tn, store, api, attempt, refresh, find, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
 import { AvailabilityBars } from '../charts.js';
+import { stateWord, stateTone, kindOf } from '../map.js';
+import { Discovery } from './discovery.js';
 import { History } from './overview.js';
 
 const PROTECTION = {
   forward_headers: true, security_headers: false, compression: false, maintenance: false, maintenance_message: '',
-  rate_limit: 0, allow_networks: '', auth_users: [],
+  rate_limit: 0, allow_networks: '', auth_users: [], title: '', sso: false, sso_users: '', sso_open_paths: '', status_page: false,
 };
 export const newBackend = () => ({
   name: '', mode: 'http', balance: 'roundrobin', health_check: true, health_check_interval: '5s', health_check_uri: '/',
@@ -14,10 +16,22 @@ export const newBackend = () => ({
 });
 const LOCAL = '10.0.0.0/8 172.16.0.0/12 192.168.0.0/16';
 
+function People({ value, change, users }) {
+  const names = value ? value.split(' ') : [];
+  const toggle = name => change((names.includes(name) ? names.filter(item => item !== name) : [...names, name]).join(' '));
+  return html`<div class="choices"><label><input type="checkbox" checked=${!names.length} onChange=${() => change('')} /> ${t('Everyone who has signed in')}</label>
+    ${users.map(user => html`<label key=${user.id}><input type="checkbox" checked=${names.includes(user.username)} onChange=${() => toggle(user.username)} /> ${user.display_name}</label>`)}</div>`;
+}
 function ProtectionFields({ value, change, http = true }) {
   const users = value.auth_users;
   const setUser = (index, patch) => change({ auth_users: users.map((user, position) => (position === index ? { ...user, ...patch } : user)) });
+  const portal = store.portal;
   return html`<div class="stack">
+    ${http && html`<fieldset><legend>${t('Sign-in page')}</legend>
+      <${Switch} checked=${value.sso} disabled=${!portal?.host && !value.sso} onChange=${sso => change({ sso })} label=${t('Only after signing in')}
+        hint=${portal?.host ? t('Visitors sign in once at {host} and then open every service they are allowed to.', { host: portal.host }) : html`${t('The sign-in page has no address yet.')} <a href="#/people">${t('Set it up')}</a>`} />
+      ${value.sso && html`<div class="form-grid"><div class="field"><span class="field-label">${t('Who may enter')}</span><${People} value=${value.sso_users} change=${sso_users => change({ sso_users })} users=${portal?.users || []} /></div>
+        <${Field} label=${t('Open without signing in')} hint=${t('Paths for programs and phones that cannot sign in, separated with spaces')}><${Text} class="mono" value=${value.sso_open_paths} onInput=${sso_open_paths => change({ sso_open_paths })} placeholder="/api/ /webhook" /><//></div>`}</fieldset>`}
     <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Everyone else gets error 403. Leave empty to let everyone in.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}>
       <${Text} class="mono" value=${value.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
     ${http && html`<fieldset><legend>${t('Password at the door')}</legend><p class="field-hint">${t('The browser asks for it before the application is reached.')}</p>
@@ -42,6 +56,7 @@ export function BackendForm({ value, change }) {
   const tls = value.ssl_to_backend || value.servers.some(server => server.ssl);
   return html`<div class="stack">
     <div class="form-grid"><${Field} label=${t('Name')} hint=${t('Latin letters, digits, dot, dash')}><${Text} value=${value.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
+      <${Field} label=${t('Name for people')} hint=${t('On the map, the sign-in page and the status page')}><${Text} value=${value.title} onInput=${title => change({ title })} maxlength="80" placeholder=${value.name} /><//>
       <${Field} label=${t('Kind')}><${Select} value=${value.mode} onChange=${mode => change({ mode })} options=${[['http', t('Website or API (HTTP)')], ['tcp', t('Any other protocol (TCP)')]]} /><//></div>
     <fieldset><legend>${t('Servers')}</legend>
       ${value.servers.map((server, index) => html`<div class="server-row" key=${index}>
@@ -64,16 +79,19 @@ export function BackendForm({ value, change }) {
       ${tls && html`<${Switch} checked=${value.ssl_verify} onChange=${ssl_verify => change({ ssl_verify })} label=${t('Verify their certificate')} hint=${t('Turn off for self-signed certificates')} />
         ${value.ssl_verify && html`<${Field} label=${t('Name in the certificate')} hint=${t('Required when servers are IP addresses')}><${Text} class="mono" value=${value.ssl_server_name} onInput=${ssl_server_name => change({ ssl_server_name })} placeholder="app.example.com" /><//>`}`}</div>
     <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
+    ${http && html`<${Switch} checked=${value.status_page} onChange=${status_page => change({ status_page })} label=${t('Show on the public status page')} />`}
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Service is switched on')} /></div>`;
 }
 
-const editable = backend => {
+export const editable = backend => {
   const { id, created_at, ...rest } = backend;
   return { ...rest, auth_users: backend.auth_users.map(user => ({ ...user, saved: true })), servers: backend.servers.map(({ id: _id, backend_id, ...server }) => server) };
 };
-const payload = value => cleanProtection(value);
+export const payload = value => cleanProtection(value);
 
 function Addresses({ backend }) {
+  const { data: sites, reload } = useLoad(() => api('/sites'), []);
+  useEffect(() => { const timer = setInterval(reload, 30000); return () => clearInterval(timer); }, []);
   const entries = store.frontends.filter(frontend => (frontend.mode === 'http') === (backend.mode === 'http'));
   const [form, setForm] = useState({ frontend_id: (entries.find(item => item.ssl_enabled) || entries[0])?.id, host: '', path: '' });
   const list = addressesOf(backend);
@@ -85,9 +103,14 @@ function Addresses({ backend }) {
   };
   const remove = async rule => { if (await attempt(() => api(`/routes/${rule.id}`, 'DELETE'), t('Address removed'))) await refresh(); };
   return html`<section><h2>${t('Addresses')}</h2>
-    ${list.length ? html`<ul class="address-list">${list.map(({ frontend, rule }) => { const scheme = frontend.mode === 'tcp' ? 'tcp' : frontend.ssl_enabled ? 'https' : 'http'; const url = rule && rule.rule_type === 'host' ? `${scheme}://${rule.match_value}` : ''; return html`<li key=${rule?.id || `d${frontend.id}`}>
-        ${url && scheme !== 'tcp' ? html`<a href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)} <${Icon} name="external" /></a>` : html`<b>${rule ? ruleLabel(rule) : t('everything else')}</b>`}
-        <a class="muted" href="#/entries/${frontend.id}">${frontend.name} :${frontend.bind_port}</a>
+    ${list.length ? html`<ul class="stops">${list.map(({ frontend, rule }) => {
+      const scheme = frontend.mode === 'tcp' ? 'tcp' : frontend.ssl_enabled ? 'https' : 'http';
+      const usual = frontend.bind_port === (scheme === 'https' ? 443 : 80) ? '' : `:${frontend.bind_port}`;
+      const url = rule && scheme !== 'tcp' && (rule.rule_type === 'host' || rule.match_host) ? `${scheme}://${rule.match_host || rule.match_value}${usual}${rule.rule_type === 'host' ? '' : rule.match_value}` : '';
+      const site = rule && sites?.find(item => item.host === (rule.match_host || rule.match_value) && item.backend === backend.name && item.port === frontend.bind_port);
+      return html`<li key=${rule?.id || `d${frontend.id}`} class=${site && !site.ok ? 'bad' : ''}><div>${url ? html`<a class="stop-title" href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)}</a>` : html`<b class="stop-title">${rule ? ruleLabel(rule) : t('everything else')}</b>`}
+          <small>${t('through')} <a href="#/entries/${frontend.id}">${frontend.name}, ${kindOf(frontend)} ${frontend.bind_port}</a></small></div>
+        <span class="stop-state">${site ? (site.ok ? t('opens in {time}', { time: milliseconds(site.ms) }) : html`<b class="bad-text">${site.status > 0 ? t('error {code}', { code: site.status }) : t('does not open')}</b>`) : ''}</span>
         ${rule ? html`<button type="button" class="icon-button" aria-label=${t('Remove address {name}', { name: ruleLabel(rule) })} onClick=${() => remove(rule)}><${Icon} name="close" /></button>` : html`<span></span>`}</li>`; })}</ul>` : html`<p class="muted">${t('Nothing leads to this service yet.')}</p>`}
     ${entries.length > 0 && html`<form class="address-form" onSubmit=${event => { event.preventDefault(); add(); }}>
       <${Text} class="mono" aria-label=${t('Host name')} placeholder="app.example.com" value=${form.host} onInput=${host => setForm({ ...form, host })} required />
@@ -99,15 +122,16 @@ function Addresses({ backend }) {
 function Servers({ backend }) {
   const states = store.live?.proxies[backend.name]?.servers || {};
   const setState = async (server, state) => { await attempt(() => api('/runtime/server', 'POST', { backend: backend.name, server, state })); };
-  return html`<section><h2>${t('Servers')}</h2><table class="table"><thead><tr><th></th><th>${t('Address')}</th><th class="num">${t('Requests')}</th><th class="num">${t('Response')}</th><th>${t('Check')}</th><th></th></tr></thead><tbody>
-    ${backend.servers.map(server => { const state = states[server.name]; const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready'; return html`<tr key=${server.id}>
-      <td><${Lamp} state=${mode === 'maint' || mode === 'drain' ? 'warn' : state?.up === false ? 'bad' : state?.up ? 'ok' : 'idle'} /></td>
-      <td><b>${server.name}</b><span class="mono cell-sub">${server.address}:${server.port}</span></td>
-      <td class="num">${state ? `${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}` : '–'}</td><td class="num">${state ? milliseconds(state.latency) : '–'}</td>
-      <td>${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span title=${state.check}>${CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')}</span><span class="cell-sub">${t('for {time}', { time: duration(state.since) })}</span>`}</td>
-      <td class="actions">${state && (mode === 'ready' ? html`<${Action} onClick=${() => setState(server.name, 'drain')} title=${t('No new visitors, current ones finish')}>${t('Drain')}<//><${Action} onClick=${() => setState(server.name, 'maint')}>${t('Stop')}<//>`
-        : html`<${Action} onClick=${() => setState(server.name, 'ready')}>${t('Return to work')}<//>`)}</td></tr>`; })}</tbody></table>
-    <p class="field-hint">${t('Draining and stopping act at once and last until HAProxy is reloaded.')}</p></section>`;
+  return html`<section><h2>${t('Servers')}</h2><p class="field-hint">${t('Draining and stopping act at once and last until HAProxy is reloaded.')}</p><ul class="stops servers">
+    ${backend.servers.map(server => {
+      const state = states[server.name];
+      const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready';
+      const tone = mode === 'maint' || mode === 'drain' ? 'warn' : state?.up === false ? 'bad' : '';
+      return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${server.address}:${server.port}</b><small>${server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
+        <span class="stop-state">${state && mode === 'ready' && state.up !== false ? html`${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}<small>${milliseconds(state.latency)}</small>` : ''}</span>
+        <span class="actions">${state && (mode === 'ready' ? html`<${Action} onClick=${() => setState(server.name, 'drain')} title=${t('No new visitors, current ones finish')}>${t('Drain')}<//><${Action} onClick=${() => setState(server.name, 'maint')}>${t('Stop')}<//>`
+        : html`<${Action} onClick=${() => setState(server.name, 'ready')}>${t('Return to work')}<//>`)}</span></li>`; })}</ul>
+    </section>`;
 }
 
 function Detail({ backend, availability }) {
@@ -131,19 +155,24 @@ function Detail({ backend, availability }) {
   };
   const state = serviceState(backend);
   const stats = store.live?.proxies[backend.name]?.backend;
-  const guards = [backend.allow_networks && t('by network'), backend.auth_users.length && t('by password'), backend.rate_limit && t('by request rate')].filter(Boolean);
-  return html`<article class="detail"><header class="detail-head"><div><h1><${Lamp} state=${lampOf[state]} />${backend.name}</h1>
-      <p class="muted">${stateName(state)}${guards.length ? `. ${t('Protected {how}', { how: guards.join(', ') })}` : ''}</p></div>
+  const trouble = store.live?.trouble?.[backend.name];
+  const guards = [backend.sso && t('by sign-in'), backend.auth_users.length && t('by password'), backend.allow_networks && t('by network'), backend.rate_limit && t('by request rate')].filter(Boolean);
+  const words = trouble?.kind === 'slow' ? t('Answers in {now}, usually in {before}', { now: milliseconds(trouble.ms), before: milliseconds(trouble.usual) })
+    : trouble ? t('Visitors get {answer}', { answer: trouble.status > 0 ? t('error {code}', { code: trouble.status }) : t('no answer') }) : '';
+  const first = addressesOf(backend).find(item => item.rule);
+  return html`<article class="station" style=${lineStyle(backend)}><header class="station-sign"><div><h1>${titleOf(backend)}</h1>
+      <p>${first ? ruleLabel(first.rule) : t('no address')}</p></div>
+      <div class="station-state"><b class=${stateTone(state)}>${stateName(state)}</b><span>${words || (guards.length ? t('Protected {how}', { how: guards.join(', ') }) : t('Open to everyone'))}</span></div></header>
+    <div class="station-bar">
+    <${Segmented} label=${t('Section')} value=${tab} onChange=${setTab} options=${[['state', t('State')], ['settings', t('Settings')], ['protection', t('Access')]]} />
       <div class="actions">${backend.mode === 'http' && html`<${Action} onClick=${() => quick({ maintenance: !backend.maintenance })}>${backend.maintenance ? t('Open for visitors') : t('Close for maintenance')}<//>`}
-        <${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div></header>
-    <${Segmented} label=${t('Section')} value=${tab} onChange=${setTab} options=${[['state', t('State')], ['settings', t('Settings')], ['protection', t('Protection')]]} />
-    ${tab === 'state' ? html`<div class="stack">
-      ${stats && html`<dl class="facts"><div><dt>${t('Now')}</dt><dd>${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}</dd></div><div><dt>${t('To visitors')}</dt><dd>${speed(stats.out)}</dd></div><div><dt>${t('Response')}</dt><dd>${milliseconds(stats.latency)}</dd></div><div><dt>${t('Connections')}</dt><dd>${number(stats.sessions)}</dd></div></dl>`}
-      <${Addresses} backend=${backend} /><${Servers} backend=${backend} />
-      ${availability && html`<section><h2>${t('Availability, 30 days')}</h2><${AvailabilityBars} days=${availability} /></section>`}
-      <${History} proxy=${backend.name} />
-      ${backend.mode === 'http' && html`<p><a href="#/requests?backend=${encodeURIComponent(backend.name)}">${t('Requests to this service')}</a></p>`}</div>`
-    : html`<form onSubmit=${async event => { event.preventDefault(); await save(form); }}>
+        <${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div></div>
+    ${tab === 'state' ? html`<div class="columns even"><div class="plate track"><${Addresses} backend=${backend} /><${Servers} backend=${backend} /></div>
+      <div class="stack">${stats && html`<dl class="facts plate"><div><dt>${t('Now')}</dt><dd>${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}</dd></div><div><dt>${t('To visitors')}</dt><dd>${speed(stats.out)}</dd></div><div><dt>${t('Response')}</dt><dd>${milliseconds(stats.latency)}</dd></div><div><dt>${t('Connections')}</dt><dd>${number(stats.sessions)}</dd></div></dl>`}
+        <${History} proxy=${backend.name} />
+        ${availability && html`<section class="plate"><h2>${t('Availability, 30 days')}</h2><${AvailabilityBars} days=${availability} /></section>`}
+        ${backend.mode === 'http' && html`<p><a href="#/requests?backend=${encodeURIComponent(backend.name)}">${t('Requests to this service')}</a></p>`}</div></div>`
+    : html`<form class="plate" onSubmit=${async event => { event.preventDefault(); await save(form); }}>
       ${tab === 'settings' ? html`<${BackendForm} value=${form} change=${change} />` : html`<${ProtectionFields} value=${form} change=${change} http=${backend.mode === 'http'} />
         ${backend.mode === 'http' && html`<div class="stack apart"><${Switch} checked=${form.maintenance} onChange=${maintenance => change({ maintenance })} label=${t('Closed for maintenance')} />
           <${Field} wide label=${t('What visitors read meanwhile')}><${Area} rows="2" maxlength="300" value=${form.maintenance_message} onInput=${maintenance_message => change({ maintenance_message })} placeholder="Maintenance in progress. Please come back in a few minutes." /><//></div>`}`}
@@ -173,48 +202,62 @@ function Publish() {
     location.hash = `#/services/${result.id}`;
   };
   if (!entries.length) return html`<${Empty} title=${t('There is no entry point for websites yet')}><p>${t('An entry point is the port visitors connect to, usually 80 and 443.')}</p><a class="button primary" href="#/entries/new">${t('Create an entry point')}</a><//>`;
-  return html`<article class="detail"><header class="detail-head"><div><h1>${t('Publish a service')}</h1><p class="muted">${t('Give an application on your network a public address.')}</p></div></header>
-    <form class="stack" onSubmit=${async event => { event.preventDefault(); await publish(); }}>
-      <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
+  const domain = commonDomain();
+  const pick = found => {
+    const slug = (found.title || found.server || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').split('-').slice(0, 2).join('-');
+    change({ target: `${found.scheme}://${found.address}:${found.port}`, name: slug, title: (found.title || '').slice(0, 80), hostname: slug && domain ? `${slug}.${domain}` : form.hostname });
+    setProbe({ scheme: found.scheme, status: found.status });
+    document.getElementById('publish-host')?.focus();
+  };
+  return html`<header class="page-head"><h1>${t('Publish a service')}</h1><p>${t('Give an application on your network a public address.')}</p></header><div class="columns even publish">
+    <form class="stack plate" onSubmit=${async event => { event.preventDefault(); await publish(); }}>
+      <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${probe.ms == null ? t('Answers over {scheme} with code {status}', { scheme: probe.scheme.toUpperCase(), status: probe.status }) : t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
         error=${probe?.error && t('No answer: {error}. You can still publish it.', { error: probe.error })}>
         <${Text} class="mono" value=${form.target} onInput=${target => { change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
-      <div class="form-grid"><${Field} label=${t('Public address')}><${Text} class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
+      <div class="form-grid"><${Field} label=${t('Public address')}><${Text} id="publish-host" class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
         <${Field} label=${t('Path')} hint=${t('Only if the site shares the address with others')}><${Text} class="mono" value=${form.path} onInput=${path => change({ path })} placeholder="/" /><//>
         <${Field} label=${t('Entry point')}><${Select} value=${form.frontend_id} onChange=${frontend_id => change({ frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} /><//>
         <${Field} label=${t('Service name')} hint=${t('Taken from the address when empty')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder=${form.hostname.split('.')[0]} /><//></div>
-      <details><summary>${t('Protection')}</summary><${ProtectionFields} value=${form} change=${change} /></details>
-      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Publish')}</button></footer></form></article>`;
+      <details><summary>${t('Access')}</summary><${ProtectionFields} value=${form} change=${change} /></details>
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Publish')}</button></footer></form>
+    <${Discovery} onPick=${pick} /></div>`;
+}
+/** The domain most of the published services share. */
+function commonDomain() {
+  const counts = {};
+  store.frontends.flatMap(item => item.routing_rules).forEach(rule => { const name = (rule.rule_type === 'host' ? rule.match_value : rule.match_host || '').split('.').slice(1).join('.'); if (name.includes('.')) counts[name] = (counts[name] || 0) + 1; });
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
 }
 
 function CreateManually() {
   const [form, setForm] = useState(newBackend);
   const create = async () => { const result = await attempt(() => api('/backends', 'POST', payload(form)), t('Saved. Apply the changes to put them to work.')); if (result) { await refresh(); location.hash = `#/services/${result.id}`; } };
-  return html`<article class="detail"><header class="detail-head"><h1>${t('New service')}</h1></header><form onSubmit=${async event => { event.preventDefault(); await create(); }}>
-    <${BackendForm} value=${form} change=${patch => setForm(value => ({ ...value, ...patch }))} /><footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form></article>`;
+  return html`<header class="page-head"><h1>${t('New service')}</h1></header><form class="plate" onSubmit=${async event => { event.preventDefault(); await create(); }}>
+    <${BackendForm} value=${form} change=${patch => setForm(value => ({ ...value, ...patch }))} /><footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form>`;
 }
 
 export function Services({ target }) {
   const { data: availability } = useLoad(() => api('/metrics/availability?days=30'), []);
-  const [filter, setFilter] = useState('');
-  const rank = { down: 0, partial: 1, maintenance: 2 };
-  const list = store.backends.filter(backend => `${backend.name} ${addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).join(' ')}`.toLowerCase().includes(filter.toLowerCase()))
-    .sort((a, b) => (rank[serviceState(a)] ?? 3) - (rank[serviceState(b)] ?? 3) || a.name.localeCompare(b.name));
-  const selected = target && !['new', 'manual'].includes(target) ? find(store.backends, target) : null;
-  return html`<div class="split ${target ? 'has-target' : ''}"><aside><div class="aside-head"><a class="button primary" href="#/services/new"><${Icon} name="plus" />${t('Publish a service')}</a></div>
-      ${store.backends.length > 6 && html`<${Text} type="search" aria-label=${t('Find a service')} placeholder=${t('Find a service')} value=${filter} onInput=${setFilter} />`}
-      <ul class="picker">${list.map(backend => { const stats = store.live?.proxies[backend.name]?.backend; const state = serviceState(backend); const first = addressesOf(backend)[0]; return html`<li key=${backend.id}><a href="#/services/${backend.id}" aria-current=${selected?.id === backend.id ? 'true' : undefined}>
-        <${Lamp} state=${lampOf[state]} label=${stateName(state)} /><span><b>${backend.name}</b><small>${first?.rule ? ruleLabel(first.rule) : first ? `:${first.frontend.bind_port}` : t('no address')}</small></span>
-        <em>${state === 'down' ? t('down') : stats && (stats.rps || stats.cps) ? `${number(stats.rps || stats.cps)}${t('/s')}` : ''}</em></a></li>`; })}</ul>
-      <a class="muted" href="#/services/manual">${t('Create without an address')}</a></aside>
-    <div class="split-main"><a class="back" href="#/services">${t('All services')}</a>${target === 'new' ? html`<${Publish} />` : target === 'manual' ? html`<${CreateManually} />` : selected ? html`<${Detail} key=${selected.id} backend=${selected} availability=${availability?.[selected.name]} />`
-      : html`<${Fleet} availability=${availability} />`}</div></div>`;
+  const portal = useLoad(() => api('/portal'), []);
+  store.portal = portal.data;
+  const back = html`<a class="back" href="#/services">${t('All services')}</a>`;
+  if (target === 'new') return html`${back}<${Publish} />`;
+  if (target === 'manual') return html`${back}<${CreateManually} />`;
+  const selected = target && find(store.backends, target);
+  if (selected) return html`${back}<${Detail} key=${selected.id} backend=${selected} availability=${availability?.[selected.name]} />`;
+  return html`<${Fleet} availability=${availability} />`;
 }
 
 function Fleet({ availability }) {
-  if (!store.backends.length) return html`<${Empty} title=${t('No services yet')}><p>${t('Publish the first one: you need its address on your network and a host name.')}</p><//>`;
-  return html`<article class="detail"><header class="detail-head"><h1>${t('Services')}</h1></header><table class="table"><thead><tr><th></th><th>${t('Service')}</th><th class="num">${t('Now')}</th><th class="num">${t('Response')}</th><th>${t('Availability, 30 days')}</th></tr></thead><tbody>
-    ${store.backends.map(backend => { const stats = store.live?.proxies[backend.name]?.backend; const state = serviceState(backend); return html`<tr key=${backend.id}><td><${Lamp} state=${lampOf[state]} label=${stateName(state)} /></td>
-      <td><a href="#/services/${backend.id}"><b>${backend.name}</b></a><span class="cell-sub">${addressesOf(backend).map(item => (item.rule ? ruleLabel(item.rule) : `:${item.frontend.bind_port}`)).slice(0, 3).join(', ')}</span></td>
-      <td class="num">${stats ? `${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}` : '–'}</td><td class="num">${stats && backend.mode === 'http' ? milliseconds(stats.latency) : '–'}</td>
-      <td>${availability?.[backend.name] ? html`<${AvailabilityBars} days=${availability[backend.name]} />` : html`<span class="muted">${t('no data')}</span>`}</td></tr>`; })}</tbody></table></article>`;
+  const [filter, setFilter] = useState('');
+  const rank = { down: 0, failing: 0, partial: 1, slow: 1, maintenance: 2 };
+  const list = store.backends.filter(backend => `${backend.name} ${backend.title} ${addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).join(' ')} ${backend.servers.map(server => server.address).join(' ')}`.toLowerCase().includes(filter.toLowerCase()))
+    .sort((a, b) => (rank[serviceState(a)] ?? 3) - (rank[serviceState(b)] ?? 3) || titleOf(a).localeCompare(titleOf(b)));
+  return html`<header class="page-head"><h1>${t('Services')}</h1><div class="actions">${store.backends.length > 6 && html`<${Text} type="search" aria-label=${t('Find a service')} placeholder=${t('Find a service')} value=${filter} onInput=${setFilter} />`}
+      <a class="button" href="#/services/manual">${t('Create without an address')}</a><a class="button primary" href="#/services/new"><${Icon} name="plus" />${t('Publish a service')}</a></div></header>
+    ${!store.backends.length ? html`<${Empty} title=${t('No services yet')}><p>${t('Publish the first one: you need its address on your network and a host name.')}</p><//>` : html`<ul class="fleet">
+    ${list.map(backend => { const stats = store.live?.proxies[backend.name]?.backend; const state = serviceState(backend); const list = addressesOf(backend).map(item => (item.rule ? ruleLabel(item.rule) : t('everything else'))); return html`<li key=${backend.id} style=${lineStyle(backend)} class=${state}><a href="#/services/${backend.id}">
+      <span class="fleet-name"><b>${titleOf(backend)}</b></span><span class="fleet-where">${list[0] || t('no address')}${list.length > 1 ? ` +${list.length - 1}` : ''}<small>${backend.servers.map(server => `${server.address}:${server.port}`).slice(0, 2).join(', ')}</small></span>
+      <span class="fleet-state ${stateTone(state)}">${stateName(state)}</span><span class="num">${stats ? `${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}` : '–'}</span><span class="num">${stats && backend.mode === 'http' ? milliseconds(stats.latency) : '–'}</span>
+      ${availability?.[backend.name] ? html`<${AvailabilityBars} days=${availability[backend.name]} />` : html`<span class="muted">${t('no data')}</span>`}</a></li>`; })}</ul>`}`;
 }

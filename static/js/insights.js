@@ -1,5 +1,5 @@
 // Wording for diagnostic findings and journal events.
-import { t, tn } from './core.js';
+import { t, tn, milliseconds, bytes, store, titleOf } from './core.js';
 
 const FINDINGS = {
   haproxy_unreachable: ['HAProxy is not answering', 'Check the HAProxy service in Settings.'],
@@ -9,6 +9,10 @@ const FINDINGS = {
   no_redirect: ['{frontend} does not lead to HTTPS', 'Visitors who type the address without https:// get an error.'],
   service_down: ['{service} is not answering', 'All of its servers fail the check: {check}.'],
   server_down: ['{service} has lost a server', 'Not answering: {servers}.'],
+  service_failing: ['{service} opens with an error', 'The server is reachable, but visitors get {answer}.'],
+  service_slow: ['{service} is slower than usual', 'It answers in {now}, usually in {before}.'],
+  portal_without_entry: ['{host} cannot open', 'The sign-in and status pages need an HTTPS entry point.'],
+  blocking_inactive: ['Blocking is not active yet', 'Apply the configuration once so that HAProxy learns to turn clients away.'],
   service_unused: ['Nothing leads to {service}', 'Add an address to it or delete it.'],
   maintenance_on: ['{service} is closed for maintenance', 'Visitors see the maintenance page.'],
   no_servers: ['{service} has no servers', 'Requests to it end with error 503.'],
@@ -18,9 +22,13 @@ const FINDINGS = {
   many_errors: ['{percent}% of requests end with a server error', 'Look at the errors of the last 15 minutes.'],
 };
 export function describeInsight({ code, data }) {
+  const backend = data.service && store.backends.find(item => item.name === data.service);
+  if (backend) data = { ...data, service: titleOf(backend) };
   if (code === 'certificate_expiring') {
     return { title: tn('The certificate for {domain} expires in {n} day|The certificate for {domain} expires in {n} days', data.days, data), text: t('Check that automatic renewal works or replace it.') };
   }
+  if (code === 'service_failing') data = { ...data, answer: data.status > 0 ? t('error {code}', { code: data.status }) : t('no answer') };
+  if (code === 'service_slow') data = { ...data, now: milliseconds(data.ms), before: milliseconds(data.usual) };
   const [title, text] = FINDINGS[code] || [code, ''];
   return { title: t(title, data), text: t(text, data) };
 }
@@ -33,14 +41,22 @@ const EVENTS = {
   server_down: '{subject} stopped answering', server_up: '{subject} answers again',
   haproxy_down: 'HAProxy stopped answering', haproxy_up: 'HAProxy answers again',
   applied: 'Configuration applied', apply_failed: 'Configuration was not accepted',
-  confirmed: 'New configuration kept', rolled_back: 'Previous configuration restored automatically',
+  confirmed: 'New configuration kept', rolled_back: 'Previous configuration restored',
   rollback_failed: 'Automatic rollback failed', server_state: '{subject} switched to {state}',
+  site_down: '{subject} does not open', site_up: '{subject} opens again',
+  client_blocked: '{subject} is blocked: {why}', client_unblocked: '{subject} may come in again',
+  copy_stored: 'A copy was sent to the other machine, {volume}', copy_failed: 'The copy was not sent: {error}',
   certificate_expiring: 'Certificate {subject} expires soon',
 };
 const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };
 export function describeEvent(event) {
   const values = { ...event.data, subject: event.subject };
   if (values.state) values.state = t(STATES[values.state] || values.state);
+  if (event.kind === 'client_blocked') values.why = reasonOf(values.reason);
+  if (event.kind === 'copy_stored') values.volume = bytes(values.size);
   return t(EVENTS[event.kind] || event.kind, values);
 }
 export const toneOf = severity => ({ critical: 'bad', warning: 'warn', good: 'ok' })[severity] || 'idle';
+
+const REASONS = { scanner: 'looked for weak spots', guessing: 'tried random pages', passwords: 'guessed passwords', manual: 'by hand' };
+export const reasonOf = reason => t(REASONS[reason] || reason);

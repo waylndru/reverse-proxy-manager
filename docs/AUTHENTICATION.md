@@ -139,6 +139,25 @@ Open **Settings, Account**. The owner can:
 Changing the password replaces the current session with a new session. Other
 sessions are retained or revoked according to the selected option.
 
+## Second factor
+
+**Settings, Account** connects any authenticator application by scanning a
+picture. After that the login asks for a six-digit code as well. A code works
+once. Eight recovery codes are shown a single time during setup, and each of them
+replaces one code from the phone.
+
+If both the phone and the recovery codes are lost, use the server console:
+
+```bash
+sudo haproxy-managerctl user disable-second-factor admin
+```
+
+## Accounts of visitors
+
+People added on the **People** page can open services behind the sign-in page and
+nothing else. They are stored apart from the owner and cannot sign in to the
+manager. See [Protection, sign-in page and status page](ACCESS.md).
+
 ## Lost-password recovery
 
 Run the reset from a trusted server console:

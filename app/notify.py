@@ -46,6 +46,12 @@ TEXT = {
         "test": "HAProxy Manager может писать в этот чат.",
     },
 }
+REASONS_RU = {
+    "requested in Telegram": "по кнопке в Telegram",
+    "cancelled by the administrator": "по кнопке в менеджере",
+    "not confirmed in time": "её не подтвердили вовремя",
+    "no answer from ": "не отвечает ",
+}
 TELEGRAM_API = os.environ.get("HPM_TELEGRAM_API", "https://api.telegram.org")
 _queue: queue.Queue = queue.Queue(maxsize=500)
 
@@ -63,7 +69,11 @@ def load_settings() -> dict[str, str]:
 
 def message(event: dict, language: str) -> str:
     template = TEXT.get(language, TEXT["en"]).get(event["kind"], "{subject}")
-    return template.format_map(_Values(event["data"], subject=event["subject"])).strip()
+    data = dict(event["data"])
+    if language == "ru" and event["kind"] == "rolled_back":
+        for english, russian in REASONS_RU.items():
+            data["reason"] = str(data.get("reason", "")).replace(english, russian)
+    return template.format_map(_Values(data, subject=event["subject"])).strip()
 
 
 def _post(url: str, payload: dict) -> None:

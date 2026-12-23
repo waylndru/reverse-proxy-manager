@@ -6,6 +6,10 @@ if [[ "${EUID}" -ne 0 ]]; then
     exit 1
 fi
 
+if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" != "-" ]]; then
+    # Resolve the path before leaving the caller's directory.
+    set -- "$1" "$2" "$(realpath -- "$3")"
+fi
 cd /opt/haproxy-manager
 if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" != "-" ]]; then
     [[ -r "$3" && -f "$3" ]] || { echo "ERROR: cannot read $3" >&2; exit 1; }

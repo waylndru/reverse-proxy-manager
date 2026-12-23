@@ -95,6 +95,28 @@ if sudo haproxy-managerctl user exists; then
 fi
 ```
 
+### `user disable-second-factor`
+
+```bash
+sudo haproxy-managerctl user disable-second-factor USERNAME
+```
+
+Signs in without one-time codes again, for example after losing the phone. The
+password stays the same.
+
+## Copy commands
+
+### `copy restore`
+
+```bash
+sudo haproxy-managerctl copy restore FILE
+```
+
+Asks for the passphrase, stops the manager, replaces its data with the copy and
+starts it again. HAProxy keeps running with its current configuration until you
+sign in and apply the restored one. A wrong passphrase or a damaged file changes
+nothing. See [copies on another machine](STORAGE.md#copies-on-another-machine).
+
 ## Session commands
 
 ### `sessions list`

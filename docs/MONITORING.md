@@ -14,6 +14,21 @@ Draining or stopping a server goes through the privileged helper.
 The manager reads statistics every 2 seconds while somebody is watching and
 every 10 seconds otherwise.
 
+## When a service counts as working
+
+A server that accepts connections may still answer every request with an error.
+So the manager opens every published site through HAProxy once a minute, and
+also counts the answers real visitors get. For a service behind a sign-in or a
+network limit it asks the server directly.
+
+- **Not answering**: no server passes its check, or the site gives no answer.
+- **Answers with an error**: the site returns a 5xx code twice in a row, or most
+  visitors get one.
+- **Slower than usual**: responses take much longer than the usual time of this
+  service.
+
+The map, the notifications and the status page all use this state.
+
 ## What is kept
 
 | Data | Where | How long |
@@ -37,7 +52,17 @@ erases the history and nothing else.
   `subject`, `data`, `ts` and a readable `text`.
 
 Messages are sent when a server or HAProxy itself stops or returns, a
-certificate is about to expire, and a configuration is rolled back.
+certificate is about to expire, a site starts or stops answering with errors,
+a nightly copy fails, and a configuration is rolled back. A weekly summary can
+be switched on.
+
+### Telegram buttons
+
+With **Let the bot take commands** switched on, the bot understands `/status`,
+`/services`, `/blocked` and `/undo`, and asks whether to keep a change that waits
+for confirmation. It obeys only the configured chat, so anybody who can write
+there can close services: use a private chat. The manager asks Telegram for new
+messages itself, no port has to be open.
 
 ## Applying with a safety net
 

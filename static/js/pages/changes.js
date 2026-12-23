@@ -1,12 +1,12 @@
 import { html, useState, useEffect, Lamp, Action, Button, Switch, Select, Field, Note, useLoad, confirmAction } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, refreshReview, dateTime, milliseconds, bytes, toast } from '../core.js';
+import { t, tn, store, api, attempt, refresh, refreshReview, dateTime, milliseconds, bytes, toast, lineStyle } from '../core.js';
 import { EventList } from './overview.js';
 
 const FIELDS = {
   name: 'Name', mode: 'Kind', balance: 'How to share the load', health_check: 'Check with an HTTP request', health_check_interval: 'Check every', health_check_uri: 'Page to request', ssl_to_backend: 'The servers expect HTTPS', ssl_verify: 'Verify their certificate', ssl_server_name: 'Name in the certificate', sticky_sessions: 'Keep a visitor on one server',
   enabled: 'Switched on', extra_config: 'Extra HAProxy directives', forward_headers: 'Tell the application the visitor address', security_headers: 'Add browser security headers', compression: 'Compress text responses', maintenance: 'Closed for maintenance', maintenance_message: 'What visitors read meanwhile', rate_limit: 'Requests per minute from one address',
   allow_networks: 'Only these networks may enter', auth_users: 'Password at the door', bind_address: 'Listen on address', bind_port: 'Port', ssl_enabled: 'Encrypted (TLS)', ssl_cert_id: 'Certificate', certificate_set_id: 'Certificate set', ssl_strict_sni: 'Refuse unknown host names', http_to_https: 'Send everyone to HTTPS', default_backend_id: 'Everything else goes to', maxconn: 'Connection limit', rules: 'Rules',
-  default_certificate_id: 'Default certificate', domains: 'Host names', target_address: 'Server address', target_port: 'Port', value: 'Value', certificates: 'Certificates',
+  default_certificate_id: 'Default certificate', title: 'Name for people', sso: 'Only after signing in', sso_users: 'Who may enter', sso_open_paths: 'Open without signing in', status_page: 'Show on the public status page', domains: 'Host names', target_address: 'Server address', target_port: 'Port', value: 'Value', certificates: 'Certificates',
 };
 const KINDS = { service: 'Service', entry: 'Entry point', passthrough: 'Passed through', certificate_set: 'Certificate set', setting: 'Setting' };
 const ACTIONS = { added: 'new', removed: 'deleted', changed: 'changed' };
@@ -19,9 +19,10 @@ function show(value) {
   if (typeof value === 'object') return [value.address && `${value.address}:${value.port}`, value.weight !== 100 && value.weight != null && `${t('Weight')} ${value.weight}`, value.enabled === 0 && t('Switched off')].filter(Boolean).join(', ');
   return String(value);
 }
-const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'forward_acme', 'ssl_crt_list']);
+const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'forward_acme', 'ssl_crt_list', 'sso', 'status_page']);
 
 const SETTINGS = {
+  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page',
   global_maxconn: 'Connection limit', timeout_connect: 'Connecting to a server', timeout_client: 'Silence from a visitor', timeout_server: 'Silence from a server', timeout_tunnel: 'Silence in WebSocket and TCP',
   stats_enabled: 'HAProxy statistics page', stats_port: 'Statistics port', stats_user: 'Statistics user', stats_pass: 'Statistics password', global_extra: 'Extra directives in global', defaults_extra: 'Extra directives in defaults',
 };
@@ -33,7 +34,7 @@ function narrow({ before, after }) {
   return (gone.length || added.length ? [gone, added] : [before, after]).map(lines => lines.map(tidy));
 }
 function Item({ item }) {
-  return html`<li class="change ${item.action}"><header><b>${item.kind === 'setting' ? t(SETTINGS[item.name] || item.name) : item.name}</b><span class="muted">${t(KINDS[item.kind])}</span><em>${t(ACTIONS[item.action])}</em></header>
+  return html`<li class="change ${item.action}"><header>${item.kind === 'service' ? html`<span class="line-tag" style=${lineStyle(store.backends.find(backend => backend.name === item.name))}>${item.name}</span>` : html`<b>${item.kind === 'setting' ? t(SETTINGS[item.name] || item.name) : item.name}</b>`}<span class="muted">${t(KINDS[item.kind])}</span><em>${t(ACTIONS[item.action])}</em></header>
     ${item.fields.map(field => { const name = field.field.startsWith('server ') ? t('Server {name}', { name: field.field.slice(7) }) : t(FIELDS[field.field] || field.field); const cast = value => (flags.has(field.field) ? show(Boolean(value)) : show(value)); const [before, after] = narrow(field); return html`<div class="change-field"><span>${name}</span><del>${cast(before)}</del><ins>${cast(after)}</ins></div>`; })}</li>`;
 }
 function Diff({ text }) {

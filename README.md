@@ -1,28 +1,46 @@
 # HAProxy Manager
 
-A control room for one HAProxy server. It shows live traffic from every port to
-every server, publishes a service in one form, and puts the previous
-configuration back by itself when a change breaks a site.
+A control room for one HAProxy server, drawn as a transit map. Every service is
+a line, every host name a stop, and the trains are real requests. It publishes
+a service in one form, turns scanners away, signs people in once for all
+services, and puts the previous configuration back by itself when a change
+breaks a site.
 
-![Traffic scheme: ports, addresses, services and servers](docs/images/overview.png)
+![Map: entry points, addresses, services and servers](docs/images/overview.png)
 
-The interface is in English and Russian, has day and night themes and works on
+The interface is in English and Russian, has light and dark themes and works on
 a phone.
 
 ## What it does
 
 ### Shows what is going on
 
-- **Live scheme.** Ports, host names, services and servers on one board. Line
-  width follows real traffic; a stopped server turns red within seconds.
+- **Live map.** Entry points, host names, services and servers. A train runs
+  for every request; a line that stops answering is named in the headline.
+- **Honest state.** Every site is opened the way a visitor does it once a
+  minute. An open port with an application that only returns errors is not
+  "working", and a service that became slower than usual is reported.
 - **History.** Requests, errors, traffic and response time for up to 30 days,
   and daily availability of every service.
 - **Requests.** A live access log with filters, top clients, pages and errors.
   It is kept in memory only and never stores query strings.
 - **Needs attention.** Finds rules that can never match, host names without a
   certificate, expiring certificates, services nobody checks, and more.
-- **Notifications.** Telegram or a webhook when a server stops or returns, a
-  certificate is about to expire, or a change was undone.
+- **Status page** on its own address for the people who use your services.
+
+![A service: its addresses, servers and history](docs/images/service.png)
+
+### Protects
+
+- **Scanners are turned away** at the entrance after a few suspicious requests,
+  without a reload. Block or let in any address with one click.
+- **One sign-in for all services.** People sign in once and open what you
+  allowed them. HAProxy checks the pass itself.
+- **Per service**: allowed networks, password at the door, request rate limit,
+  maintenance page, security headers, compression.
+- **Second factor** for the manager itself, with recovery codes.
+
+![Protection: who is turned away and why](docs/images/protection.png)
 
 ### Changes things safely
 
@@ -34,15 +52,14 @@ a phone.
 - **Confirm or revert.** Optionally the change is also undone unless you confirm
   it in time, in case it cut off your own access.
 - **Restore points.** Any earlier configuration comes back with one click.
+- **Encrypted copies** every night to WebDAV or SFTP, restored with one command.
 
 ![Reviewing changes before applying them](docs/images/changes.png)
 
 ### Manages HAProxy
 
-- **Publish a service**: enter where it runs and its public address. The
-  manager detects HTTP or HTTPS and creates the service, rule and health check.
-- **Protection per service**: allowed networks, password at the door, request
-  rate limit, maintenance page, security headers, compression.
+- **Publish a service**: enter where it runs and its public address, or let the
+  manager **find applications in your network** and pick one.
 - **Servers**: load balancing, health checks, sticky visitors, draining and
   stopping a server without a reload.
 - **Entry points**: HTTP and TCP, ordered rules by host, path, host with path,
@@ -51,16 +68,20 @@ a phone.
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
   the request, and what HAProxy answers.
+- **Telegram bot**: messages about trouble, and buttons to keep or undo a
+  change, close a service for maintenance or see who is blocked.
 - **Import** of an existing `haproxy.cfg`. What has no field is kept in extra
   directives or reported.
 
-![Route check](docs/images/route.png)
-
 <details><summary>More screenshots</summary>
 
+![Dark theme](docs/images/overview-dark.png)
+![Services](docs/images/services.png)
 ![Requests](docs/images/requests.png)
-![Night theme](docs/images/overview-dark.png)
-![Services in the night theme](docs/images/services.png)
+![People and what they may open](docs/images/people.png)
+![Route check](docs/images/route.png)
+![Page with the services open to a visitor](docs/images/visitor.png)
+![Status page](docs/images/status.png)
 
 </details>
 
@@ -168,6 +189,7 @@ configuration.
 
 ## Documentation
 
+- [Protection, sign-in page and status page](docs/ACCESS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
 - [Authentication and account recovery](docs/AUTHENTICATION.md)
 - [Certificates, HTTP-01 and Cloudflare DNS-01](docs/CERTIFICATES.md)
@@ -333,8 +355,9 @@ addresses are unaffected, so nobody can lock the owner out. See
 ## How it is built
 
 Python 3.12, FastAPI and SQLite on the server; Preact with htm in the browser,
-served as plain ES modules without a build step. No data leaves the server and
-nothing is loaded from other sites.
+served as plain ES modules without a build step. Nothing is loaded
+from other sites, and data leaves the server only for the notifications and
+copies you set up.
 
 | Path | Contents |
 | --- | --- |
@@ -342,6 +365,10 @@ nothing is loaded from other sites.
 | `app/changes.py`, `app/sitecheck.py`, `app/restore.py` | Review, apply, check sites, undo |
 | `app/metrics.py`, `app/accesslog.py`, `app/journal.py` | Live figures, requests, history and events |
 | `app/trace.py`, `app/insights.py`, `app/notify.py` | Route check, findings, notifications |
+| `app/guard.py`, `app/runtime.py` | Blocking clients without a reload |
+| `app/portal.py`, `app/passes.py`, `app/totp.py` | Sign-in page, status page, second factor |
+| `app/watch.py`, `app/discovery.py` | Opening sites like a visitor, finding applications |
+| `app/bot.py`, `app/offsite.py` | Telegram bot, encrypted copies |
 | `app/config_parser.py` | Import of an existing configuration |
 | `app/routes/` | HTTP API, one module per area |
 | `scripts/haproxy-manager-privileged` | Root-owned helper with a fixed list of commands |
@@ -368,6 +395,7 @@ the privileged helper.
 | 8888 | HAProxy Manager web UI (configurable) |
 | 8402 | ACME challenge server (localhost only) |
 | 8403/udp | Copy of the HAProxy access log for the live view (localhost only) |
+| 8405 | Sign-in and status pages, published by HAProxy (localhost only) |
 | 8404 | HAProxy stats page (configurable in Settings) |
 | 18000 + frontend ID | Generated localhost-only TLS termination listener when Passthrough is active |
 

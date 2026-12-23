@@ -84,11 +84,12 @@ required_files=(
     app/config_parser.py app/certificate_sets.py app/privileged.py app/__init__.py
     app/restore.py app/server.py app/acme_server.py app/locks.py app/routes/__init__.py
     static/index.html static/css/app.css static/js/app.js static/js/core.js static/vendor/preact-htm.js
+    static/css/portal.css static/js/map.js static/fonts/onest-latin.woff2 static/fonts/onest-cyrillic.woff2
     app/changes.py app/metrics.py app/journal.py requirements.lock scripts/haproxy-manager-privileged
     scripts/haproxy-managerctl
     deploy/haproxy-manager.service deploy/haproxy-manager.sudoers
     README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
-    docs/STORAGE.md docs/MONITORING.md
+    docs/STORAGE.md docs/MONITORING.md docs/ACCESS.md
 )
 for file in "${required_files[@]}"; do
     [[ -f "$SOURCE_DIR/$file" ]] || die "installation source is incomplete: missing $SOURCE_DIR/$file"
