@@ -32,9 +32,25 @@ step "One-line installation of $OLD"
 HPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
 healthy https
 [[ "$(version $APP)" == "${OLD#v}" ]]
-# Anything typed before the question is thrown away.
-{ sleep 3; echo "$PASSWORD"; sleep 1; echo "$PASSWORD"; sleep 3; } |
-    script -qec "haproxy-managerctl user create --username owner" /dev/null
+# Answers the questions the way a person at the terminal would.
+python3 - "$PASSWORD" <<'PY'
+import os, pty, sys
+
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execvp("haproxy-managerctl", ["haproxy-managerctl", "user", "create", "--username", "owner"])
+seen = b""
+for question in (b"New password: ", b"Confirm password: "):
+    while question not in seen:
+        seen += os.read(terminal, 1024)
+    os.write(terminal, sys.argv[1].encode() + b"\n")
+try:
+    while os.read(terminal, 1024):
+        pass
+except OSError:
+    pass
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
 sign_in https
 CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
 curl -fsSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
