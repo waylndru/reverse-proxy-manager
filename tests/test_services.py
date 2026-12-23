@@ -111,6 +111,11 @@ class ChangeReviewTests(ServiceFixture):
     def test_changes_are_named_and_secrets_hidden(self):
         before = restore.export_state(self.db)
         self.assertEqual(changes.compare_states(before, before), [])
+        older = restore.export_state(self.db)
+        for row in older["tables"]["backends"]:
+            for column in ("auth_users", "rate_limit", "allow_networks", "forward_headers"):
+                del row[column]
+        self.assertEqual(changes.compare_states(older, before), [])
         self.shop.name = "store"
         self.api.rate_limit = 10
         self.api.auth_users_json = '[{"username": "anna", "hash": "$6$secret"}]'

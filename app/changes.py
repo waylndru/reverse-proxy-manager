@@ -43,6 +43,7 @@ def _objects(state: dict) -> dict[tuple[str, str], dict]:
     objects: dict[tuple[str, str], dict] = {}
     for row in tables.get("backends", []):
         value = {key: item for key, item in row.items() if key not in IGNORED_FIELDS}
+        value["auth_users"] = json.loads(row.get("auth_users") or "[]")
         for server in tables.get("servers", []):
             if server["backend_id"] == row["id"]:
                 value[f"server {server['name']}"] = {
