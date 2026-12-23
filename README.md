@@ -92,7 +92,12 @@ a phone.
 
 ### One-line install
 
-On Ubuntu or Debian with `systemd`, run:
+Ubuntu 24.04, Debian 12 and Debian 13 are tested on every change. Any other
+Debian-based system with `systemd`, HAProxy 2.6 or newer and Python 3.10 or
+newer should work; the installer checks both versions. Ubuntu 22.04 ships
+HAProxy 2.4 and needs a [newer package](https://haproxy.debian.net) first.
+
+Run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh | sudo bash
@@ -134,31 +139,46 @@ sudo bash bootstrap.sh
 ```
 
 The installer will:
-1. Download the selected branch/tag to a temporary directory
-2. Install system packages: `haproxy`, `python3`, `openssl`, `certbot`
-3. Create a Python venv and install pinned dependencies
-4. Create the unprivileged `haproxy-manager` service account
+1. Download the latest release to a temporary directory
+2. Install the system packages that are missing, among them `haproxy`,
+   `python3-venv`, `openssl` and `certbot`
+3. Create the unprivileged `haproxy-manager` service account
+4. Create a Python environment with pinned dependencies
 5. Install a root-owned helper that accepts only HAProxy/Certbot operations
 6. Create a hardened systemd service with auto-start
 7. Set up the certbot deploy hook for auto-renewal
-8. Start the manager and verify its status endpoint
-9. Create the initial owner account or leave unattended installations locked
+8. Create the initial owner account or leave unattended installations locked
+9. Start the manager and verify its status endpoint
 
 ### Updating
 
-Run the same one-line command again. The installer recognizes an existing
-installation, creates a timestamped backup under
-`/var/backups/haproxy-manager/`, and preserves `data/` (the database,
-certificates and configuration backups). HAProxy configuration is not generated
-or applied by installation or update. An installation that still uses plain
-HTTP keeps doing so in unattended updates; pass `--tls` to switch.
+Run the same one-line command again, or `git pull` and `install.sh` in a clone
+kept outside `/opt/haproxy-manager`. The port, HTTPS mode, accounts, services,
+certificates and history stay as they are.
 
-To install a specific tag or commit, download `bootstrap.sh` and set `HPM_REF`
-when running it:
+- HAProxy keeps running and keeps its configuration, so published sites are not
+  interrupted. Only the manager stops for a few seconds, and with it the sign-in
+  and status pages it serves.
+- The previous version, its database and settings are saved under
+  `/var/backups/haproxy-manager/` first. If the new version does not start, the
+  installer puts them back by itself.
+- Packages that are already installed are not upgraded; that stays with `apt`.
+- An installation that still uses plain HTTP keeps doing so in unattended
+  updates; pass `--tls` to switch.
+
+Afterwards open **Changes**. When a new version generates a better HAProxy
+configuration, the difference is shown there and waits for **Apply**.
+
+To install a certain release, branch or commit, name it in `HPM_REF`:
 
 ```bash
-sudo HPM_REF=v1.0.0 bash bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh \
+  | sudo HPM_REF=v2.3.0 bash
 ```
+
+Going back to an older release this way is not supported, because its database
+may be older too. Use the pre-update backup instead, as described in
+[Update diagnostics](docs/LOGGING.md#update-diagnostics).
 
 ### Running
 
@@ -362,7 +382,7 @@ addresses are unaffected, so nobody can lock the owner out. See
 
 ## How it is built
 
-Python 3.12, FastAPI and SQLite on the server; Preact with htm in the browser,
+Python, FastAPI and SQLite on the server; Preact with htm in the browser,
 served as plain ES modules without a build step. Nothing is loaded
 from other sites, and data leaves the server only for the notifications and
 copies you set up.
@@ -389,12 +409,14 @@ Every page uses the JSON API under `/api/`; the list of endpoints is in
 ## Tests
 
 ```bash
+pip install -r requirements-dev.lock
 python -m unittest discover -s tests
 node tests/check_static_js.mjs
 ```
 
-CI also installs the manager on a clean Ubuntu machine, updates it and checks
-the privileged helper.
+CI also takes clean Ubuntu and Debian systems, installs an older release with the
+one-line command, updates it, breaks an update on purpose and checks that
+nothing was lost (`tests/install.sh`).
 
 ## Ports used
 

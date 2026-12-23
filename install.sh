@@ -390,6 +390,8 @@ fi
 if [[ -d "$VENV.new" ]]; then
     [[ ! -d "$VENV" ]] || mv "$VENV" "$VENV.old"
     mv "$VENV.new" "$VENV"
+    # Its scripts, such as bin/pip, name the directory they were made in.
+    grep -rlIF "$VENV.new" "$VENV/bin" "$VENV/pyvenv.cfg" | xargs -r sed -i "s|$VENV\.new|$VENV|g"
 fi
 
 echo "[6/9] Installing the privileged helper and the systemd service..."

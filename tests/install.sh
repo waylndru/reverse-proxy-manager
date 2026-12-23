@@ -14,7 +14,7 @@ PASSWORD="Install-test-1!"
 WORK="$(mktemp -d)"
 trap 'echo "FAILED at line $LINENO" >&2; journalctl -u haproxy-manager -n 40 --no-pager >&2' ERR
 
-step() { printf '\n##### %s\n' "$*"; }
+step() { printf '\n##### %s %s\n' "$(date +%T)" "$*"; }
 version() { sed -n 's/^app = FastAPI(.*version="\([^"]*\)".*/\1/p' "$1/app/main.py"; }
 healthy() { curl -fsSk --max-time 5 "$1://127.0.0.1:8888/healthz" | grep -q ok; }
 sign_in() {
@@ -38,7 +38,8 @@ import os, pty, sys
 
 pid, terminal = pty.fork()
 if pid == 0:
-    os.execvp("haproxy-managerctl", ["haproxy-managerctl", "user", "create", "--username", "owner"])
+    os.execvp("haproxy-managerctl", ["haproxy-managerctl", "user", "create", "--username", "owner",
+                                       "--display-name", "Owner"])
 seen = b""
 for question in (b"New password: ", b"Confirm password: "):
     while question not in seen:
@@ -69,6 +70,7 @@ grep -qx 'HPM_HSTS=false' /etc/default/haproxy-manager
 [[ "$(systemctl show -p User --value haproxy-manager)" == haproxy-manager ]]
 [[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)" == "$haproxy_started" ]]
 [[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
+$APP/venv/bin/pip --version > /dev/null
 
 step "The privileged helper works and refuses foreign directives"
 runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check < /etc/haproxy/haproxy.cfg
@@ -76,6 +78,21 @@ if printf 'global\n lua-load /tmp/x.lua\n' |
    runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check; then
     false
 fi
+
+step "The documented way back to the older version, and forward again"
+BACKUP="$(ls -d /var/backups/haproxy-manager/pre-update-* | head -n 1)"
+mkdir "$WORK/previous"
+tar -xzf "$BACKUP/project.tar.gz" -C "$WORK/previous" --exclude=./data
+bash "$WORK/previous/install.sh" --non-interactive --yes > /dev/null
+systemctl stop haproxy-manager
+install -o haproxy-manager -g haproxy-manager -m 0600 \
+    "$BACKUP/haproxy_manager.db" $APP/data/haproxy_manager.db
+systemctl start haproxy-manager
+for _ in {1..20}; do ! healthy https 2>/dev/null || break; sleep 1; done
+[[ "$(version $APP)" == "${OLD#v}" ]]
+data_kept https
+bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
+data_kept https
 
 step "An update that does not start is undone"
 cp -r "$SOURCE" "$WORK/broken"

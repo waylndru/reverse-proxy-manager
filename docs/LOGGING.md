@@ -251,7 +251,12 @@ addresses, domain names, URL paths and User-Agent strings.
 
 An update preserves `/opt/haproxy-manager/data/`, creates a pre-update backup
 under `/var/backups/haproxy-manager/`, and preserves existing entries in
-`/etc/default/haproxy-manager` while replacing only the selected `PORT`.
+`/etc/default/haproxy-manager` while replacing only `PORT` and `HPM_TLS`.
+
+If anything fails after the backup was made, or the new version does not answer
+within 30 seconds, the installer prints the service log, puts the previous
+files, Python environment, database and settings back and starts them. Before
+that point the running version is not touched.
 
 The installer prints the exact pre-update backup directory. To find recent
 backups later:
@@ -273,9 +278,27 @@ sudo systemctl status haproxy-manager --no-pager -l
 sudo journalctl -u haproxy-manager -n 200 --no-pager
 ```
 
-Each pre-update directory contains `project.tar.gz`. When SQLite was available,
-it also contains a consistent `haproxy_manager.db` backup made with SQLite's
-backup API.
+Each pre-update directory contains:
+
+- `project.tar.gz`: the program and `data/`, without the Python environment;
+- `haproxy_manager.db`: a consistent copy of the database;
+- `environment`: the former `/etc/default/haproxy-manager`.
+
+To return to such a version later, unpack it and install it like any other
+source, then put its database back:
+
+```bash
+BACKUP=/var/backups/haproxy-manager/pre-update-…   # the directory to return to
+sudo mkdir /root/hpm-previous
+sudo tar -xzf "$BACKUP/project.tar.gz" -C /root/hpm-previous --exclude=./data
+sudo bash /root/hpm-previous/install.sh --non-interactive --yes
+sudo systemctl stop haproxy-manager
+sudo install -o haproxy-manager -g haproxy-manager -m 0600 \
+  "$BACKUP/haproxy_manager.db" /opt/haproxy-manager/data/haproxy_manager.db
+sudo systemctl start haproxy-manager
+```
+
+Backups are never deleted automatically. Remove directories you no longer need.
 
 ## Minimal incident bundle
 
