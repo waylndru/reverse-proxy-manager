@@ -21,8 +21,11 @@ class DatagramFixture(ServiceFixture):
         super().setUp()
         self.rule(self.shop, "shop.example.com")
         able = patch.object(engines, "supports_http3", return_value=True)
-        able.start()
-        self.addCleanup(able.stop)
+        # The account of an installed manager, which a test machine does not have.
+        account = patch.object(helper, "app_ids", return_value=(12345, 12345))
+        for replaced in (able, account):
+            replaced.start()
+            self.addCleanup(replaced.stop)
 
     def port(self, **values):
         return services.publish_port(schemas.PortPublish(**{
