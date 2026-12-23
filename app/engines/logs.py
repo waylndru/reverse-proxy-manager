@@ -4,6 +4,7 @@ import json
 import re
 from collections import OrderedDict
 
+from .. import rdp
 from . import applied
 
 NO_SERVER = "<NOSRV>"
@@ -105,10 +106,20 @@ class Caddy:
             term="" if status else "PR--",
         )
 
+    @staticmethod
+    def _inside(tables: dict) -> set[int]:
+        """Ports of RDP entries and the inner ones behind them."""
+        entries = {row["id"]: row["bind_port"] for row in tables.get("frontends", []) if row.get("rdp") and row["enabled"]}
+        return set(entries.values()) | {rdp.default_port(item) for item in entries} | {
+            rdp.rule_port(rule["id"]) for rule in tables.get("routing_rules", []) if rule["frontend_id"] in entries
+        }
+
     def _connection(self, value: dict) -> dict | None:
         upstream = self._dials.pop(value["remote"], "")
         udp = value.get("network") == "udp"
         port = value.get("local", "").rpartition(":")[2]
+        if upstream.endswith(f":{rdp.LISTEN[1]}") or port.isdigit() and int(port) in self._inside(applied.tables()):
+            return None  # described by the RDP dispatcher
         if not port and not upstream:
             return None  # an ordinary site; its requests are logged one by one
         tables = applied.tables()
@@ -138,12 +149,23 @@ class Caddy:
         )
 
 
+def computer(value: dict) -> dict:
+    """An RDP session, described by our own dispatcher."""
+    entry = _entry(
+        "rdp", value["ip"], value["fe"], value["be"], "", tls=bool(value["host"]), host=value["host"],
+        bytes=value["bytes"], ms=value["ms"], term=value["why"], ua=value["user"],
+    )
+    return {**entry, "srv": value["srv"], "in": value["in"]}
+
+
 _caddy = Caddy()
 
 
 def parse(line: str) -> dict | None:
     try:
         value = json.loads(line[line.index("{"):])
+        if value.get("type") == "rdp":
+            return computer(value)
         return _caddy.parse(value) if "logger" in value else nginx(value)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None

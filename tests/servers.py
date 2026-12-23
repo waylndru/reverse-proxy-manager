@@ -81,6 +81,42 @@ def packets() -> None:
                 server.sendto(b"udp says " + data, client)
 
 
+def computer(port: int, name: str, certificate: str) -> None:
+    """Remote Desktop up to the encrypted part, where it repeats everything after its name."""
+    listener = socket.create_server(("127.0.0.1", port))
+
+    def session(connection: socket.socket) -> None:
+        try:
+            if len(connection.recv(100)) < 19:
+                return  # a health check
+            connection.sendall(bytes.fromhex("030000130ed000001234000200080008000000"))
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(certificate)
+            with server.wrap_socket(connection, server_side=True) as inside:
+                while data := inside.recv(100):
+                    inside.sendall(f"{name} says ".encode() + data)
+        except OSError:
+            pass
+
+    while True:
+        threading.Thread(target=session, args=(listener.accept()[0],), daemon=True).start()
+
+
+def desktop(name: str, address: str = "127.0.0.1") -> ssl.SSLSocket:
+    """Connect like the Remote Desktop program: the name comes after the first answer."""
+    connection = socket.create_connection((address, 3389), 5)
+    connection.settimeout(8)
+    connection.sendall(bytes.fromhex("030000130ee00000000000010008000b000000"))
+    answer = connection.recv(100)
+    assert answer[11:12] == b"\x02" and answer[15] == 8, answer.hex()
+    return context.wrap_socket(connection, server_hostname=name)
+
+
+def said(session: ssl.SSLSocket) -> bytes:
+    session.sendall(b"hi")
+    return session.recv(100)
+
+
 def ask_udp(address: str = "127.0.0.1", port: int = 9300) -> bytes:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(2)
@@ -113,6 +149,14 @@ def working(name: str) -> None:
     with socket.create_connection(("127.0.0.1", 9100), 5) as connection:
         connection.sendall(b"hi")
         assert connection.recv(100) == b"tcp says hi", name
+    for computer_name in ("one", "two"):
+        with desktop(f"{computer_name}.example.com") as session:
+            assert said(session) == f"{computer_name} says hi".encode(), (name, computer_name)
+    try:
+        with desktop("three.example.com") as session:
+            raise AssertionError(f"{name} knows a computer that is not there: {said(session)}")
+    except OSError:
+        pass
     if carries_udp:
         assert ask_udp() == b"udp says hi", f"{name} does not carry UDP"
     assert is_running(COMPANION) == (carries_udp and name == "haproxy"), name
@@ -128,7 +172,7 @@ def working(name: str) -> None:
     for question in ("is-active", "is-enabled"):
         assert subprocess.run(["systemctl", question, "--quiet", "nginx.service"]).returncode, (name, question)
     assert call("GET", "/api/status")["engine"] == name
-    print(f"   {name} {call('GET', '/api/status')['version']} serves HTTP, TCP{' and UDP' if carries_udp else ''}", flush=True)
+    print(f"   {name} {call('GET', '/api/status')['version']} serves HTTP, TCP, RDP{' and UDP' if carries_udp else ''}", flush=True)
 
 
 def job() -> dict:
@@ -204,6 +248,32 @@ def manage(name: str, server: str = "") -> None:
     working(server or name)
 
 
+def sessions_stay() -> None:
+    """Nobody's session ends because of the manager or of another change."""
+    print("an open RDP session outlives the manager and a change", flush=True)
+    with desktop("one.example.com") as session:
+        assert said(session) == b"one says hi"
+        subprocess.run(["systemctl", "restart", "haproxy-manager.service"], check=True)
+        for _ in range(60):
+            time.sleep(1)
+            try:
+                if call("GET", "/api/status"):
+                    break
+            except OSError:
+                continue
+        backend = call("POST", "/api/services/rdp", {"hostname": "four.example.com", "address": "127.0.0.1", "target_port": 9012})
+        assert call("POST", "/api/changes/apply", {})["ok"]
+        with desktop("four.example.com") as other:
+            assert said(other) == b"two says hi"
+        assert said(session) == b"one says hi", "the session was cut"
+        assert backend["name"] == "rdp-four"
+    time.sleep(1)
+    entries = [item for item in call("GET", "/api/requests") if item["type"] == "rdp"]
+    assert any((item["host"], item["be"], item["srv"]) == ("one.example.com", "rdp-one", "main") for item in entries), entries
+    live = call("POST", "/api/trace", {"url": "rdp://one.example.com"})
+    assert live["outcome"] == "backend" and live["live"]["computer"], live
+
+
 def open_udp() -> None:
     call("POST", "/api/services/port", {
         "name": "packets", "protocol": "udp", "port": 9300, "address": "127.0.0.1", "target_port": 9002,
@@ -252,6 +322,15 @@ def main() -> None:
     threading.Thread(target=Web(("127.0.0.1", 9000), Site).serve_forever, daemon=True).start()
     threading.Thread(target=echo, daemon=True).start()
     threading.Thread(target=packets, daemon=True).start()
+    pair = "/tmp/computers.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=computer",
+        "-keyout", pair, "-out", f"{pair}.crt",
+    ], check=True, capture_output=True)
+    with open(pair, "a") as file:
+        file.write(Path(f"{pair}.crt").read_text())
+    for port, name in ((9011, "one"), (9012, "two")):
+        threading.Thread(target=computer, args=(port, name, pair), daemon=True).start()
     call("POST", "/api/auth/login", {"username": sys.argv[1], "password": sys.argv[2]})
     app = call("POST", "/api/backends", {
         "name": "app", "mode": "http", "balance": "roundrobin",
@@ -270,9 +349,12 @@ def main() -> None:
     call("POST", "/api/frontends", {
         "name": "stream", "bind_address": "*", "bind_port": 9100, "mode": "tcp", "default_backend_id": raw["id"],
     })
+    for name, port in (("one", 9011), ("two", 9012)):
+        call("POST", "/api/services/rdp", {"hostname": f"{name}.example.com", "address": "127.0.0.1", "target_port": port})
     assert call("POST", "/api/changes/apply", {})["ok"]
     working("haproxy")
     manage("haproxy")
+    sessions_stay()
 
     print("UDP needs nginx", flush=True)
     open_udp()

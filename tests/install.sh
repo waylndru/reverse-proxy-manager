@@ -75,6 +75,7 @@ grep -qx 'HPM_HSTS=false' /etc/default/haproxy-manager
 [[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)" == "$haproxy_started" ]]
 [[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
 $APP/venv/bin/pip --version > /dev/null
+systemctl is-active --quiet reverse-proxy-rdp.socket
 
 step "The privileged helper works and refuses foreign directives"
 runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check < /etc/haproxy/haproxy.cfg

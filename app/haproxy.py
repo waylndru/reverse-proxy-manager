@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy.orm import Session
 
-from . import certificate_sets, models, protection
+from . import certificate_sets, models, protection, rdp
 from .privileged import PrivilegedOperationError, run_helper
 from .safety import bind_addresses_overlap, protocols, tls_domains_overlap
 
@@ -233,6 +233,9 @@ def collect(db: Session) -> Topology:
             generated_proxy_names.add(f"hpm_pt_acme_{route.id}")
         generated_proxy_names.add(f"hpm_terminated_{route.frontend_id}")
         generated_proxy_names.add(f"hpm_tls_terminate_{route.frontend_id}")
+    for item in frontends:
+        if item.rdp:
+            generated_proxy_names |= {f"hpm_rdp_{item.id}", f"hpm_rdp_to_{item.id}"}
     collisions = sorted(real_proxy_names & generated_proxy_names)
     if collisions:
         raise ValueError(
@@ -304,7 +307,19 @@ def collect(db: Session) -> Topology:
         for frontend in matching_http_frontends:
             acme_routes_by_frontend.setdefault(frontend.id, []).append(route)
 
+    inside = {port: fe for fe in frontends if fe.rdp for port, _name, _backend in rdp_ways(fe)}
+    for frontend in frontends:
+        owner = inside.get(frontend.bind_port)
+        if owner and frontend.mode != "udp" and bind_addresses_overlap("127.0.0.1", frontend.bind_address):
+            raise ValueError(
+                f"Port 127.0.0.1:{frontend.bind_port} is needed by '{owner.name}' itself and "
+                f"conflicts with frontend '{frontend.name}'"
+            )
+
     for fe in frontends:
+        for _port, _name, backend in rdp_ways(fe) if fe.rdp else ():
+            if backend.ssl_to_backend or any(server.ssl for server in backend.servers):
+                raise ValueError(f"'{backend.name}': RDP computers encrypt by themselves, switch off TLS to the server")
         if fe.default_backend and not fe.default_backend.enabled:
             raise ValueError(f"Frontend '{fe.name}' references disabled backend '{fe.default_backend.name}'")
         for backend in [fe.default_backend, *(rule.backend for rule in fe.routing_rules)]:
@@ -323,6 +338,42 @@ def collect(db: Session) -> Topology:
     return Topology(
         frontends, backends, passthrough_routes, routes_by_frontend, acme_routes_by_frontend
     )
+
+
+# A locked screen may stay silent for hours; dead connections are found by keep-alive packets.
+RDP_TIMEOUT = "24h"
+
+
+def rdp_ways(frontend: models.Frontend) -> list[tuple[int, str, models.Backend]]:
+    """Inner ports of an RDP entry: (port, name of the computer or "", service)."""
+    rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
+    ways = [(rdp.rule_port(rule.id), rule.match_value.lower(), rule.backend) for rule in rules if rule.backend]
+    if frontend.default_backend:
+        ways.append((rdp.default_port(frontend.id), "", frontend.default_backend))
+    return ways
+
+
+def _rdp_lines(entries: list[models.Frontend]) -> list[str]:
+    """The way from the dispatcher, which has found out the name, to the services."""
+    lines = []
+    for frontend in entries:
+        ways = rdp_ways(frontend)
+        lines += [
+            f"backend hpm_rdp_to_{frontend.id}", "    mode tcp", f"    timeout tunnel {RDP_TIMEOUT}",
+            f"    server dispatcher {rdp.LISTEN[0]}:{rdp.LISTEN[1]} send-proxy", "",
+        ]
+        if not ways:
+            continue
+        lines.append(f"frontend hpm_rdp_{frontend.id}")
+        lines += [f"    bind 127.0.0.1:{port} accept-proxy name {name or 'default'}" for port, name, _backend in ways]
+        lines += ["    mode tcp", "    option tcplog"]
+        lines += [
+            f"    use_backend {backend.name} if {{ so_name {name} }}" for _port, name, backend in ways if name
+        ]
+        if frontend.default_backend:
+            lines.append(f"    default_backend {frontend.default_backend.name}")
+        lines.append("")
+    return lines
 
 
 def generate_config(db: Session) -> str:
@@ -470,8 +521,11 @@ def generate_config(db: Session) -> str:
 
         if fe.mode == "tcp":
             config_lines.append(f"    option tcplog")
+            if fe.rdp:
+                config_lines.append("    option clitcpka")
+                config_lines.append(f"    default_backend hpm_rdp_to_{fe.id}")
             has_sni = any(r.rule_type == "sni" for r in fe.routing_rules)
-            if has_sni and not fe.ssl_enabled:
+            if has_sni and not fe.ssl_enabled and not fe.rdp:
                 config_lines.append(f"    tcp-request inspect-delay 5s")
                 config_lines.append(f"    tcp-request content accept if {{ req_ssl_hello_type 1 }}")
         else:
@@ -510,7 +564,7 @@ def generate_config(db: Session) -> str:
                 )
 
         acl_names = set(re.findall(r"^\s*acl\s+(\S+)", fe.extra_config or "", re.MULTILINE))
-        for rule in sorted(fe.routing_rules, key=lambda r: (r.priority, r.id)):
+        for rule in [] if fe.rdp else sorted(fe.routing_rules, key=lambda r: (r.priority, r.id)):
             backend = db.get(models.Backend, rule.backend_id)
             if not backend:
                 continue
@@ -530,7 +584,7 @@ def generate_config(db: Session) -> str:
                 condition = f"{host_acl} {acl_name}"
             config_lines.append(f"    use_backend {backend.name} if {condition}")
 
-        if fe.default_backend:
+        if fe.default_backend and not fe.rdp:
             config_lines.append(f"    default_backend {fe.default_backend.name}")
 
         if fe.extra_config:
@@ -566,6 +620,10 @@ def generate_config(db: Session) -> str:
             )
             config_lines.append("")
 
+    entries = [fe for fe in frontends if fe.rdp]
+    config_lines.extend(_rdp_lines(entries))
+    computers = {backend.id for fe in entries for _port, _name, backend in rdp_ways(fe)}
+
     config_lines.extend(protection.userlist_lines(backends))
 
     for be in backends:
@@ -578,6 +636,11 @@ def generate_config(db: Session) -> str:
 
         if be.sticky_sessions and be.mode == "http":
             config_lines.append(f"    cookie SERVERID insert indirect nocache")
+
+        if be.id in computers:
+            config_lines.append("    option srvtcpka")
+            if "timeout tunnel" not in (be.extra_config or ""):
+                config_lines.append(f"    timeout tunnel {RDP_TIMEOUT}")
 
         config_lines.extend(protection.rule_lines(be, portal))
 

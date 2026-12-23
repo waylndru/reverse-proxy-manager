@@ -56,6 +56,8 @@ def parse_line(line: str) -> dict | None:
     if match:
         if match["be"].startswith("hpm_tls_terminate_"):
             return None  # the decrypted half is logged as requests
+        if match["be"].startswith("hpm_rdp_") or match["fe"].startswith("hpm_rdp_"):
+            return None  # the RDP dispatcher describes these itself
         return {
             "type": "tcp", "ip": match["ip"].removeprefix("::ffff:"), "fe": match["fe"],
             "tls": bool(match["tls"]), "be": match["be"], "srv": match["srv"],

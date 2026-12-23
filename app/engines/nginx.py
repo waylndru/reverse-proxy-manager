@@ -8,10 +8,10 @@ port, together with the address of the visitor.
 
 import re
 
-from .. import passes, protection
+from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names, dns_name_matches
-from ..haproxy import _internal_tls_port, _target, alt_svc
-from .extras import ALWAYS, Answer, Condition, HeaderChange
+from ..haproxy import RDP_TIMEOUT, _internal_tls_port, _target, alt_svc
+from .extras import ALWAYS, Answer, Condition, HeaderChange, milliseconds
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
 
 BLOCKED_HTTP = "# hpm:blocked-http"
@@ -474,20 +474,57 @@ class Writer:
             f"    proxy_timeout {_seconds(self.plan.timeout('tunnel', service))};",
         ]
 
+    @staticmethod
+    def _stream_target(service: Service) -> str:
+        if not service.servers:
+            return NOWHERE
+        if not service.backend.networks:
+            return service.name
+        return f"$hpm_gate_{service.backend.id}"
+
+    @staticmethod
+    def _refusals(stream: Stream) -> list[str]:
+        lines: list[str] = []
+        for answer in stream.extras.answers:
+            for alternative in answer.when:
+                networks = [value for test in alternative for value in test.values]
+                if any(test.negate for test in alternative) or len(alternative) != 1:
+                    if answer.when != ALWAYS and all(test.negate for test in alternative) and len(answer.when) == 1:
+                        lines += [*(f"    allow {value};" for value in networks), "    deny all;"]
+                        continue
+                    raise ValueError(f"'{stream.frontend.name}': this tcp-request rule cannot be carried over to nginx")
+                lines += [f"    deny {value};" for value in networks]
+        return lines
+
+    def computers(self, stream: Stream) -> list[str]:
+        """An RDP entry: to the dispatcher, which finds out the name, and back from it."""
+        frontend = stream.frontend
+        lines = [
+            "server {", f"    listen {self._stream_address(frontend)} so_keepalive=on;", *self._refusals(stream),
+            f"    proxy_pass {rdp.LISTEN[0]}:{rdp.LISTEN[1]};", "    proxy_protocol on;",
+            f"    proxy_connect_timeout {_seconds(self.plan.timeout('connect'))};",
+            f"    proxy_timeout {_seconds(milliseconds(RDP_TIMEOUT))};",
+            *(f"    {line}" for line in stream.native.splitlines()), "}", "",
+        ]
+        for port, service in stream.ways():
+            # The visitor is known again, so networks and balancing work as usual.
+            lines += [
+                "server {", f"    listen 127.0.0.1:{port} proxy_protocol;", "    set_real_ip_from 127.0.0.1;",
+                f"    proxy_pass {self._stream_target(service)};", "    proxy_socket_keepalive on;",
+                *self._stream_timeouts(service), "}", "",
+            ]
+        return lines
+
     def stream(self, stream: Stream) -> list[str]:
         frontend, lines = stream.frontend, []
         if not stream.services:
             return []
+        if frontend.rdp:
+            return self.computers(stream)
         if len(stream.certificates) > 1:
             self.plan.note("different", "stream_certificates", frontend.name)
 
-        def target(service: Service) -> str:
-            if not service.servers:
-                return NOWHERE
-            if not service.backend.networks:
-                return service.name
-            return f"$hpm_gate_{service.backend.id}"
-
+        target = self._stream_target
         variable = f"$hpm_to_{frontend.id}"
         source = "$ssl_server_name" if stream.tls else "$ssl_preread_server_name"
         first: dict[str, Service] = {}
@@ -499,15 +536,7 @@ class Writer:
             *(f"    {host} {target(service)};" for host, service in first.items()), "}",
             "server {", f"    listen {self._stream_address(frontend)}{' ssl' if stream.tls else ''};",
         ]
-        for answer in stream.extras.answers:
-            for alternative in answer.when:
-                networks = [value for test in alternative for value in test.values]
-                if any(test.negate for test in alternative) or len(alternative) != 1:
-                    if answer.when != ALWAYS and all(test.negate for test in alternative) and len(answer.when) == 1:
-                        lines += [*(f"    allow {value};" for value in networks), "    deny all;"]
-                        continue
-                    raise ValueError(f"'{frontend.name}': this tcp-request rule cannot be carried over to nginx")
-                lines += [f"    deny {value};" for value in networks]
+        lines += self._refusals(stream)
         if stream.tls:
             path = stream.default_certificate.combined_path
             lines += [f"    ssl_certificate {path};", f"    ssl_certificate_key {path};"]

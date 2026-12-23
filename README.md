@@ -76,6 +76,9 @@ a phone.
   stopping a server without a reload.
 - **Entry points**: HTTP, TCP and UDP, HTTP/3, ordered rules by host, path, host with path,
   or SNI, and TLS passthrough for selected names on a shared port.
+- **Remote desktops by name**: any number of Windows computers behind one port 3389.
+  `pc.example.com` and `server.example.com` open different machines, signing in
+  (NLA) and certificates stay untouched. [How it works](docs/SERVERS.md#remote-desktops-by-name)
 - **Certificates**: Let’s Encrypt over HTTP-01 or Cloudflare DNS-01, wildcards,
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
@@ -91,6 +94,7 @@ a phone.
 ![Dark theme](docs/images/overview-dark.png)
 ![Services](docs/images/services.png)
 ![Opening a port for a VPN, a game or DNS](docs/images/port.png)
+![Remote desktops behind one port](docs/images/rdp.png)
 ![Requests](docs/images/requests.png)
 ![People and what they may open](docs/images/people.png)
 ![Route check](docs/images/route.png)
@@ -187,7 +191,7 @@ To install a certain release, branch or commit, name it in `HPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo HPM_REF=v3.1.0 bash
+  | sudo HPM_REF=v3.2.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -435,7 +439,7 @@ node tests/check_static_js.mjs
 CI also takes clean Ubuntu and Debian systems, installs an older release with the
 one-line command, updates it, breaks an update on purpose and checks that
 nothing was lost (`tests/install.sh`). There the sites then move from HAProxy to
-nginx, to Caddy and back through the API (`tests/servers.py`), and 165 requests of
+nginx, to Caddy and back through the API (`tests/servers.py`), and 239 requests of
 every kind must get the same answers from all three (`tests/engines.py`).
 
 ## Ports used
@@ -446,8 +450,10 @@ every kind must get the same answers from all three (`tests/engines.py`).
 | 8402 | ACME challenge server (localhost only) |
 | 8403/udp | Copy of the access log for the live view (localhost only) |
 | 8405 | Sign-in and status pages, published by the web server (localhost only) |
+| 8406 | Finds out which computer an RDP visitor wants (localhost only) |
 | 8404 | HAProxy stats page (configurable in Settings) |
 | 19000 + route ID | One passed-through target, nginx only (localhost only) |
+| 20000 + frontend ID, 21000 + rule ID | Ways from there to the computers (localhost only) |
 | 18000 + frontend ID | Generated localhost-only TLS termination listener when Passthrough is active |
 
 ## License

@@ -291,6 +291,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE backends ADD COLUMN udp_timeout INTEGER NOT NULL DEFAULT 60",
         ),
     ),
+    (10, ("ALTER TABLE frontends ADD COLUMN rdp BOOLEAN NOT NULL DEFAULT 0",)),
 )
 
 

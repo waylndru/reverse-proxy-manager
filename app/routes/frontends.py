@@ -185,7 +185,7 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
                 data.ssl_certificate_set_id if data.ssl_crt_list else None
             ),
             ssl_crt_list=data.ssl_crt_list, http_to_https=data.http_to_https,
-            ssl_strict_sni=data.ssl_strict_sni, http3=data.http3,
+            ssl_strict_sni=data.ssl_strict_sni, http3=data.http3, rdp=data.rdp,
             default_backend_id=data.default_backend_id, maxconn=data.maxconn,
             enabled=data.enabled, extra_config=data.extra_config,
             extra_nginx=data.extra_nginx, extra_caddy=data.extra_caddy,
@@ -225,7 +225,7 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
         _validate_frontend_references(db, data)
 
         for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
-                    "ssl_crt_list", "ssl_strict_sni", "http_to_https", "http3",
+                    "ssl_crt_list", "ssl_strict_sni", "http_to_https", "http3", "rdp",
                     "default_backend_id", "maxconn", "enabled", "extra_config",
                     "extra_nginx", "extra_caddy"]:
             setattr(fe, key, getattr(data, key))
@@ -340,7 +340,7 @@ def clone_frontend(frontend_id: int, db: Session = Depends(get_db)):
             certificate_set_id=source.certificate_set_id,
             ssl_strict_sni=source.ssl_strict_sni,
             http_to_https=source.http_to_https,
-            http3=source.http3,
+            http3=source.http3, rdp=source.rdp,
             default_backend_id=source.default_backend_id,
             maxconn=source.maxconn,
             enabled=False,

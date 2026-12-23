@@ -99,6 +99,8 @@ function Palette({ onClose }) {
   const items = [
     ...PAGES.map(([id, name]) => ({ kind: t('Page'), name: t(name), run: go(`#/${id}`) })),
     { kind: t('Action'), name: t('Publish a service'), run: go('#/services/new') },
+    { kind: t('Action'), name: t('Open a port'), run: go('#/services/port') },
+    { kind: t('Action'), name: t('Add a remote desktop'), run: go('#/services/rdp') },
     { kind: t('Action'), name: document.documentElement.dataset.theme === 'dark' ? t('Day colours') : t('Night colours'), run: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
     ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
     ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),

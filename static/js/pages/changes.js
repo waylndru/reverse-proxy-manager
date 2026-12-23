@@ -4,7 +4,7 @@ import { EventList } from './overview.js';
 import { NoteList, conflictText } from './engines.js';
 
 const FIELDS = {
-  name: 'Name', mode: 'Kind', balance: 'How to share the load', health_check: 'Check with an HTTP request', health_check_interval: 'Check every', health_check_uri: 'Page to request', ssl_to_backend: 'The servers expect HTTPS', ssl_verify: 'Verify their certificate', ssl_server_name: 'Name in the certificate', sticky_sessions: 'Keep a visitor on one server', udp_timeout: 'Forget a silent client after, seconds', http3: 'HTTP/3 as well',
+  name: 'Name', mode: 'Kind', balance: 'How to share the load', health_check: 'Check with an HTTP request', health_check_interval: 'Check every', health_check_uri: 'Page to request', ssl_to_backend: 'The servers expect HTTPS', ssl_verify: 'Verify their certificate', ssl_server_name: 'Name in the certificate', sticky_sessions: 'Keep a visitor on one server', udp_timeout: 'Forget a silent client after, seconds', http3: 'HTTP/3 as well', rdp: 'Computers told apart by name (RDP)',
   enabled: 'Switched on', extra_config: 'Extra HAProxy directives', extra_nginx: 'Own nginx directives', extra_caddy: 'Own Caddy directives', forward_headers: 'Tell the application the visitor address', security_headers: 'Add browser security headers', compression: 'Compress text responses', maintenance: 'Closed for maintenance', maintenance_message: 'What visitors read meanwhile', rate_limit: 'Requests per minute from one address',
   allow_networks: 'Only these networks may enter', auth_users: 'Password at the door', bind_address: 'Listen on address', bind_port: 'Port', ssl_enabled: 'Encrypted (TLS)', ssl_cert_id: 'Certificate', certificate_set_id: 'Certificate set', ssl_strict_sni: 'Refuse unknown host names', http_to_https: 'Send everyone to HTTPS', default_backend_id: 'Everything else goes to', maxconn: 'Connection limit', rules: 'Rules',
   default_certificate_id: 'Default certificate', title: 'Name for people', sso: 'Only after signing in', sso_users: 'Who may enter', sso_open_paths: 'Open without signing in', status_page: 'Show on the public status page', domains: 'Host names', target_address: 'Server address', target_port: 'Port', value: 'Value', certificates: 'Certificates',
@@ -20,7 +20,7 @@ function show(value) {
   if (typeof value === 'object') return [value.address && `${value.address}:${value.port}`, value.weight !== 100 && value.weight != null && `${t('Weight')} ${value.weight}`, value.enabled === 0 && t('Switched off')].filter(Boolean).join(', ');
   return String(value);
 }
-const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'http3', 'forward_acme', 'ssl_crt_list', 'sso', 'status_page']);
+const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'http3', 'rdp', 'forward_acme', 'ssl_crt_list', 'sso', 'status_page']);
 
 const SETTINGS = {
   engine: 'Web server',  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page',

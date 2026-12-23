@@ -135,6 +135,11 @@ class Stream:
     def udp(self) -> bool:
         return self.frontend.mode == "udp"
 
+    def ways(self) -> list[tuple[int, Service]]:
+        """Inner ports of an RDP entry and where they lead."""
+        services = {service.backend.id: service for service in self.services}
+        return [(port, services[backend.id]) for port, _name, backend in haproxy.rdp_ways(self.frontend)]
+
     @property
     def services(self) -> list[Service]:
         found = [route.service for route in self.routes] + ([self.default] if self.default else [])
@@ -246,6 +251,9 @@ def build(db: Session, engine: str) -> Plan:
                 Route(plan.services[rule.backend_id], host=rule.match_value.lower())
                 for rule in rules if rule.backend_id in plan.services
             ]
+            for service in [*(route.service for route in routes), default] if frontend.rdp else ():
+                if service:
+                    service.extras.timeouts.setdefault("tunnel", milliseconds(haproxy.RDP_TIMEOUT))
             plan.streams.append(Stream(
                 frontend, certificates, default_certificate, extras, native, routes, default
             ))
