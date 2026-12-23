@@ -33,7 +33,7 @@ brings HAProxy back as well.
 
 | Server | Sources |
 | --- | --- |
-| HAProxy | The system, or the 3.2 branch from [haproxy.debian.net](https://haproxy.debian.net) and its Ubuntu archive |
+| HAProxy | The system, or the newest long-term branch from [haproxy.debian.net](https://haproxy.debian.net) and its Ubuntu archive |
 | nginx | The system with `libnginx-mod-stream`, or the stable branch from [nginx.org](https://nginx.org/en/linux_packages.html) |
 | Caddy | The [build service of the project](https://caddyserver.com/download) with [caddy-l4](https://github.com/mholt/caddy-l4) and [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit) |
 
@@ -41,6 +41,11 @@ The signing keys of the package sources come with the manager and are not
 downloaded. After an update of the server in use the manager checks that it runs
 with your configuration, and installs the previous version again if it does not.
 For HAProxy and nginx this needs the old package to be available still.
+
+Only versions with lasting support are offered. For HAProxy these are the LTS branches, the even
+ones such as 3.2 and 3.4: the manager takes the newest that is packaged for your system and
+says when a newer one is not yet. nginx and Caddy have no LTS; nginx comes from its stable
+branch, Caddy from its regular releases, never from previews.
 
 Versions are looked up when you open the page and the last look is older than a
 day. Nothing is updated by itself.

@@ -6,6 +6,7 @@ const ABOUT = {
   nginx: 'Found on most servers and familiar to everybody',
   caddy: 'One modern program with plugins for TCP and request limits',
 };
+const SUPPORT = { lts: 'Branch {branch}, long support (LTS)', stable: 'Stable branch {branch}', short: 'Branch {branch}, short support' };
 const SOURCES = { distribution: 'packages of the system', project: 'packages of the project itself' };
 const NOTES = {
   directive: 'This directive has no equivalent',
@@ -71,9 +72,10 @@ export function Engines() {
       const offers = server.channels.filter(channel => channel.version && (server.installed ? channel.newer : true));
       return html`<li key=${server.name} class=${server.live ? 'live' : ''}><div class="engine-name"><${Lamp} state=${server.live ? 'ok' : 'idle'} /><b>${server.label}</b><span>${server.version || t('not installed')}</span></div>
         <p class="muted">${t(ABOUT[server.name])}</p>
+        ${server.support && html`<p class="muted">${server.name === 'caddy' ? t('Stable releases only') : t(SUPPORT[server.support], { branch: server.version.split('.').slice(0, 2).join('.') })}${server.waiting && !server.version.startsWith(`${server.waiting}.`) ? `. ${t('The newer LTS {branch} is not packaged for this system yet', { branch: server.waiting })}` : ''}</p>`}
         <div class="actions">${server.live ? html`<em>${t('serves your sites')}</em>` : server.installed && html`<${Action} kind="primary" onClick=${() => setTarget(server)}>${t('Switch to {name}', { name: server.label })}<//>`}
           ${working ? html`<span class="muted">${t('Installing, this takes a minute or two…')}</span>` : offers.map(channel => html`<${Action} key=${channel.id} disabled=${job.running} title=${server.name === 'caddy' ? undefined : t(SOURCES[channel.id])} onClick=${() => install(server, channel.id)}>${t(server.installed ? 'Update to {version}' : 'Install {version}', { version: channel.version })}<//>`)}
-          ${server.installed && !offers.length && !working && server.channels.every(channel => channel.version) && html`<span class="muted">${t('up to date')}</span>`}</div>
+          ${server.installed && !offers.length && !working && server.channels.every(channel => channel.version) && html`<span class="muted">${t('no updates')}</span>`}</div>
         ${server.name !== 'caddy' && offers.length > 1 && html`<small class="muted">${t('The first is from the packages of the system, the second from the project itself')}</small>`}</li>`;
     })}</ul>
     ${job.ok === false && html`<${Note} kind="bad"><b>${t('The installation failed')}</b><pre class="job">${job.message}</pre><//>`}

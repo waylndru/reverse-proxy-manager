@@ -6,6 +6,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from . import LABELS, NAMES, live, supports_http3, version
 
 CACHE = haproxy.DATA_DIR / "versions.json"
 SOURCES = Path("/etc/apt/sources.list.d")
-HAPROXY_BRANCH = "3.2"  # the same as in the helper
+FIRST_BRANCH = (3, 2)  # the oldest long-term branch of HAProxy that is offered from its own archive
 MAX_AGE = 86400
 MAX_LIST = 30_000_000
 NUMBER = re.compile(r"\d+\.\d+(?:\.\d+)*")
@@ -54,7 +55,54 @@ def _download(url: str) -> bytes:
         return response.read(MAX_LIST)
 
 
-def _from_project(name: str) -> str:
+def support(name: str, value: str) -> str:
+    """HAProxy maintains its even branches for five years. nginx has no such promise, its even
+    branches get nothing but fixes, and Caddy has one line of releases."""
+    parts = value.split(".")
+    if len(parts) < 2:
+        return ""
+    if name == "caddy":
+        return "stable"
+    if int(parts[1]) % 2:
+        return "short"
+    return "lts" if name == "haproxy" else "stable"
+
+
+def _long_term_branches() -> list[str]:
+    """Released branches of HAProxy with long support, the newest first."""
+    major, minor = FIRST_BRANCH
+    found: list[str] = []
+    while len(found) < 20:
+        branch = f"{major}.{minor}"
+        try:
+            text = _download(f"https://www.haproxy.org/download/{branch}/src/releases.json")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            break
+        if not re.fullmatch(r"[\d.]+", json.loads(text)["latest_release"]):
+            break  # still in development
+        found.insert(0, branch)
+        major, minor = (major + 1, 0) if minor == 8 else (major, minor + 2)
+    return found
+
+
+def _haproxy_from_project() -> dict[str, str]:
+    """The newest long-term branch that is packaged for this system, and a newer one that is not yet."""
+    branches = _long_term_branches()
+    for branch in branches:
+        try:
+            found = _from_project("haproxy", branch)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            continue
+        if found:
+            return {"version": found, "branch": branch, "waiting": branches[0] if branch != branches[0] else ""}
+    return {"version": "", "branch": "", "waiting": ""}
+
+
+def _from_project(name: str, branch: str = "") -> str:
     """The newest version its own project publishes for this system."""
     if name == "caddy":
         # The page redirects to the newest release; the API would limit anonymous requests.
@@ -70,14 +118,15 @@ def _from_project(name: str) -> str:
     if name == "nginx":
         base = f"https://nginx.org/packages/{distribution}/dists/{codename}/nginx"
     elif distribution == "ubuntu":
-        base = f"https://ppa.launchpadcontent.net/vbernat/haproxy-{HAPROXY_BRANCH}/ubuntu/dists/{codename}/main"
+        base = f"https://ppa.launchpadcontent.net/vbernat/haproxy-{branch}/ubuntu/dists/{codename}/main"
     else:
-        base = f"https://haproxy.debian.net/dists/{codename}-backports-{HAPROXY_BRANCH}/main"
+        base = f"https://haproxy.debian.net/dists/{codename}-backports-{branch}/main"
     text = gzip.decompress(_download(f"{base}/binary-{machine}/Packages.gz")).decode("utf-8", "replace")
     found = [
         _short(match[1]) for block in text.split("\n\n") if re.search(rf"^Package: {name}$", block, re.MULTILINE)
         if (match := re.search(r"^Version: (\S+)", block, re.MULTILINE))
     ]
+    found = [value for value in found if support(name, value) != "short" and value.startswith(branch)]
     return max(found, key=lambda value: tuple(map(int, value.split("."))), default="")
 
 
@@ -93,19 +142,58 @@ def _from_distribution(name: str) -> str:
 def _refresh() -> str:
     run_helper("engine-refresh", timeout=200)
     offered = {}
+    haproxy_branch = {"branch": "", "waiting": ""}
     for name in NAMES:
         try:
-            offered[name] = _from_project(name)
+            if name == "haproxy":
+                haproxy_branch = _haproxy_from_project()
+                offered[name] = haproxy_branch["version"]
+            else:
+                offered[name] = _from_project(name)
         except (OSError, ValueError, KeyError) as exc:
             print(f"versions of {name}: {exc}", flush=True)
             offered[name] = ""
-    CACHE.write_text(json.dumps({"checked": time.time(), "project": offered}), encoding="utf-8")
+    CACHE.write_text(json.dumps({
+        "checked": time.time(), "project": offered,
+        "branch": haproxy_branch["branch"], "waiting": haproxy_branch["waiting"],
+    }), encoding="utf-8")
     return ""
+
+
+def _cached() -> dict:
+    try:
+        cache = json.loads(CACHE.read_text(encoding="utf-8"))
+        cache["branch"]  # written by an older version, which did not look at branches
+        return cache
+    except (OSError, ValueError, KeyError):
+        return {"checked": 0, "project": {}, "branch": "", "waiting": ""}
+
+
+def _channels(name: str, source: str, cache: dict) -> list[dict]:
+    """Where a version with lasting support can come from."""
+    channels = []
+    if source == "distribution":
+        found = _from_distribution(name)
+        if support(name, found) != "short":
+            channels.append({"id": "distribution", "version": found})
+    channels.append({"id": "project", "version": cache["project"].get(name, "")})
+    return channels
+
+
+def _source(name: str) -> str:
+    own = name == "caddy" or (SOURCES / f"reverse-proxy-manager-{name}.list").exists()
+    return "project" if own else "distribution"
 
 
 def _install(name: str, channel: str) -> str:
     before = version(name)
-    message = run_helper("engine-install", json_input={"engine": name, "channel": channel}, timeout=960)
+    cache = _cached()
+    if not any(item["id"] == channel and item["version"] for item in _channels(name, _source(name), cache)):
+        raise PrivilegedOperationError("There is no version with long support from this source")
+    request = {"engine": name, "channel": channel}
+    if name == "haproxy" and channel == "project":
+        request["branch"] = cache["branch"]
+    message = run_helper("engine-install", json_input=request, timeout=960)
     after = version(name)
     if after != before:
         kind = "server_updated" if before else "server_installed"
@@ -141,27 +229,17 @@ def install(name: str, channel: str) -> bool:
 
 def overview() -> dict:
     job = dict(_job)  # first: a finished job promises that the rest is up to date
-    try:
-        cache = json.loads(CACHE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cache = {"checked": 0, "project": {}}
+    cache = _cached()
     servers = []
     for name in NAMES:
         installed = version(name)
-        project = cache["project"].get(name, "")
-        channels = []
-        if name == "caddy":
-            source = "project"
-            channels.append({"id": "project", "version": project})
-        else:
-            source = "project" if (SOURCES / f"reverse-proxy-manager-{name}.list").exists() else "distribution"
-            if source == "distribution":
-                channels.append({"id": "distribution", "version": _from_distribution(name)})
-            channels.append({"id": "project", "version": project})
+        source = _source(name)
+        channels = _channels(name, source, cache)
         for channel in channels:
             channel["newer"] = _newer(channel["version"], installed)
         servers.append({
             "name": name, "label": LABELS[name], "version": installed, "installed": bool(installed),
+            "support": support(name, installed), "waiting": cache["waiting"] if name == "haproxy" else "",
             "source": source, "channels": channels, "live": name == live(), "http3": supports_http3(name),
         })
     return {"servers": servers, "job": job, "checked": cache["checked"],

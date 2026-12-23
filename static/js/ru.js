@@ -745,7 +745,6 @@ export default {
   "packages of the project itself": "пакеты самого проекта",
   "Update to {version}": "Обновить до {version}",
   "Install {version}": "Установить {version}",
-  "up to date": "последняя версия",
   "The first is from the packages of the system, the second from the project itself": "Первая из пакетов системы, вторая от самого проекта",
   "Versions checked {date}": "Версии проверены {date}",
   "Check for new versions": "Проверить новые версии",
@@ -836,4 +835,10 @@ export default {
   "Whoever connects without a name gets to {name} as before.": "Кто подключится без имени, попадёт в {name}, как раньше.",
   "Average session": "Средний сеанс",
   "Port of the computer": "Порт компьютера",
+  "no updates": "обновлений нет",
+  "Branch {branch}, long support (LTS)": "Ветка {branch}, долгая поддержка (LTS)",
+  "Stable branch {branch}": "Стабильная ветка {branch}",
+  "Branch {branch}, short support": "Ветка {branch}, короткая поддержка",
+  "Stable releases only": "Только стабильные выпуски",
+  "The newer LTS {branch} is not packaged for this system yet": "Более новая LTS {branch} для вашей системы пока не собрана",
 };

@@ -308,7 +308,7 @@ section > h2 { margin-bottom: 10px; }
 
 /* the three web servers */
 .engines { display: grid; } .engines li { display: grid; grid-template-columns: minmax(150px, auto) 1fr; gap: 2px 24px; padding: 18px 0; border-top: 1px solid var(--edge); } .engines li:first-child { border-top: 0; }
-.engine-name { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px; grid-row: span 3; align-self: start; } .engine-name b { font-size: 21px; letter-spacing: -.02em; } .engine-name span:last-child { grid-column: 2; color: var(--muted); font-variant-numeric: tabular-nums; }
+.engine-name { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px; grid-row: span 4; align-self: start; } .engine-name b { font-size: 21px; letter-spacing: -.02em; } .engine-name span:last-child { grid-column: 2; color: var(--muted); font-variant-numeric: tabular-nums; }
 .engines .actions { margin-top: 8px; } .engines .actions em { font-style: normal; font-weight: 600; color: var(--good); } .job { max-height: 220px; overflow: auto; white-space: pre-wrap; margin: 8px 0 0; }
 .form-foot > .muted:first-child { margin-right: auto; }
 @media (max-width: 640px) { .engines li { grid-template-columns: 1fr; } }
