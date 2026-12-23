@@ -89,6 +89,9 @@ def working(name: str) -> None:
     }
     for server, (active, enabled) in state.items():
         assert (active == "active") == (server == name) and (enabled == "enabled") == (server == name), state
+    # The service of the nginx package itself would fight for the ports.
+    for question in ("is-active", "is-enabled"):
+        assert subprocess.run(["systemctl", question, "--quiet", "nginx.service"]).returncode, (name, question)
     assert call("GET", "/api/status")["engine"] == name
     print(f"   {name} {call('GET', '/api/status')['version']} serves HTTP and TCP", flush=True)
 

@@ -843,6 +843,10 @@ def is_active(unit: str) -> bool:
     return run([SYSTEMCTL, "is-active", "--quiet", unit], timeout=10).returncode == 0
 
 
+def is_enabled(unit: str) -> bool:
+    return run([SYSTEMCTL, "is-enabled", "--quiet", unit], timeout=10).returncode == 0
+
+
 def start_with_machine(action: str, units: list[str]) -> None:
     # Units with an old init script are switched by a tool that writes to /etc
     # itself, which the sandbox of the manager service does not allow.
@@ -985,6 +989,7 @@ def install_packages(name: str, channel: str) -> None:
     own_service = f"{name}.service"
     mask = Path("/etc/systemd/system") / own_service
     masked = not running and not old and not mask.exists()
+    enabled, active = is_enabled(own_service), is_active(own_service)
     if masked:
         run([SYSTEMCTL, "mask", own_service])
     try:
@@ -1007,6 +1012,13 @@ def install_packages(name: str, channel: str) -> None:
         if masked:
             run([SYSTEMCTL, "unmask", own_service])
             run([SYSTEMCTL, "disable", own_service])
+        elif old and own_service != ENGINES[live_engine()]["unit"]:
+            # A package from another source may switch its service on: after the
+            # next start of the machine it would fight for the ports.
+            if not enabled and is_enabled(own_service):
+                run([SYSTEMCTL, "disable", own_service])
+            if not active and is_active(own_service):
+                run([SYSTEMCTL, "stop", own_service], timeout=40)
     new = installed_version(name)
     if not running or new == old:
         print(f"{ENGINES[name]['label']} {new}")
