@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -15,6 +16,8 @@ from ..watch import site_watch
 router = APIRouter()
 # Longer streams would outlive a revoked session.
 STREAM_SECONDS = 300
+# Set when the service stops, so open streams do not hold up a restart.
+closing = threading.Event()
 
 
 def _live_payload() -> dict:
@@ -42,7 +45,7 @@ async def live_stream(request: Request, requests: bool = False):
         deadline = time.monotonic() + STREAM_SECONDS
         try:
             yield _message("history", list(collector.live))
-            while time.monotonic() < deadline and not await request.is_disconnected():
+            while time.monotonic() < deadline and not closing.is_set() and not await request.is_disconnected():
                 if collector.version != version:
                     version = collector.version
                     yield _message("live", _live_payload())

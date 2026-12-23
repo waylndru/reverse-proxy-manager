@@ -795,20 +795,6 @@ class BulkDeleteConfirm(StrictModel):
     confirmation: str = Field(min_length=1, max_length=100)
 
 
-class ConfigValidation(BaseModel):
-    valid: bool
-    message: str
-    config: str = ""
-
-
-class HaproxyStatus(BaseModel):
-    running: bool
-    pid: Optional[int] = None
-    version: str = ""
-    uptime: str = ""
-    config_valid: bool = False
-
-
 class AuthModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -1,11 +1,15 @@
+import asyncio
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app import journal, metrics, sitecheck
+from fastapi.testclient import TestClient
+
+from app import journal, main, metrics, sitecheck
 from app.accesslog import AccessLog, parse_line
+from app.routes import observability
 
 HTTP = (
     'haproxy[1]: 203.0.113.9:51000 [23/Dec/2026:10:00:00.000] web~ shop/web1 '
@@ -40,6 +44,35 @@ class AccessLogTests(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in log.since(1)], [2])
 
 
+class DeliveryTests(unittest.TestCase):
+    def test_text_is_compressed_and_fonts_are_not(self):
+        client = TestClient(main.app)
+        script = client.get("/static/js/ru.js")
+        self.assertEqual(script.headers["content-encoding"], "gzip")
+        self.assertEqual(client.get(
+            "/static/js/ru.js", headers={"If-None-Match": script.headers["etag"]},
+        ).status_code, 304)
+        font = client.get("/static/fonts/onest-latin.woff2")
+        self.assertNotIn("content-encoding", font.headers)
+
+    def test_open_stream_ends_when_the_service_stops(self):
+        class Request:
+            async def is_disconnected(self):
+                return False
+
+        async def read():
+            response = await observability.live_stream(Request())
+            parts = []
+            async for part in response.body_iterator:
+                parts.append(part)
+                observability.closing.set()
+            return parts
+
+        self.addCleanup(observability.closing.clear)
+        parts = asyncio.run(asyncio.wait_for(read(), 5))
+        self.assertTrue(parts[0].startswith("event: history"))
+
+
 class JournalFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -56,6 +89,14 @@ class JournalFixture(unittest.TestCase):
 
 
 class JournalTests(JournalFixture):
+    def test_file_deleted_while_running_is_created_again(self):
+        journal.add_event("applied", "good", "configuration")
+        for path in journal.DB_PATH.parent.iterdir():
+            path.unlink()
+        self.assertEqual(journal.list_events(), [])
+        journal.add_event("applied", "good", "configuration")
+        self.assertEqual(len(journal.list_events()), 1)
+
     def test_partly_observed_bucket_keeps_its_rate(self):
         now = int(time.time()) // 60 * 60
         for index in range(1, 40):

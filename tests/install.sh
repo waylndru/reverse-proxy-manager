@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Installs an old release, updates it and breaks an update on purpose.
+# Only for a machine that is thrown away afterwards:
+#   sudo HPM_DISPOSABLE=yes bash tests/install.sh [OLD_RELEASE]
+set -Eeuo pipefail
+[[ "${HPM_DISPOSABLE:-}" == yes && ! -e /opt/haproxy-manager ]] || {
+    echo "This changes the whole system; run it on a disposable machine" >&2
+    exit 1
+}
+OLD="${1:-v2.0.0}"
+SOURCE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+APP=/opt/haproxy-manager
+PASSWORD="Install-test-1!"
+WORK="$(mktemp -d)"
+trap 'echo "FAILED at line $LINENO" >&2; journalctl -u haproxy-manager -n 40 --no-pager >&2' ERR
+
+step() { printf '\n##### %s\n' "$*"; }
+version() { sed -n 's/^app = FastAPI(.*version="\([^"]*\)".*/\1/p' "$1/app/main.py"; }
+healthy() { curl -fsSk --max-time 5 "$1://127.0.0.1:8888/healthz" | grep -q ok; }
+sign_in() {
+    rm -f "$WORK/jar"
+    curl -fsSk -c "$WORK/jar" -H 'Content-Type: application/json' \
+        -d "{\"username\":\"owner\",\"password\":\"$PASSWORD\"}" "$1://127.0.0.1:8888/api/auth/login" >/dev/null
+}
+# The service added before the update is still there and the interface works.
+data_kept() {
+    sign_in "$1"
+    curl -fsSk -b "$WORK/jar" "$1://127.0.0.1:8888/api/backends" | grep -q '"name":"kept-service"'
+}
+
+step "One-line installation of $OLD"
+HPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
+healthy https
+[[ "$(version $APP)" == "${OLD#v}" ]]
+printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" |
+    script -qec "haproxy-managerctl user create --username owner" /dev/null
+sign_in https
+CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
+curl -fsSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
+    -d '{"name":"kept-service","mode":"http","balance":"roundrobin","servers":[{"name":"one","address":"192.0.2.1","port":80}]}' \
+    https://127.0.0.1:8888/api/backends >/dev/null
+data_kept https
+echo 'HPM_HSTS=false' >> /etc/default/haproxy-manager
+haproxy_started="$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)"
+
+step "Update to this version"
+bash "$SOURCE/install.sh" --non-interactive --yes
+healthy https
+[[ "$(version $APP)" == "$(version "$SOURCE")" ]]
+data_kept https
+grep -qx 'HPM_HSTS=false' /etc/default/haproxy-manager
+[[ "$(systemctl show -p User --value haproxy-manager)" == haproxy-manager ]]
+[[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)" == "$haproxy_started" ]]
+[[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
+
+step "The privileged helper works and refuses foreign directives"
+runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check < /etc/haproxy/haproxy.cfg
+if printf 'global\n lua-load /tmp/x.lua\n' |
+   runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check; then
+    false
+fi
+
+step "An update that does not start is undone"
+cp -r "$SOURCE" "$WORK/broken"
+sed -i 's/^app = FastAPI(.*/raise RuntimeError("broken on purpose")/' "$WORK/broken/app/main.py"
+echo '# changed' >> "$WORK/broken/requirements.lock"
+sed -i 's/{1\.\.30}/{1..8}/' "$WORK/broken/install.sh"
+if bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1; then false; fi
+tail -n 4 "$WORK/log"
+grep -q "previous version is installed again" "$WORK/log"
+healthy https
+[[ "$(version $APP)" == "$(version "$SOURCE")" ]]
+data_kept https
+[[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
+
+step "An update that cannot get its packages changes nothing"
+echo 'no-such-package-hpm==1.0' >> "$WORK/broken/requirements.lock"
+running="$(systemctl show -p MainPID --value haproxy-manager)"
+if bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1; then false; fi
+tail -n 2 "$WORK/log"
+[[ "$(systemctl show -p MainPID --value haproxy-manager)" == "$running" ]]
+healthy https
+
+step "Switch to plain HTTP, then keep it"
+bash "$SOURCE/install.sh" --non-interactive --yes --no-tls > /dev/null
+healthy http
+bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
+healthy http
+data_kept http
+
+step "A listen address of its own is not mistaken for a failure"
+echo 'HPM_HOST=127.0.0.2' >> /etc/default/haproxy-manager
+bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
+curl -fsS http://127.0.0.2:8888/healthz
+
+printf '\n\nInstallation and updates work.\n'

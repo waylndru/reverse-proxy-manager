@@ -11,6 +11,13 @@ ASSUME_YES=false
 WAS_ACTIVE=false
 ENV_TMP=""
 TLS_ARG=""
+BACKUP_DIR=""
+CHANGED=false
+FINISHED=false
+BACKUP_ROOT="/var/backups/haproxy-manager"
+ENV_FILE="/etc/default/haproxy-manager"
+MIN_HAPROXY="2.6"
+MIN_PYTHON="3.10"
 
 usage() {
     cat <<'EOF'
@@ -30,6 +37,7 @@ Options:
 
 The installer always uses /opt/haproxy-manager. On updates it creates a backup
 and preserves data/, including the SQLite database, certificates and backups.
+If the new version does not start, the previous one is put back.
 EOF
 }
 
@@ -173,27 +181,129 @@ if [[ "$ASSUME_YES" == false ]]; then
     esac
 fi
 
-on_error() {
-    status=$?
+setting() {
+    [[ ! -r "$ENV_FILE" ]] || sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | tr -d "\"'"
+}
+
+service_answers() {
+    # Where the service listens, according to its settings file.
+    local host port scheme=http attempt
+    host="$(setting HPM_HOST)"
+    port="$(setting PORT)"
+    [[ "$(setting HPM_TLS)" == false ]] || scheme=https
+    case "$host" in
+        ""|0.0.0.0|::) host=127.0.0.1 ;;
+        *:*) host="[$host]" ;;
+    esac
+    for attempt in {1..30}; do
+        if curl -fsSk --noproxy '*' --max-time 2 "$scheme://$host:${port:-8888}/healthz" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+install_system_files() {
+    install -o root -g root -m 0755 \
+        "$INSTALL_DIR/scripts/haproxy-manager-privileged" \
+        /usr/local/sbin/haproxy-manager-privileged
+    visudo -cqf "$INSTALL_DIR/deploy/haproxy-manager.sudoers"
+    install -o root -g root -m 0440 \
+        "$INSTALL_DIR/deploy/haproxy-manager.sudoers" \
+        /etc/sudoers.d/haproxy-manager
+    install -o root -g root -m 0755 \
+        "$INSTALL_DIR/scripts/haproxy-managerctl" \
+        /usr/local/sbin/haproxy-managerctl
+    install -o root -g root -m 0644 \
+        "$INSTALL_DIR/deploy/haproxy-manager.service" \
+        /etc/systemd/system/haproxy-manager.service
+    systemctl daemon-reload
+}
+
+restore_previous() {
+    # Files of the project, the database and the settings, exactly as they were.
+    systemctl stop haproxy-manager >/dev/null 2>&1
+    local files="$BACKUP_DIR/restore"
+    mkdir -p "$files" &&
+        tar -xzf "$BACKUP_DIR/project.tar.gz" -C "$files" --exclude=./data &&
+        rsync -a --delete --exclude '/data/' --exclude '/venv/' --exclude '/venv.*' \
+            --exclude '/.git' --exclude '/.env' "$files/" "$INSTALL_DIR/" || return 1
+    rm -rf -- "$files"
+    if [[ -d "$INSTALL_DIR/venv.old" ]]; then
+        rm -rf -- "$INSTALL_DIR/venv"
+        mv "$INSTALL_DIR/venv.old" "$INSTALL_DIR/venv" || return 1
+    fi
+    if [[ -f "$BACKUP_DIR/haproxy_manager.db" ]]; then
+        rm -f -- "$INSTALL_DIR"/data/haproxy_manager.db-{wal,shm,journal}
+        install -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0600 \
+            "$BACKUP_DIR/haproxy_manager.db" "$INSTALL_DIR/data/haproxy_manager.db" || return 1
+    fi
+    if [[ -f "$BACKUP_DIR/environment" ]]; then
+        install -o root -g root -m 0644 "$BACKUP_DIR/environment" "$ENV_FILE" || return 1
+    fi
+    install_system_files || return 1
+    [[ "$WAS_ACTIVE" == true ]] || return 0
+    systemctl restart haproxy-manager || return 1
+    service_answers
+}
+
+on_exit() {
+    local status=$?
     [[ -z "$ENV_TMP" ]] || rm -f -- "$ENV_TMP"
-    echo "Installation failed (exit $status)." >&2
-    if [[ "$WAS_ACTIVE" == true ]]; then
-        echo "Attempting to start the previous HAProxy Manager service..." >&2
-        systemctl restart haproxy-manager >/dev/null 2>&1 || true
+    rm -rf -- "$INSTALL_DIR/venv.new"
+    [[ "$FINISHED" == false ]] || return 0
+    trap - EXIT
+    set +e
+    (( status != 0 )) || status=1
+    echo >&2
+    echo "$ACTION failed." >&2
+    if [[ "$CHANGED" == true ]]; then
+        echo "Putting the previous version back..." >&2
+        if restore_previous; then
+            echo "The previous version is installed again; nothing was lost." >&2
+        else
+            echo "That did not work either. The previous version is in $BACKUP_DIR" >&2
+        fi
+    elif [[ "$WAS_ACTIVE" == true ]]; then
+        systemctl start haproxy-manager
+        echo "The installed version was not changed." >&2
     fi
     exit "$status"
 }
-trap on_error ERR
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
 
-echo "[1/9] Installing system packages..."
+older_than() {
+    [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" != "$2" ]]
+}
+
+echo "[1/9] Checking system packages..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq \
-    ca-certificates curl haproxy python3 python3-venv openssl certbot \
-    python3-certbot-dns-cloudflare sudo rsync \
-    > /dev/null
+packages=(
+    ca-certificates curl haproxy python3 python3-venv openssl openssh-client certbot
+    python3-certbot-dns-cloudflare sudo rsync
+)
+missing=()
+for package in "${packages[@]}"; do
+    dpkg-query -W -f '${db:Status-Status}\n' "$package" 2>/dev/null | grep -qx installed ||
+        missing+=("$package")
+done
+# Installed packages are left alone: upgrading HAProxy here would restart it.
+if ((${#missing[@]})); then
+    echo "      Installing: ${missing[*]}"
+    apt-get update -qq
+    apt-get install -y -qq "${missing[@]}" > /dev/null
+fi
 certbot plugins 2>/dev/null | grep -q 'dns-cloudflare' ||
     die "Certbot Cloudflare plugin was installed but is not available"
+HAPROXY_VERSION="$(haproxy -v | sed -nE 's/^HA-?Proxy version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+[[ -n "$HAPROXY_VERSION" ]] || die "cannot tell the version of HAProxy"
+! older_than "$HAPROXY_VERSION" "$MIN_HAPROXY" ||
+    die "HAProxy $MIN_HAPROXY or newer is needed, this system has $HAPROXY_VERSION (see https://haproxy.debian.net)"
+PYTHON_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+! older_than "$PYTHON_VERSION" "$MIN_PYTHON" ||
+    die "Python $MIN_PYTHON or newer is needed, this system has $PYTHON_VERSION"
 
 echo "[2/9] Creating service account and directories..."
 if ! getent group "$SERVICE_GROUP" >/dev/null; then
@@ -220,16 +330,30 @@ if systemctl is-active --quiet haproxy-manager 2>/dev/null; then
     WAS_ACTIVE=true
 fi
 
+echo "[3/9] Preparing the Python environment..."
+VENV="$INSTALL_DIR/venv"
+rm -rf -- "$INSTALL_DIR/venv.new" "$INSTALL_DIR/venv.old"
+if cmp -s "$SOURCE_DIR/requirements.lock" "$VENV/requirements.lock" &&
+   "$VENV/bin/python" -c 'import fastapi, pwdlib, sqlalchemy, uvicorn' 2>/dev/null; then
+    echo "      Already up to date."
+else
+    # Built beside the current one, so the manager keeps running meanwhile.
+    python3 -m venv "$VENV.new"
+    "$VENV.new/bin/python" -m pip install -q --disable-pip-version-check -r "$SOURCE_DIR/requirements.lock"
+    cp "$SOURCE_DIR/requirements.lock" "$VENV.new/requirements.lock"
+    chmod -R go+rX "$VENV.new"
+fi
+
+[[ "$WAS_ACTIVE" == false ]] || systemctl stop haproxy-manager
 if [[ "$ACTION" == "Update" ]]; then
-    BACKUP_ROOT="/var/backups/haproxy-manager"
     install -d -m 0700 -o root -g root "$BACKUP_ROOT"
     BACKUP_DIR="$(mktemp -d "$BACKUP_ROOT/pre-update-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
-    echo "[3/9] Backing up the existing installation to $BACKUP_DIR..."
-    tar --exclude='./venv' --exclude='./data/tmp' --exclude='./.git' \
+    echo "[4/9] Backing up the existing installation to $BACKUP_DIR..."
+    tar --exclude='./venv' --exclude='./venv.*' --exclude='./data/tmp' --exclude='./.git' \
         -czf "$BACKUP_DIR/project.tar.gz" -C "$INSTALL_DIR" .
     chmod 0600 "$BACKUP_DIR/project.tar.gz"
-    if [[ -f "$INSTALL_DIR/data/haproxy_manager.db" && -x "$INSTALL_DIR/venv/bin/python" ]]; then
-        "$INSTALL_DIR/venv/bin/python" - \
+    if [[ -f "$INSTALL_DIR/data/haproxy_manager.db" ]]; then
+        python3 - \
             "$INSTALL_DIR/data/haproxy_manager.db" \
             "$BACKUP_DIR/haproxy_manager.db" <<'PY'
 import sqlite3
@@ -244,40 +368,32 @@ source.close()
 PY
         chmod 0600 "$BACKUP_DIR/haproxy_manager.db"
     fi
+    [[ ! -f "$ENV_FILE" ]] || install -m 0600 "$ENV_FILE" "$BACKUP_DIR/environment"
+    CHANGED=true
 else
-    echo "[3/9] No previous installation to back up."
+    echo "[4/9] No previous installation to back up."
 fi
 
 if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
-    [[ "$WAS_ACTIVE" == false ]] || systemctl stop haproxy-manager
-    echo "[4/9] Copying application files..."
+    echo "[5/9] Copying application files..."
     rsync -a --delete \
         --exclude '/data/' \
         --exclude '/venv/' \
+        --exclude '/venv.*' \
         --exclude '/.git' \
         --exclude '/.env' \
+        --exclude '__pycache__/' \
         "$SOURCE_DIR/" "$INSTALL_DIR/"
 else
-    echo "[4/9] Application files are already in $INSTALL_DIR."
+    echo "[5/9] Application files are already in $INSTALL_DIR."
+fi
+if [[ -d "$VENV.new" ]]; then
+    [[ ! -d "$VENV" ]] || mv "$VENV" "$VENV.old"
+    mv "$VENV.new" "$VENV"
 fi
 
-echo "[5/9] Creating Python environment..."
-if [[ ! -x "$INSTALL_DIR/venv/bin/python" ]]; then
-    python3 -m venv "$INSTALL_DIR/venv"
-fi
-"$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.lock"
-
-echo "[6/9] Installing privileged helper..."
-install -o root -g root -m 0755 \
-    "$INSTALL_DIR/scripts/haproxy-manager-privileged" \
-    /usr/local/sbin/haproxy-manager-privileged
-install -o root -g root -m 0440 \
-    "$INSTALL_DIR/deploy/haproxy-manager.sudoers" \
-    /etc/sudoers.d/haproxy-manager
-install -o root -g root -m 0755 \
-    "$INSTALL_DIR/scripts/haproxy-managerctl" \
-    /usr/local/sbin/haproxy-managerctl
-visudo -cf /etc/sudoers.d/haproxy-manager
+echo "[6/9] Installing the privileged helper and the systemd service..."
+install_system_files
 
 echo "[7/9] Applying file permissions..."
 chown -R root:root \
@@ -307,10 +423,11 @@ find "$INSTALL_DIR/data" -type d -exec chmod 0750 {} +
 if [[ -f "$INSTALL_DIR/data/haproxy_manager.db" ]]; then
     chmod 0600 "$INSTALL_DIR/data/haproxy_manager.db"
 fi
-find "$INSTALL_DIR/data/backups" -type f -exec chmod 0600 {} +
-if [[ -d "$INSTALL_DIR/data/tls" ]]; then
-    find "$INSTALL_DIR/data/tls" -type f -exec chmod 0600 {} +
-fi
+for private in backups tls portal offsite; do
+    if [[ -d "$INSTALL_DIR/data/$private" ]]; then
+        find "$INSTALL_DIR/data/$private" -type f -exec chmod 0600 {} +
+    fi
+done
 find "$INSTALL_DIR/data/certs" -type f -name 'privkey.pem' -exec chmod 0600 {} +
 find "$INSTALL_DIR/data/certs" -type f -name 'combined.pem' -exec chmod 0600 {} +
 find "$INSTALL_DIR/data/certs" -type f -name 'fullchain.pem' -exec chmod 0644 {} +
@@ -319,11 +436,7 @@ if [[ -f /etc/haproxy/haproxy.cfg ]]; then
     chmod 0640 /etc/haproxy/haproxy.cfg
 fi
 
-echo "[8/9] Installing systemd service..."
-install -o root -g root -m 0644 \
-    "$INSTALL_DIR/deploy/haproxy-manager.service" \
-    /etc/systemd/system/haproxy-manager.service
-ENV_FILE="/etc/default/haproxy-manager"
+echo "[8/9] Saving the settings of the service..."
 ENV_TMP="$(mktemp /tmp/haproxy-manager-env.XXXXXX)"
 if [[ -f "$ENV_FILE" ]]; then
     grep -vE '^(PORT|HPM_TLS)=' "$ENV_FILE" > "$ENV_TMP" || true
@@ -341,45 +454,46 @@ if ! /usr/local/sbin/haproxy-managerctl user exists; then
        { [[ -t 0 ]] || [[ -t 1 ]] || [[ -t 2 ]]; }; then
         echo
         echo "No owner account exists. Create it now."
-        /usr/local/sbin/haproxy-managerctl user create < /dev/tty > /dev/tty
-        AUTH_CONFIGURED=true
+        if /usr/local/sbin/haproxy-managerctl user create < /dev/tty > /dev/tty; then
+            AUTH_CONFIGURED=true
+        fi
     fi
 fi
 
-systemctl daemon-reload
 systemctl enable haproxy-manager >/dev/null
 
 echo "[9/9] Starting service and checking the API..."
 systemctl restart haproxy-manager
-READY=false
-for _ in {1..20}; do
-    if curl -fsSk --max-time 2 "$SCHEME://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
-        READY=true
-        break
-    fi
-    sleep 1
-done
-if [[ "$READY" == false ]]; then
+if ! service_answers; then
     systemctl --no-pager --full status haproxy-manager >&2 || true
     journalctl -u haproxy-manager -n 50 --no-pager >&2 || true
     die "service did not become ready on port $PORT"
 fi
 
-trap - ERR
+FINISHED=true
+rm -rf -- "$VENV.old"
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 SERVER_IP="${SERVER_IP:-127.0.0.1}"
 
 echo
-echo "=== Installation complete ==="
+echo "=== $ACTION complete ==="
 echo "HAProxy Manager: $SCHEME://$SERVER_IP:$PORT"
-if [[ "$TLS" == true ]]; then
-    echo "The certificate is self-signed unless HPM_TLS_CERT is set; its fingerprint:"
+if [[ "$TLS" == true && -n "$(setting HPM_TLS_CERT)" ]]; then
+    echo "Certificate: $(setting HPM_TLS_CERT)"
+elif [[ "$TLS" == true ]]; then
+    echo "The certificate is self-signed; its fingerprint:"
     openssl x509 -noout -fingerprint -sha256 -in "$INSTALL_DIR/data/tls/cert.pem" 2>/dev/null || true
 else
     echo "WARNING: passwords are sent unencrypted. Re-run with --tls to enable HTTPS." >&2
 fi
 echo "Service account: $SERVICE_USER"
-[[ -z "${BACKUP_DIR:-}" ]] || echo "Pre-update backup: $BACKUP_DIR"
+if [[ "$ACTION" == "Update" ]]; then
+    echo "Pre-update backup: $BACKUP_DIR"
+    echo "All backups in $BACKUP_ROOT use $(du -sh "$BACKUP_ROOT" | cut -f1); remove the ones you no longer need."
+    echo
+    echo "HAProxy still runs its previous configuration. Open Changes in the Web UI:"
+    echo "if this version generates something new, it is shown there and waits for Apply."
+fi
 if [[ "$AUTH_CONFIGURED" == false ]]; then
     echo
     echo "Authentication is not configured; Web UI access is locked."
@@ -393,9 +507,4 @@ echo "  systemctl restart haproxy-manager"
 echo "  journalctl -u haproxy-manager -f"
 echo "  sudo haproxy-managerctl --help"
 echo
-echo "Documentation:"
-echo "  $INSTALL_DIR/docs/AUTHENTICATION.md"
-echo "  $INSTALL_DIR/docs/CLI.md"
-echo "  $INSTALL_DIR/docs/LOGGING.md"
-echo "  $INSTALL_DIR/docs/CERTIFICATES.md"
-echo "  $INSTALL_DIR/docs/STORAGE.md"
+echo "Documentation: $INSTALL_DIR/README.md and $INSTALL_DIR/docs/"

@@ -4,6 +4,7 @@ import threading
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import acme_server, auth, auth_routes, changes, models, notify, offsite, portal, restore
 from .accesslog import access_log
@@ -31,7 +32,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="HAProxy Manager", version="2.2.0")
+app = FastAPI(title="HAProxy Manager", version="2.3.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
@@ -118,6 +119,19 @@ async def authentication_and_security(request: Request, call_next):
         response = await call_next(request)
     _security_headers(response, path)
     return response
+
+
+class Compression(GZipMiddleware):
+    """Fonts are compressed already; everything else shrinks three to ten times."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].endswith(".woff2"):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+app.add_middleware(Compression, minimum_size=1000, compresslevel=5)
 
 
 @app.on_event("startup")

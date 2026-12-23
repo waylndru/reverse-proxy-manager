@@ -11,6 +11,11 @@ const sources = new Map(files.map(file => [file, fs.readFileSync(file, "utf8")])
 const html = fs.readFileSync("static/index.html", "utf8");
 if (/<script>|\son\w+=/.test(html)) problems.push("static/index.html contains inline code, which the CSP blocks");
 
+// Without the list the browser discovers the modules one after another.
+const listed = [...html.matchAll(/rel="modulepreload" href="\/([^"]+)"/g)].map(match => match[1]).sort();
+const modules = ["static/vendor/preact-htm.js", ...files.filter(file => !/js\/(app|theme)\.js$/.test(file))].sort();
+if (listed.join() !== modules.join()) problems.push(`modulepreload in static/index.html must list: ${modules.join(", ")}`);
+
 for (const [file, source] of sources) {
   try {
     execFileSync(process.execPath, ["--input-type=module", "--check"], { input: source, stdio: "pipe" });

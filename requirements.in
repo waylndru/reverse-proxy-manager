@@ -2,8 +2,4 @@ fastapi
 uvicorn
 sqlalchemy
 pydantic
-jinja2
-python-multipart
-aiofiles
 pwdlib[argon2]
-httpx2

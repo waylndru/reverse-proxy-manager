@@ -1,0 +1,5 @@
+# What the unit tests need in addition.
+-r requirements.lock
+httpcore2==2.7.0
+httpx2==2.7.0
+truststore==0.10.4

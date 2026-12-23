@@ -42,16 +42,23 @@ FIELDS = ("req", "e4", "e5", "bin", "bout", "ms", "conn", "up")
 
 _lock = threading.Lock()
 _listeners: list = []
+_prepared: Path | None = None
 recent: deque = deque(maxlen=200)
 
 
 def _connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    global _prepared
+    # The file may be deleted at any time, even while the manager is running.
+    new = _prepared != DB_PATH or not DB_PATH.exists()
+    if new:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH, timeout=5)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
-    connection.executescript(SCHEMA)
+    if new:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.executescript(SCHEMA)
+        _prepared = DB_PATH
     return connection
 
 

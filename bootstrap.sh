@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 REPOSITORY="${HPM_REPO:-waylndru/haproxy-manager-ui}"
-REF="${HPM_REF:-main}"
+REF="${HPM_REF:-}"
 TEMP_DIR=""
 
 usage() {
@@ -15,13 +15,17 @@ Usage:
 Installer options may be appended after "bash -s --", for example:
   curl -fsSL URL/bootstrap.sh | sudo bash -s -- --non-interactive --yes --port 8888
 
+A certain version instead of the latest release:
+  curl -fsSL URL/bootstrap.sh | sudo HPM_REF=v2.2.0 bash
+
 Environment:
   HPM_REPO   GitHub owner/repository (default: waylndru/haproxy-manager-ui)
-  HPM_REF    branch, tag or commit (default: main)
+  HPM_REF    branch, tag or commit (default: the latest release)
   GH_TOKEN   optional GitHub token for a private repository
 EOF
 }
 
+main() {
 case "${1:-}" in
     --help|-h)
         usage
@@ -45,7 +49,7 @@ command -v tar >/dev/null 2>&1 || {
     echo "ERROR: invalid HPM_REPO value" >&2
     exit 1
 }
-[[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]] || {
+[[ "$REF" =~ ^[A-Za-z0-9._/-]*$ ]] || {
     echo "ERROR: invalid HPM_REF value" >&2
     exit 1
 }
@@ -69,10 +73,19 @@ if [[ -n "${GH_TOKEN:-}" ]]; then
     CURL_ARGS+=(--config "$AUTH_CONFIG")
 fi
 
+if [[ -z "$REF" ]]; then
+    # github.com redirects to the newest release; the API would limit anonymous requests.
+    LATEST="$(curl "${CURL_ARGS[@]}" --head --output /dev/null --write-out '%{url_effective}' \
+        "https://github.com/$REPOSITORY/releases/latest" || true)"
+    REF=main
+    [[ "$LATEST" != */releases/tag/* ]] || REF="${LATEST##*/}"
+fi
+
+URL="https://codeload.github.com/$REPOSITORY/tar.gz/$REF"
+# Private repositories are only served to a token through the API.
+[[ -z "${GH_TOKEN:-}" ]] || URL="https://api.github.com/repos/$REPOSITORY/tarball/$REF"
 echo "Downloading $REPOSITORY ($REF)..."
-curl "${CURL_ARGS[@]}" \
-    "https://api.github.com/repos/$REPOSITORY/tarball/$REF" \
-    --output "$ARCHIVE"
+curl "${CURL_ARGS[@]}" "$URL" --output "$ARCHIVE"
 tar -xzf "$ARCHIVE" -C "$TEMP_DIR"
 
 SOURCE_DIR="$(find "$TEMP_DIR" -mindepth 1 -maxdepth 1 -type d -print -quit)"
@@ -82,3 +95,6 @@ SOURCE_DIR="$(find "$TEMP_DIR" -mindepth 1 -maxdepth 1 -type d -print -quit)"
 }
 
 bash "$SOURCE_DIR/install.sh" "$@"
+}
+
+main "$@"

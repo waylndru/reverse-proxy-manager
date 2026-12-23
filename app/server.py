@@ -23,6 +23,7 @@ from pathlib import Path
 import uvicorn
 
 from . import auth, ssl_manager
+from .routes import observability
 
 TLS_DIR = ssl_manager.DATA_DIR / "tls"
 RENEW_BEFORE = timedelta(days=30)
@@ -81,7 +82,7 @@ def server_options() -> dict:
     options = {
         "host": os.environ.get("HPM_HOST", "").strip() or "0.0.0.0",
         "port": int(os.environ.get("PORT", "8888")),
-        # Live streams never end on their own.
+        # Live streams end by themselves on shutdown; this covers slow requests.
         "timeout_graceful_shutdown": 3,
     }
     proxies = os.environ.get("HPM_TRUSTED_PROXIES", "").strip()
@@ -98,5 +99,14 @@ def server_options() -> dict:
     return options
 
 
+class Server(uvicorn.Server):
+    def handle_exit(self, sig, frame) -> None:
+        observability.closing.set()
+        super().handle_exit(sig, frame)
+
+
 if __name__ == "__main__":
-    uvicorn.run("app.main:app", **server_options())
+    server = Server(uvicorn.Config("app.main:app", **server_options()))
+    server.run()
+    if not server.started:
+        raise SystemExit(3)
