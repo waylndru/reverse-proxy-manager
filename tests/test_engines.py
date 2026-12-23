@@ -1,11 +1,15 @@
+import gzip
 import json
+import re
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import changes, engines, models, restore, runtime
 from app.engines import health, logs, packages, stats
+from app.privileged import PrivilegedOperationError
 from tests.test_privileged_certificates import helper
 from tests.test_services import ServiceFixture
 
@@ -202,6 +206,92 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(packages._short("1:2.8.30-0ubuntu0.24.04.2"), "2.8.30")
         self.assertTrue(packages._newer("3.2.10", "3.2.9"))
         self.assertFalse(packages._newer("", "3.2.9"))
+
+    def test_only_lasting_support_is_offered(self):
+        kinds = {
+            ("haproxy", "3.2.29"): "lts", ("haproxy", "3.3.21"): "short", ("nginx", "1.30.9"): "stable",
+            ("nginx", "1.31.2"): "short", ("caddy", "2.11.9"): "stable", ("haproxy", ""): "",
+        }
+        for (name, value), expected in kinds.items():
+            self.assertEqual(packages.support(name, value), expected, (name, value))
+        with patch.object(packages, "_from_distribution", return_value="3.3.1"):
+            offered = packages._channels("haproxy", "distribution", {"project": {"haproxy": "3.4.11"}})
+        self.assertEqual(offered, [{"id": "project", "version": "3.4.11"}])
+
+    def releases(self, packaged):
+        """Answers of the project and of the archives, 3.6 is still in development."""
+        def download(url):
+            branch = re.search(r"(?:download/|haproxy-|backports-)(\d\.\d)", url)[1]
+            if url.endswith("releases.json"):
+                latest = {"3.2": "3.2.31", "3.4": "3.4.11", "3.6": "3.6-dev2"}[branch]
+                return json.dumps({"latest_release": latest}).encode()
+            if branch not in packaged:
+                raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            return gzip.compress(f"Package: haproxy\nVersion: {branch}.9-1ppa1~noble\n".encode())
+        with (
+            patch.object(packages, "_download", side_effect=download),
+            patch.object(packages, "_release", return_value=("ubuntu", "noble", "amd64")),
+        ):
+            return packages._haproxy_from_project()
+
+    def test_the_newest_long_term_branch_for_the_system(self):
+        self.assertEqual(self.releases({"3.2"}), {"version": "3.2.9", "branch": "3.2", "waiting": "3.4"})
+        self.assertEqual(self.releases({"3.2", "3.4"}), {"version": "3.4.9", "branch": "3.4", "waiting": ""})
+        self.assertEqual(self.releases(set()), {"version": "", "branch": "", "waiting": ""})
+
+    def test_other_versions_are_not_installed(self):
+        cache = {"checked": 1, "project": {"haproxy": ""}, "branch": "", "waiting": ""}
+        with (
+            patch.object(packages, "_cached", return_value=cache), patch.object(packages, "run_helper") as helper,
+            patch.object(packages, "version", return_value=""), patch.object(packages, "_from_distribution", return_value="3.3.1"),
+        ):
+            for channel in ("project", "distribution"):
+                with self.assertRaises(PrivilegedOperationError):
+                    packages._install("haproxy", channel)
+        helper.assert_not_called()
+
+    def test_the_helper_takes_only_long_term_branches(self):
+        for branch in ("3.3", "3.2 main evil", "", None):
+            request = {"engine": "haproxy", "channel": "project", "branch": branch}
+            with (
+                patch.object(helper, "read_json", return_value=request),
+                patch.object(helper, "install_packages") as install, self.assertRaises(helper.HelperError),
+            ):
+                helper.engine_install(now=True)
+            install.assert_not_called()
+        with (
+            patch.object(helper, "KEYS", Path("deploy/keys")),
+            patch.object(helper, "release", return_value={"ID": "debian", "VERSION_CODENAME": "trixie"}),
+        ):
+            self.assertIn(" trixie-backports-3.4 main", helper.package_source("haproxy", "3.4"))
+
+    def test_a_failed_change_of_branch_goes_back(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "reverse-proxy-manager-haproxy.list"
+            source.write_text("deb https://haproxy.debian.net trixie-backports-3.2 main\n")
+
+            def apt(*arguments, **_options):
+                calls.append((source.read_text().split()[-2], *arguments))
+                return Mock(returncode=0)
+
+            with (
+                patch.object(helper, "SOURCES", Path(directory)), patch.object(helper, "KEYS", Path("deploy/keys")),
+                patch.object(helper, "release", return_value={"ID": "debian", "VERSION_CODENAME": "trixie"}),
+                patch.object(helper, "write_root_file", side_effect=lambda path, data, *_a: path.write_bytes(data)),
+                patch.object(helper, "installed_version", side_effect=["3.2.30-1", "3.4.11-1"]),
+                patch.object(helper, "live_engine", return_value="haproxy"),
+                patch.object(helper, "is_enabled", return_value=True),
+                patch.object(helper, "is_active", side_effect=[True, True, False, False]),
+                patch.object(helper, "start_problem", return_value="unknown keyword"),
+                patch.object(helper, "run", return_value=Mock(returncode=0)), patch.object(helper, "apt", side_effect=apt),
+                self.assertRaisesRegex(helper.HelperError, "version 3.2.30-1 is back: unknown keyword"),
+            ):
+                helper.install_packages("haproxy", "project", "3.4")
+        old, new = "trixie-backports-3.2", "trixie-backports-3.4"
+        self.assertEqual([call[:2] for call in calls], [(new, "update"), (new, "install"), (old, "update"), (old, "install")])
+        self.assertIn(new, calls[1])
+        self.assertEqual(calls[3][-1], "haproxy=3.2.30-1")
 
     def test_a_backup_belongs_to_its_server(self):
         self.assertEqual(engines.of_backup("caddy_20260101_000000_000000.json"), "caddy")
