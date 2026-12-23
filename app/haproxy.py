@@ -432,6 +432,10 @@ def generate_config(db: Session) -> str:
             config_lines.append("    capture request header User-Agent len 160")
             # Also ends connections that were open when the client got blocked.
             config_lines.append(f"    {protection.BLOCKED_REQUEST}")
+            if routes:
+                config_lines += protection.misdirected_lines(
+                    [name for route in routes for name in route.domains]
+                )
             has_acme = fe.bind_port in (80, 443)
             if has_acme:
                 config_lines.append(f"    acl is_acme path_beg /.well-known/acme-challenge/")

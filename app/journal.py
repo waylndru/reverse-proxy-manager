@@ -174,6 +174,40 @@ def history(proxy: str, seconds: int, points: int = 180) -> dict:
     }
 
 
+def timeline(seconds: int = 86400, step: int = 300) -> dict:
+    """What every proxy did in each interval, for looking back on the map.
+
+    ``up`` is the share of the interval a proxy was available and None where it
+    was not checked; whole rows are missing where nothing was recorded.
+    """
+    now = int(time.time())
+    start = (now - seconds) // step * step
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            """
+            SELECT proxy, ts / :step * :step AS bucket, count(*) * 60.0 AS observed,
+                   sum(req) AS req, sum(e4) AS e4, sum(e5) AS e5, sum(bout) AS bout, avg(up) AS up
+            FROM minute WHERE ts >= :start AND proxy NOT LIKE 'in:%' GROUP BY proxy, bucket
+            """,
+            {"step": step, "start": start},
+        ).fetchall()
+    finally:
+        connection.close()
+    times = list(range(start, now + 1, step))
+    proxies: dict[str, dict[str, list]] = {}
+    for row in rows:
+        name = row["proxy"]
+        # A site is only available or not; traffic volume is shown for the total.
+        rates = () if name.startswith("site:") else ("req", "bout") if name == "*" else ("req", "e4", "e5")
+        series = proxies.setdefault(name, {field: [None] * len(times) for field in (*rates, "up")})
+        index = (row["bucket"] - start) // step
+        for field in rates:
+            series[field][index] = round(row[field] / row["observed"], 2)
+        series["up"][index] = None if row["up"] is None else round(row["up"], 2)
+    return {"step": step, "t": times, "proxies": proxies}
+
+
 def response_times(window: int) -> dict[str, tuple[float, int, list[float]]]:
     """Current response time, its request count and the quarters of last week."""
     now = int(time.time())

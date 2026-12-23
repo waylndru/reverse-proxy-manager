@@ -8,6 +8,7 @@ that really has to be left out is reported in ``warnings``.
 import re
 from pathlib import Path
 
+from . import passes, protection
 from .haproxy import TLS_DEFAULTS
 
 
@@ -102,6 +103,13 @@ def parse_haproxy_config(text: str) -> dict:
                 warnings.append("Frontend 'stats' was not imported: it is managed on the Settings page")
                 continue
             lines = _merge_terminated(lines, terminated)
+            # Generated again for every configuration, so not worth keeping.
+            lines = [
+                line for line in lines
+                if line not in {protection.BLOCKED_CONNECTION, protection.BLOCKED_REQUEST}
+                and not line.startswith(protection.MISDIRECTED)
+                and not line.startswith(f"use_backend {protection.PORTAL_BACKEND} ")
+            ]
             result["frontends"].extend(
                 _parse_frontend(name, lines, default_mode, default_maxconn, warnings)
             )
@@ -466,6 +474,19 @@ def _parse_backend(name: str, lines: list[str], default_mode: str, warnings: lis
             line for line in lines
             if "http_auth(hpm_users_" not in line and line != "http-request del-header Authorization"
         ]
+    if any("var(txn.hpm_ok)" in line for line in lines):
+        warnings.append(
+            f"Backend '{name}': the sign-in page was not imported; switch it on again under Access"
+        )
+        lines = [
+            line for line in lines
+            if "hpm_" not in line and line != "http-request del-header Remote-User"
+        ]
+    lines = [
+        line for line in lines
+        if f"{passes.COOKIE}=" not in line
+        and line != "http-request del-header Cookie if { req.hdr(cookie) -m len 0 }"
+    ]
     for line in lines:
         words = line.split()
         if words[0] == "mode" or (backend["sticky_sessions"] and words[:2] == ["cookie", "SERVERID"]):

@@ -17,6 +17,8 @@ a phone.
 
 - **Live map.** Entry points, host names, services and servers. A train runs
   for every request; a line that stops answering is named in the headline.
+- **Look back.** Drag the bar under the map, or press play, to see any moment of
+  the last day: what was busy and what did not work.
 - **Honest state.** Every site is opened the way a visitor does it once a
   minute. An open port with an application that only returns errors is not
   "working", and a service that became slower than usual is reported.
@@ -75,6 +77,7 @@ a phone.
 
 <details><summary>More screenshots</summary>
 
+![The map at a past moment](docs/images/look-back.png)
 ![Dark theme](docs/images/overview-dark.png)
 ![Services](docs/images/services.png)
 ![Requests](docs/images/requests.png)
@@ -213,6 +216,11 @@ public :443 TCP/SNI dispatcher
   ├─ selected domains → target :443 without TLS decryption
   └─ all other domains → internal HAProxy TLS termination → existing HTTP rules
 ```
+
+Browsers like to reuse a connection for another name covered by the same
+certificate. A request for a passed-through name that arrives this way is
+answered with `421 Misdirected Request`, and the browser opens a connection of
+its own.
 
 The internal listener uses `127.0.0.1` and a deterministic private port. It is
 generated automatically and is not a user-managed frontend.

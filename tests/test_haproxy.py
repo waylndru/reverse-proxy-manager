@@ -9,7 +9,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import haproxy, models
+from app import protection, haproxy, models
 
 
 class HAProxyConfigTests(unittest.TestCase):
@@ -239,6 +239,10 @@ class HAProxyConfigTests(unittest.TestCase):
         )
         self.assertIn(f"server local_tls 127.0.0.1:{18000 + https.id} send-proxy-v2", config)
         self.assertIn("acl host_app hdr(host),host_only -i app.example.com", inner)
+        self.assertIn(
+            f"{protection.MISDIRECTED}-i mail.example.com autodiscover.example.com }}", inner
+        )
+        self.assertNotIn("status 421", outer + http_section)
         self.assertIn(f"backend hpm_pt_tls_{route.id}", config)
         self.assertIn("server passthrough_target 10.0.0.25:443 check", config)
         self.assertIn(f"backend hpm_pt_acme_{route.id}", config)

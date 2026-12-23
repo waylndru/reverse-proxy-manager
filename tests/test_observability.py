@@ -66,6 +66,19 @@ class JournalTests(JournalFixture):
         self.assertEqual(rates, {60})
         self.assertIn(None, result["req"])
 
+    def test_timeline_gives_rates_and_leaves_gaps_empty(self):
+        moment = int(time.time()) // 300 * 300 - 3000
+        for index in range(5):
+            journal.store_minute(moment + index * 60, {
+                "shop": self.row(req=120, e5=60, up=float(index < 2)), "in:web": self.row(req=9),
+            })
+        result = journal.timeline(86400)
+        index = result["t"].index(moment)
+        self.assertEqual(set(result["proxies"]), {"shop"})
+        shop = result["proxies"]["shop"]
+        self.assertEqual((shop["req"][index], shop["e5"][index], shop["up"][index]), (2.0, 1.0, 0.4))
+        self.assertIsNone(shop["req"][index + 1])
+
     def test_old_minutes_are_folded_and_count_for_availability(self):
         now = int(time.time())
         start = now // 900 * 900 - 1800

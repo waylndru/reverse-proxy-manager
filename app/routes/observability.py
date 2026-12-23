@@ -80,6 +80,11 @@ def metric_history(
     return journal.history(proxy, seconds)
 
 
+@router.get("/api/metrics/timeline")
+def metric_timeline():
+    return journal.timeline()
+
+
 @router.get("/api/metrics/availability")
 def metric_availability(days: int = Query(default=30, ge=1, le=90)):
     return journal.availability(days)

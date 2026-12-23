@@ -182,6 +182,10 @@ function runTrain(layer, path, { tone, length, begin, seconds, bounce }) {
   train.append(body, motion);
   setTimeout(() => { if (layer.isConnected) { layer.append(train); motion.beginElement(); setTimeout(() => train.remove(), seconds * 1000 + 400); } }, begin);
 }
+/** The whole way of a train: from the visitor through the gate to a server. */
+function wayOf({ line, gate, points }, branch) {
+  return rounded([[4, gate.y], [GATE_X, gate.y], [points[0][0] + 4, points[0][1]], ...points.slice(1), ...(branch ? branch.slice(1) : [])]);
+}
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 function Trains({ plan }) {
   const layer = useRef(null);
@@ -199,12 +203,11 @@ function Trains({ plan }) {
       const track = latest.current.gates.flatMap(gate => gate.tracks.map(item => ({ ...item, gate }))).find(({ line, gate }) => line.proxy === entry.be && (gate.frontend.name === entry.fe || entry.fe.endsWith(`_${gate.frontend.id}`)))
         || latest.current.gates.flatMap(gate => gate.tracks.map(item => ({ ...item, gate }))).find(({ line }) => line.proxy === entry.be);
       if (!track) continue;
-      const { line, gate, points } = track;
+      const { line } = track;
       const failed = entry.status >= 500 || entry.status <= 0 && entry.type === 'http';
       const branch = line.branches[Math.max(0, line.servers.findIndex(server => server.name === entry.srv))];
       const refused = entry.srv === '<NOSRV>' || !branch;
-      const whole = [[4, gate.y], [GATE_X, gate.y], [points[0][0] + 4, points[0][1]], ...points.slice(1), ...(refused ? [] : branch.slice(1))];
-      runTrain(layer.current, rounded(whole), { tone: failed ? 'bad' : entry.status >= 400 ? 'warn' : '', length: failed ? 20 : 15, begin: (entry.ts - first) * scale * 1000, seconds: 2.6 + Math.min(6, Math.max(0, entry.ms) / 700) });
+      runTrain(layer.current, wayOf(track, refused ? null : branch), { tone: failed ? 'bad' : entry.status >= 400 ? 'warn' : '', length: failed ? 20 : 15, begin: (entry.ts - first) * scale * 1000, seconds: 2.6 + Math.min(6, Math.max(0, entry.ms) / 700) });
     }
   }, [requests]);
   useEffect(() => {
@@ -217,6 +220,26 @@ function Trains({ plan }) {
       runTrain(layer.current, `M0 ${gate.y}H${GATE_X - GATE_W / 2 - 12}`, { tone: 'bad turned', length: 13, begin: index * 330, seconds: 1.5, bounce: true });
     }
   }, [live?.turned_away]);
+  return useMemo(() => html`<g ref=${layer} class="trains"></g>`, []);
+}
+
+/** Trains of a past interval: as many as the traffic suggests, not one per request. */
+function PastTrains({ plan, live }) {
+  const layer = useRef(null);
+  useEffect(() => {
+    if (document.hidden || calm.matches) return;
+    for (const gate of plan.gates) {
+      for (const track of gate.tracks.filter(item => item.home)) {
+        const { line } = track, figures = live.proxies[line.proxy]?.backend;
+        if (!(line.rate > 0)) continue;
+        for (let index = 0; index < Math.min(3, Math.ceil(Math.sqrt(line.rate))); index += 1) {
+          const dice = Math.random() * line.rate, failed = dice < figures.e5;
+          const branch = line.branches[Math.floor(Math.random() * line.branches.length)];
+          runTrain(layer.current, wayOf({ ...track, gate }, line.state === 'down' ? null : branch), { tone: failed ? 'bad' : dice < figures.e5 + figures.e4 ? 'warn' : '', length: failed ? 20 : 15, begin: Math.random() * 500, seconds: 1.8 });
+        }
+      }
+    }
+  }, [live.index]);
   return useMemo(() => html`<g ref=${layer} class="trains"></g>`, []);
 }
 
@@ -245,11 +268,11 @@ function Line({ line, plan }) {
       : line.rate > 0 && html`<text class="line-word" x=${badge} y=${line.y - 14}>${number(line.rate)}${t('/s')}</text>`}</g>`;
 }
 
-export function NetworkMap() {
+export function NetworkMap({ past }) {
   const [ref, width] = useWidth(1100);
   const [, redraw] = useState(0);
   useEffect(() => { document.fonts?.ready.then(() => redraw(1)); }, []);
-  const network = buildNetwork(store);
+  const network = buildNetwork(past ? { ...store, ...past } : store);
   if (width < 760) return html`<div ref=${ref}><${PocketMap} network=${network} /></div>`;
   const plan = layout(network, width);
   const tracks = plan.gates.flatMap(gate => gate.tracks);
@@ -259,7 +282,7 @@ export function NetworkMap() {
     ${plan.gates.filter(gate => gate.transfer).map(gate => { const to = plan.gates.find(item => item.frontend.id === gate.transfer); return html`<g key=${gate.frontend.id}><path class="corridor" d="M${GATE_X} ${gate.y}V${to.y}" /><path class="corridor inner" d="M${GATE_X} ${gate.y}V${to.y}" /></g>`; })}
     ${plan.lines.map(line => line.branches.map((branch, index) => html`<path class="rail ${line.ends[index].up === false ? 'dead' : ''} ${line.state}" style=${{ '--line': line.colour }} d=${rounded(branch)} />`))}
     ${[...tracks].sort((a, b) => a.home - b.home).map(({ line, points, home }) => { const d = rounded(points, 18); return html`<g key=${line.key + home + points[0][1]} style=${{ '--line': line.colour }}><path class="casing" d=${d} /><path class="rail ${line.state} ${line.sealed ? 'sealed' : ''}" d=${d} /></g>`; })}
-    <${Trains} plan=${plan} />
+    ${past ? html`<${PastTrains} key="past" plan=${plan} live=${past.live} />` : html`<${Trains} key="live" plan=${plan} />`}
     ${plan.lines.map(line => html`<${Line} key=${line.key} line=${line} plan=${plan} />`)}
     ${plan.gates.map(gate => html`<${Gate} key=${gate.frontend.id} gate=${gate} />`)}
     ${plan.gates.filter(gate => !gate.lines.length && !gate.transfer).map(gate => html`<text class="stop-name quiet" x=${plan.right + 14} y=${gate.y + 5}>${t('leads nowhere')}</text>`)}

@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from . import certificate_sets, models, sitecheck
+from . import certificate_sets, conditions, models, sitecheck
 from .metrics import collector
 from .safety import tls_domains_overlap
 
@@ -174,12 +174,26 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
             step("redirect", location=f"https://{host}{path}")
             result["outcome"] = "301"
         else:
-            hidden = [
-                line for line in (frontend.extra_config or "").splitlines()
-                if line.strip().startswith(UNSIMULATED)
+            lines = [line.strip() for line in (frontend.extra_config or "").splitlines()]
+            request = conditions.Request(host, port, path, tls, source)
+            # "is_acme" is generated; such requests have been answered above.
+            acls = {"is_acme": False, **conditions.named_acls(lines, request)}
+            verdicts = [
+                (line, conditions.applies(line, request, acls))
+                for line in lines if line.startswith(UNSIMULATED)
             ]
-            if hidden:
-                step("extra_config", "warn", lines=hidden[:5])
+            unknown = [line for line, verdict in verdicts if verdict is None]
+            certain = [line for line, verdict in verdicts if verdict]
+            if unknown:
+                step("extra_config", "warn", lines=unknown[:5])
+            answer = next(((line, conditions.final_status(line)) for line in certain
+                           if conditions.final_status(line)), None)
+            if answer and not unknown and frontend.mode == "http":
+                step("extra_answer", "ok" if answer[1][0] in "23" else "fail", lines=[answer[0]], status=answer[1])
+                result["outcome"] = answer[1]
+                return _with_live(result, frontend, host, port, path, tls, live)
+            if certain:
+                step("extra_applies", "info", lines=certain[:5])
             chosen = None
             for rule in sorted(frontend.routing_rules, key=lambda item: (item.priority, item.id)):
                 matched = rule_matches(rule, host, path, host if tls else "")
@@ -193,6 +207,13 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
                 step("default", name=chosen.name)
             finish(chosen)
 
+    return _with_live(result, frontend, host, port, path, tls, live)
+
+
+def _with_live(
+    result: dict, frontend: models.Frontend, host: str, port: int, path: str, tls: bool, live: bool,
+) -> dict:
+    """Add what HAProxy itself answers to the same request."""
     if live and frontend.mode == "http":
         result["live"] = sitecheck.probe(
             sitecheck.local_address(frontend.bind_address), port,

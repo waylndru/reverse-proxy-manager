@@ -2,6 +2,7 @@ import { html, useState, Lamp, Segmented, useLoad, useEffect } from '../ui.js';
 import { t, tn, store, api, number, speed, milliseconds, clock, dateTime, serviceState, titleOf } from '../core.js';
 import { NetworkMap } from '../map.js';
 import { LineChart } from '../charts.js';
+import { TimeBar, brokenAt, momentName, pastBackends, snapshotAt, useTimeline } from '../timebar.js';
 import { describeInsight, describeEvent, insightLink, toneOf } from '../insights.js';
 
 function headline() {
@@ -57,6 +58,13 @@ function Alerts({ insights }) {
     <li class=${toneOf(item.severity)}><a href=${insightLink(item)}><b>${title}</b><span>${text}</span></a></li>`; })}</ul>`;
 }
 
+function PastHead({ live, moment }) {
+  const broken = brokenAt(live).map(titleOf);
+  const text = live.total.rps == null ? t('Nothing was recorded then') : broken.length ? t('Did not work: {names}', { names: broken.join(', ') }) : t('Everything worked');
+  return html`<header class="map-head"><div><h1 class=${broken.length ? 'bad' : ''}>${momentName(moment)}</h1><p>${text}</p></div>
+    <dl class="readings"><div><dt>${t('requests')}</dt><dd>${number(live.total.rps)}${t('/s')}</dd></div><div><dt>${t('to visitors')}</dt><dd>${speed(live.total.out)}</dd></div></dl></header>`;
+}
+
 export function Overview() {
   const { live, insights, events, frontends, backends } = store;
   const total = live?.total || {};
@@ -65,11 +73,16 @@ export function Overview() {
   // The first problem is already the headline: show only its explanation there.
   const main = urgent.find(item => describeInsight(item).title === status.text);
   const advice = insights.filter(item => item.severity === 'info');
-  return html`<header class="map-head"><div><h1 class=${status.state}>${status.text}</h1>${main && html`<p><a href=${insightLink(main)}>${describeInsight(main).text}</a></p>`}</div>
+  const timeline = useTimeline();
+  const [moment, setMoment] = useState(null);
+  const index = moment == null || !timeline ? -1 : timeline.t.findIndex(ts => ts >= moment);
+  const past = index >= 0 ? { live: snapshotAt(timeline, index), backends: pastBackends() } : null;
+  const head = past ? html`<${PastHead} live=${past.live} moment=${timeline.t[index]} />` : html`<header class="map-head"><div><h1 class=${status.state}>${status.text}</h1>${main && html`<p><a href=${insightLink(main)}>${describeInsight(main).text}</a></p>`}</div>
       <dl class="readings"><div><dt>${t('requests')}</dt><dd>${number(total.rps)}${t('/s')}</dd></div><div><dt>${t('to visitors')}</dt><dd>${speed(total.out)}</dd></div>
-        <div><dt>${t('connections')}</dt><dd>${number(total.sessions)}</dd></div>${live?.turned_away > 0 && html`<div><dt>${t('turned away')}</dt><dd><a href="#/guard">${number(live.turned_away)}</a></dd></div>`}</dl></header>
-    <${Alerts} insights=${urgent.filter(item => item !== main)} />
-    <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} />` : html`
+        <div><dt>${t('connections')}</dt><dd>${number(total.sessions)}</dd></div>${live?.turned_away > 0 && html`<div><dt>${t('turned away')}</dt><dd><a href="#/guard">${number(live.turned_away)}</a></dd></div>`}</dl></header>`;
+  return html`${head}
+    ${!past && html`<${Alerts} insights=${urgent.filter(item => item !== main)} />`}
+    <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} past=${past} />${timeline?.proxies['*'] && html`<${TimeBar} timeline=${timeline} moment=${past ? moment : null} onChange=${setMoment} />`}` : html`
       <div class="empty"><h3>${t('The map is empty')}</h3><p>${t('Import the configuration HAProxy already has, or create the first entry point.')}</p>
       <a class="button primary" href="#/settings/import">${t('Import a configuration')}</a> <a class="button" href="#/entries/new">${t('Create an entry point')}</a></div>`}</section>
     <div class="columns"><${History} />

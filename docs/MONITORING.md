@@ -29,6 +29,16 @@ network limit it asks the server directly.
 
 The map, the notifications and the status page all use this state.
 
+## Looking back
+
+The bar under the map covers the last 24 hours in steps of five minutes. Its
+height is the number of requests; every red lane is one service that failed.
+Services that were down all day have no lane, they are marked on the map itself.
+
+The past is drawn with today's services and addresses: only state and traffic
+come from the history. The number of trains follows the traffic of that moment,
+they are not single requests.
+
 ## What is kept
 
 | Data | Where | How long |

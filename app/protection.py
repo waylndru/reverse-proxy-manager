@@ -15,6 +15,24 @@ _IS_BLOCKED = f"{{ src,ipmask(32,64),in_table({BLOCKED_TABLE}) }}"
 BLOCKED_CONNECTION = f"tcp-request connection reject if {_IS_BLOCKED}"
 BLOCKED_REQUEST = f"http-request reject if {_IS_BLOCKED}"
 
+# A browser may reuse its connection to one site for another name of the same
+# certificate. Requests for a name that is passed through undecrypted then end up
+# here; 421 makes the browser open a connection of its own.
+MISDIRECTED = (
+    'http-request return status 421 content-type "text/plain; charset=utf-8" '
+    'string "Misdirected Request" if { hdr(host),host_only '
+)
+
+
+def misdirected_lines(domains: list[str]) -> list[str]:
+    exact = [name for name in domains if not name.startswith("*.")]
+    wildcard = [name[1:] for name in domains if name.startswith("*.")]
+    lines = [f"    {MISDIRECTED}-i {' '.join(exact)} }}"] if exact else []
+    if wildcard:
+        lines.append(f"    {MISDIRECTED}-m end -i {' '.join(wildcard)} }}")
+    return lines
+
+
 COMPRESSED_TYPES = (
     "text/html text/plain text/css text/javascript application/javascript "
     "application/json application/xml image/svg+xml"

@@ -49,6 +49,24 @@ class TraceTests(ServiceFixture):
         self.assertEqual(self.outcome("http://other.example.com/api"), ("503", None))
         self.assertEqual(self.outcome("https://shop.example.com/"), ("refused", None))
 
+    def test_extra_directives_are_weighed(self):
+        self.rule(self.shop, "shop.example.com")
+
+        def steps(extra, url="http://shop.example.com/a"):
+            self.web.extra_config = extra
+            self.db.commit()
+            result = trace.trace(self.db, url, live=False)
+            return result["outcome"], [s["code"] for s in result["steps"] if s["code"].startswith("extra")]
+
+        misdirected = 'http-request return status 421 string "x if y" if { hdr(host) -i mail.example.com }'
+        self.assertEqual(steps(misdirected), ("backend", []))
+        self.assertEqual(steps(misdirected, "http://mail.example.com/"), ("421", ["extra_answer"]))
+        redirect = "http-request redirect scheme https code 301 unless { ssl_fc } || is_acme"
+        self.assertEqual(steps(redirect), ("301", ["extra_answer"]))
+        self.assertEqual(steps("http-request deny if { src 10.0.0.0/8 }"), ("backend", ["extra_config"]))
+        self.assertEqual(steps("http-request set-header X-A 1"), ("backend", ["extra_applies"]))
+        self.assertEqual(steps("acl a path_beg /a\nhttp-request deny if a !{ path_end .js }"), ("403", ["extra_answer"]))
+
     def test_network_and_maintenance_gates(self):
         self.rule(self.shop, "shop.example.com")
         self.shop.allow_networks = "10.0.0.0/8"

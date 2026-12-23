@@ -1,5 +1,6 @@
 import unittest
 
+from app import protection
 from app.config_parser import parse_haproxy_config
 
 
@@ -7,6 +8,28 @@ from app.haproxy import TLS_DEFAULTS
 
 
 class ConfigParserTests(unittest.TestCase):
+    def test_own_protection_lines_are_recognised(self):
+        parsed = parse_haproxy_config(f"""
+frontend web
+    bind *:80
+    mode http
+    {protection.BLOCKED_CONNECTION}
+    {protection.BLOCKED_REQUEST}
+{chr(10).join(protection.misdirected_lines(["mail.example.com", "*.nas.example.com"]))}
+    use_backend hpm_portal if {{ hdr(host),host_only -i login.example.com }}
+    default_backend app
+backend app
+    mode http
+    http-request set-var(txn.hpm_pass) req.cook(hpm_pass)
+    http-request deny deny_status 401 if !{{ var(txn.hpm_ok) -m bool }}
+    http-request del-header Remote-User
+    http-request set-header X-Kept 1
+    server one 10.0.0.1:80
+""")
+        self.assertEqual(parsed["frontends"][0]["extra_config"].strip(), "")
+        self.assertEqual(parsed["backends"][0]["extra_config"].strip(), "http-request set-header X-Kept 1")
+        self.assertTrue(any("sign-in" in item for item in parsed["warnings"]))
+
     def test_parses_basic_frontend_and_backend(self):
         parsed = parse_haproxy_config(
             """
