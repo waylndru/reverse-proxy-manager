@@ -70,7 +70,7 @@ export function Engines() {
         <p class="muted">${t(ABOUT[server.name])}</p>
         <div class="actions">${server.live ? html`<em>${t('serves your sites')}</em>` : server.installed && html`<${Action} kind="primary" onClick=${() => setTarget(server)}>${t('Switch to {name}', { name: server.label })}<//>`}
           ${working ? html`<span class="muted">${t('Installing, this takes a minute or two…')}</span>` : offers.map(channel => html`<${Action} key=${channel.id} disabled=${job.running} title=${server.name === 'caddy' ? undefined : t(SOURCES[channel.id])} onClick=${() => install(server, channel.id)}>${t(server.installed ? 'Update to {version}' : 'Install {version}', { version: channel.version })}<//>`)}
-          ${server.installed && !offers.length && !working && data.checked > 0 && html`<span class="muted">${t('up to date')}</span>`}</div>
+          ${server.installed && !offers.length && !working && server.channels.every(channel => channel.version) && html`<span class="muted">${t('up to date')}</span>`}</div>
         ${server.name !== 'caddy' && offers.length > 1 && html`<small class="muted">${t('The first is from the packages of the system, the second from the project itself')}</small>`}</li>`;
     })}</ul>
     ${job.ok === false && html`<${Note} kind="bad"><b>${t('The installation failed')}</b><pre class="job">${job.message}</pre><//>`}

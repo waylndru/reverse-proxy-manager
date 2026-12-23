@@ -65,10 +65,11 @@ a phone.
 
 ### Manages HAProxy, nginx and Caddy
 
+![Choosing, updating and changing the web server](docs/images/server.png)
+
 - **One setup, three servers.** Install, update and change the web server from
   the browser. Plain TCP, SNI routing and TLS passthrough work on all of them.
   See [what differs](docs/SERVERS.md).
-
 - **Publish a service**: enter where it runs and its public address, or let the
   manager **find applications in your network** and pick one.
 - **Servers**: load balancing, health checks, sticky visitors, draining and
