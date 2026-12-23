@@ -191,7 +191,7 @@ To install a certain release, branch or commit, name it in `HPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo HPM_REF=v3.2.1 bash
+  | sudo HPM_REF=v3.2.2 bash
 ```
 
 Going back to an older release this way is not supported, because its database

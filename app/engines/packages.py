@@ -18,6 +18,7 @@ CACHE = haproxy.DATA_DIR / "versions.json"
 SOURCES = Path("/etc/apt/sources.list.d")
 FIRST_BRANCH = (3, 2)  # the oldest long-term branch of HAProxy that is offered from its own archive
 MAX_AGE = 86400
+RETRY_AGE = 600  # after a look that failed
 MAX_LIST = 30_000_000
 NUMBER = re.compile(r"\d+\.\d+(?:\.\d+)*")
 
@@ -51,8 +52,15 @@ def _release() -> tuple[str, str, str]:
 
 def _download(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "reverse-proxy-manager"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return response.read(MAX_LIST)
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.read(MAX_LIST)
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == 3:
+                raise
+        time.sleep(2 * attempt)
+    raise AssertionError
 
 
 def support(name: str, value: str) -> str:
@@ -141,8 +149,11 @@ def _from_distribution(name: str) -> str:
 
 def _refresh() -> str:
     run_helper("engine-refresh", timeout=200)
-    offered = {}
-    haproxy_branch = {"branch": "", "waiting": ""}
+    before = _cached()
+    # What was known stays when a project cannot be reached.
+    offered = dict(before["project"])
+    haproxy_branch = {"branch": before["branch"], "waiting": before["waiting"]}
+    failed = False
     for name in NAMES:
         try:
             if name == "haproxy":
@@ -152,9 +163,10 @@ def _refresh() -> str:
                 offered[name] = _from_project(name)
         except (OSError, ValueError, KeyError) as exc:
             print(f"versions of {name}: {exc}", flush=True)
-            offered[name] = ""
+            offered.setdefault(name, "")
+            failed = True
     CACHE.write_text(json.dumps({
-        "checked": time.time(), "project": offered,
+        "checked": time.time(), "failed": failed, "project": offered,
         "branch": haproxy_branch["branch"], "waiting": haproxy_branch["waiting"],
     }), encoding="utf-8")
     return ""
@@ -243,4 +255,4 @@ def overview() -> dict:
             "source": source, "channels": channels, "live": name == live(), "http3": supports_http3(name),
         })
     return {"servers": servers, "job": job, "checked": cache["checked"],
-            "stale": time.time() - cache["checked"] > MAX_AGE}
+            "stale": time.time() - cache["checked"] > (RETRY_AGE if cache.get("failed") else MAX_AGE)}
