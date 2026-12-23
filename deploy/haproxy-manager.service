@@ -1,6 +1,6 @@
 [Unit]
-Description=HAProxy Manager web application
-After=network-online.target haproxy.service
+Description=Reverse Proxy Manager web application
+After=network-online.target haproxy.service reverse-proxy-nginx.service reverse-proxy-caddy.service
 Wants=network-online.target
 
 [Service]
@@ -38,6 +38,7 @@ ReadWritePaths=/opt/haproxy-manager/data
 ReadWritePaths=/var/www/acme
 ReadWritePaths=/etc/haproxy
 ReadWritePaths=/etc/letsencrypt
+ReadWritePaths=/etc/reverse-proxy-manager
 
 [Install]
 WantedBy=multi-user.target

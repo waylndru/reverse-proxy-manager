@@ -49,7 +49,7 @@ function Login() {
   };
   return html`<main class="login"><svg class="login-lines" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <g fill="none" stroke-width="16" stroke-linejoin="round">${[[0, 370, 60], [5, 390, 220], [6, 410, 560], [9, 430, 720]].map(([line, y, end]) => html`<path style=${{ stroke: `var(--line-${line})` }} d=${`M600 ${y}H${800 - Math.abs(400 - y) * 0.42}L${800 - Math.abs(400 - y) * 0.42 + Math.abs(end - y)} ${end}H1300M600 ${y}H${400 + Math.abs(400 - y) * 0.42}L${400 + Math.abs(400 - y) * 0.42 - Math.abs(end - y)} ${end}H-100`} />`)}</g></svg>
-    <form onSubmit=${event => { event.preventDefault(); submit(); }}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>HAProxy Manager</h1>
+    <form onSubmit=${event => { event.preventDefault(); submit(); }}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>Reverse Proxy Manager</h1>
     ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo haproxy-managerctl user create</pre>` : step === 'code' ? html`
     <p>${t('Type the code from your phone. A recovery code works too.')}</p>
     <${Field} label=${t('Code from the phone')} error=${error}><${Text} key="code" class="code-input" inputmode="numeric" autocomplete="one-time-code" value=${form.code} onInput=${code => setForm({ ...form, code })} autofocus required /><//>
@@ -82,7 +82,7 @@ function PendingBanner() {
 
 function ChangeStatus() {
   const { changes, live } = store;
-  if (live && live.ts && !live.ok) return html`<a class="change-status bad" href="#/settings"><${Lamp} state="bad" />${t('HAProxy is not answering')}</a>`;
+  if (live && live.ts && !live.ok) return html`<a class="change-status bad" href="#/settings"><${Lamp} state="bad" />${t('{engine} is not answering')}</a>`;
   if (!changes) return null;
   if (changes.pending) return html`<a class="change-status warn" href="#/changes"><${Lamp} state="warn" />${t('Waiting for confirmation')}</a>`;
   if (!changes.dirty) return html`<a class="change-status" href="#/changes"><${Lamp} state="ok" />${t('Everything is applied')}</a>`;
@@ -140,7 +140,7 @@ function Shell() {
   }, []);
   useEffect(() => {
     if (store.user) connect(['requests', 'overview'].includes(route.page));
-    document.title = `${t(PAGES.find(([id]) => id === route.page)[1])} · HAProxy Manager`;
+    document.title = `${t(PAGES.find(([id]) => id === route.page)[1])} · Reverse Proxy Manager`;
     scrollTo(0, 0);
     const nav = document.querySelector('.rail-side nav');
     const stop = nav?.querySelector('[aria-current]');
@@ -150,7 +150,7 @@ function Shell() {
   if (!store.ready) return html`<main class="login"></main>`;
   if (!store.user) return html`<${Login} /><${Toasts} />`;
   const Page = PAGES.find(([id]) => id === route.page)[2];
-  return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>HAProxy Manager</span></a>
+  return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>Reverse Proxy Manager</span></a>
       <nav aria-label=${t('Main')}>${PAGES.map(([id, name]) => html`<a key=${id} href="#/${id}" aria-current=${id === route.page ? 'page' : undefined}><i></i><span>${t(name)}</span></a>`)}</nav>
       <div class="rail-foot"><button type="button" class="search-button" onClick=${() => setPalette(true)}><${Icon} name="search" /><span>${t('Search')}</span><kbd>Ctrl K</kbd></button><${ChangeStatus} /></div></aside>
     <div class="content">

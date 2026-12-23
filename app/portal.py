@@ -5,6 +5,7 @@ manager itself becomes reachable from outside.
 """
 
 import base64
+import hashlib
 import html
 import json
 import secrets
@@ -12,7 +13,7 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import uvicorn
 from starlette.applications import Starlette
@@ -23,6 +24,7 @@ from starlette.routing import Route
 
 from . import auth, journal, models, passes, protection, runtime
 from .database import SessionLocal
+from .engines import applied
 from .watch import site_watch
 
 LIFETIME = timedelta(days=30)
@@ -275,6 +277,69 @@ def _logout(request: Request) -> Response:
         return response
 
 
+_passwords: dict[bytes, float] = {}
+_password_lock = threading.Lock()
+
+
+def _password_matches(credentials: list[dict], header: str) -> bool:
+    """HTTP Basic. Hashing is slow on purpose, so a correct answer is remembered."""
+    try:
+        scheme, _, value = header.partition(" ")
+        username, separator, password = base64.b64decode(value, validate=True).decode("utf-8").partition(":")
+    except ValueError:
+        return False
+    item = next((entry for entry in credentials if entry["username"] == username), None)
+    if scheme.lower() != "basic" or not separator or item is None:
+        return False
+    key = hashlib.sha256(f"{item['hash']}\0{username}\0{password}".encode()).digest()
+    with _password_lock:
+        if _passwords.get(key, 0) > time.monotonic():
+            return True
+        if not protection.verify_password(password, item["hash"]):
+            return False
+        if len(_passwords) > 1000:
+            _passwords.clear()
+        _passwords[key] = time.monotonic() + 600
+        return True
+
+
+def _check(request: Request) -> Response:
+    """nginx and Caddy ask here about every request to a protected service."""
+    headers = request.headers
+    if headers.get("host") != protection.CHECK_HOST:
+        return PlainTextResponse("Not found", 404)
+    backend = applied.backend(int(headers.get("x-hpm-service") or 0))
+    if backend is None:
+        return Response(status_code=403)
+    answer: dict[str, str] = {}
+    if backend["sso"]:
+        uri, host = headers.get("x-hpm-uri", ""), headers.get("x-hpm-host", "")
+        path = uri.partition("?")[0]
+        with SessionLocal() as db:
+            session = _session(db, request.cookies.get(passes.COOKIE))
+            username = session.user.username if session else ""
+            portal = load_portal(db)
+        # An application may read "/api/../admin" differently, so odd paths stay closed.
+        odd = any(part in path.lower() for part in ("..", "//", "%2e", "%2f", "%5c", "\\"))
+        is_open = not odd and path.startswith(tuple(backend["sso_open_paths"].split()))
+        if not username and not is_open:
+            wants_page = headers.get("x-hpm-method") == "GET" and "text/html" in headers.get("accept", "")
+            if not wants_page or portal is None:
+                return Response(status_code=401)
+            location = f"https://{portal.host}/?to={quote(f'https://{host}{uri}', safe='')}"
+            if headers.get("x-hpm-redirect"):
+                return Response(status_code=302, headers={"Location": location})
+            return Response(status_code=401, headers={"X-Hpm-Location": location})
+        if username and backend["sso_users"] and username not in backend["sso_users"].split():
+            return Response(status_code=403)
+        if username:
+            answer["Remote-User"] = username
+    credentials = json.loads(backend.get("auth_users") or "[]")
+    if credentials and not _password_matches(credentials, headers.get("authorization", "")):
+        return Response(status_code=401, headers={"WWW-Authenticate": f'Basic realm="{backend["name"]}"'})
+    return Response(status_code=204, headers=answer)
+
+
 _status_cache: dict = {"until": 0.0, "rows": []}
 
 
@@ -348,6 +413,10 @@ async def login(request: Request) -> Response:
     return await run_in_threadpool(_login, request, form)
 
 
+async def check(request: Request) -> Response:
+    return await run_in_threadpool(_check, request)
+
+
 async def login_again(_request: Request) -> Response:
     return RedirectResponse("/", 303)
 
@@ -366,6 +435,7 @@ async def asset(request: Request) -> Response:
 app = Starlette(routes=[
     Route("/", home), Route("/login", login, methods=["POST"]), Route("/login", login_again),
     Route("/logout", logout, methods=["POST"]), Route("/_portal/{name}", asset),
+    Route("/check", check),
 ])
 
 

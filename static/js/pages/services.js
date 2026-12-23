@@ -11,7 +11,7 @@ const PROTECTION = {
 };
 export const newBackend = () => ({
   name: '', mode: 'http', balance: 'roundrobin', health_check: true, health_check_interval: '5s', health_check_uri: '/',
-  ssl_to_backend: false, ssl_verify: true, ssl_server_name: '', sticky_sessions: false, enabled: true, extra_config: '',
+  ssl_to_backend: false, ssl_verify: true, ssl_server_name: '', sticky_sessions: false, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '',
   ...PROTECTION, servers: [{ name: 'main', address: '', port: 80, weight: 100, max_connections: 0, check: true, ssl: false, enabled: true }],
 });
 const LOCAL = '10.0.0.0/8 172.16.0.0/12 192.168.0.0/16';
@@ -78,7 +78,8 @@ export function BackendForm({ value, change }) {
     <div class="form-grid"><${Switch} checked=${value.ssl_to_backend} onChange=${ssl_to_backend => change({ ssl_to_backend })} label=${t('The servers expect HTTPS')} />
       ${tls && html`<${Switch} checked=${value.ssl_verify} onChange=${ssl_verify => change({ ssl_verify })} label=${t('Verify their certificate')} hint=${t('Turn off for self-signed certificates')} />
         ${value.ssl_verify && html`<${Field} label=${t('Name in the certificate')} hint=${t('Required when servers are IP addresses')}><${Text} class="mono" value=${value.ssl_server_name} onInput=${ssl_server_name => change({ ssl_server_name })} placeholder="app.example.com" /><//>`}`}</div>
-    <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
+    <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are; nginx and Caddy get a translation')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
+    ${['nginx', 'caddy'].includes(store.live?.engine) && html`<${Field} wide label=${t('Own directives for {engine}')} hint=${t('Added to this service; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${store.live.engine}`]} onInput=${text => change({ [`extra_${store.live.engine}`]: text })} /><//>`}
     ${http && html`<${Switch} checked=${value.status_page} onChange=${status_page => change({ status_page })} label=${t('Show on the public status page')} />`}
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Service is switched on')} /></div>`;
 }
@@ -122,7 +123,7 @@ function Addresses({ backend }) {
 function Servers({ backend }) {
   const states = store.live?.proxies[backend.name]?.servers || {};
   const setState = async (server, state) => { await attempt(() => api('/runtime/server', 'POST', { backend: backend.name, server, state })); };
-  return html`<section><h2>${t('Servers')}</h2><p class="field-hint">${t('Draining and stopping act at once and last until HAProxy is reloaded.')}</p><ul class="stops servers">
+  return html`<section><h2>${t('Servers')}</h2><p class="field-hint">${t('Draining and stopping act at once and last until {engine} is reloaded.')}</p><ul class="stops servers">
     ${backend.servers.map(server => {
       const state = states[server.name];
       const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready';
@@ -149,7 +150,7 @@ function Detail({ backend, availability }) {
   const remove = async () => {
     const addresses = addressesOf(backend);
     if (addresses.some(item => !item.rule)) { toast(t('An entry point sends everything else here. Change that first.'), 'bad'); return; }
-    if (!await confirmAction({ title: t('Delete {name}?', { name: backend.name }), text: addresses.length ? tn('Its {n} address will be deleted too. HAProxy keeps serving it until you apply the changes.|Its {n} addresses will be deleted too. HAProxy keeps serving it until you apply the changes.', addresses.length) : t('HAProxy keeps serving it until you apply the changes.'), action: t('Delete') })) return;
+    if (!await confirmAction({ title: t('Delete {name}?', { name: backend.name }), text: addresses.length ? tn('Its {n} address will be deleted too. {engine} keeps serving it until you apply the changes.|Its {n} addresses will be deleted too. {engine} keeps serving it until you apply the changes.', addresses.length) : t('{engine} keeps serving it until you apply the changes.'), action: t('Delete') })) return;
     if (await attempt(async () => { for (const { rule } of addresses) await api(`/routes/${rule.id}`, 'DELETE'); await api(`/backends/${backend.id}`, 'DELETE'); }, t('Deleted'))) location.hash = '#/services';
     await refresh();
   };

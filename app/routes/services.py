@@ -5,11 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from .. import journal, models, schemas, sitecheck, trace
+from .. import journal, models, runtime, schemas, sitecheck, trace
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..metrics import collector
-from ..privileged import PrivilegedOperationError, run_helper
+from ..privileged import PrivilegedOperationError
 from .common import _next_clone_name, protection_values
 
 router = APIRouter()
@@ -137,7 +137,7 @@ def delete_route(rule_id: int, db: Session = Depends(get_db)):
 @router.post("/api/runtime/server")
 def set_server_state(body: schemas.ServerStateRequest):
     try:
-        message = run_helper("server-state", text_input=body.model_dump_json(), timeout=10)
+        message = runtime.set_server(body.backend, body.server, body.state)
     except PrivilegedOperationError as exc:
         raise HTTPException(400, str(exc)) from exc
     journal.add_event("server_state", "info", f"{body.backend}/{body.server}", state=body.state)

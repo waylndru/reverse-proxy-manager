@@ -1,6 +1,8 @@
 """Per-service protection rendered into HAProxy backend rules."""
 
+import hmac
 import html
+import re
 import subprocess
 from dataclasses import dataclass
 
@@ -11,6 +13,9 @@ BLOCKED_TABLE = "hpm_blocked"
 REVOKED_TABLE = "hpm_revoked"
 PORTAL_BACKEND = "hpm_portal"
 PORTAL_ADDRESS = ("127.0.0.1", 8405)
+# Host name under which nginx and Caddy ask whether a request may pass. Visitors only
+# ever reach the portal through the names of the sign-in and status pages.
+CHECK_HOST = "check.hpm.internal"
 _IS_BLOCKED = f"{{ src,ipmask(32,64),in_table({BLOCKED_TABLE}) }}"
 BLOCKED_CONNECTION = f"tcp-request connection reject if {_IS_BLOCKED}"
 BLOCKED_REQUEST = f"http-request reject if {_IS_BLOCKED}"
@@ -148,6 +153,17 @@ def hash_password(password: str) -> str:
     if result.returncode != 0 or not value.startswith("$6$"):
         raise ValueError("Could not hash the password")
     return value
+
+
+def verify_password(password: str, stored: str) -> bool:
+    match = re.fullmatch(r"\$([156])\$([A-Za-z0-9./]{1,16})\$[A-Za-z0-9./]+", stored)
+    if not match or "\n" in password or "\0" in password:
+        return False
+    result = subprocess.run(
+        ["openssl", "passwd", f"-{match[1]}", "-salt", match[2], "-stdin"],
+        input=password, capture_output=True, text=True, timeout=10, check=False,
+    )
+    return result.returncode == 0 and hmac.compare_digest(result.stdout.strip(), stored)
 
 
 def userlist_name(backend: models.Backend) -> str:

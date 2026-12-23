@@ -1,6 +1,6 @@
-"""In-memory view of the HAProxy access log.
+"""In-memory view of the access log.
 
-HAProxy sends a copy of its log over loopback UDP. Nothing is written to disk
+The web server sends a copy of its log over loopback UDP. Nothing is written to disk
 and query strings are dropped, because they routinely carry tokens.
 """
 
@@ -11,6 +11,7 @@ import time
 from collections import Counter, deque
 
 from . import sitecheck
+from .engines import logs
 
 LISTEN = ("127.0.0.1", 8403)
 CAPACITY = 5000
@@ -32,6 +33,8 @@ def _decode(value: str) -> str:
 
 
 def parse_line(line: str) -> dict | None:
+    if line.startswith("{") or " hpm: {" in line[:60]:
+        return logs.parse(line)
     match = HTTP_RE.search(line)
     if match:
         captures = (match["captures"] or "").split("|")

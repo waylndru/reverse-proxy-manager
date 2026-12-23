@@ -27,7 +27,7 @@ export function Requests({ query }) {
   const change = patch => setFilter(value => ({ ...value, ...patch }));
   const data = summary.data;
   return html`<header class="page-head"><h1>${t('Requests')}</h1><p>${!data ? '' : data.count >= 4999 ? t('The last {n}, since {time}', { n: number(data.count), time: clock(data.since) }) : tn('{n} request in the last hour|{n} requests in the last hour', data.count)}</p></header>
-    ${store.live && !store.live.log && html`<div class="note info">${t('Requests appear here once the current configuration is applied to HAProxy.')} <a href="#/changes">${t('Go to changes')}</a></div>`}
+    ${store.live && !store.live.log && html`<div class="note info">${t('Requests appear here once the current configuration is applied to {engine}.')} <a href="#/changes">${t('Go to changes')}</a></div>`}
     <div class="filters"><${Text} type="search" aria-label=${t('Filter')} placeholder=${t('Address, client IP or program')} value=${filter.q} onInput=${q => change({ q })} />
       <${Segmented} label=${t('Result')} value=${filter.status} onChange=${status => change({ status })} options=${[['', t('All')], ['2xx', '2xx'], ['3xx', '3xx'], ['4xx', '4xx'], ['5xx', '5xx']]} />
       <${Select} aria-label=${t('Service')} value=${filter.backend} onChange=${backend => change({ backend })} options=${[['', t('All services')], ...store.backends.map(item => [item.name, titleOf(item)])]} />

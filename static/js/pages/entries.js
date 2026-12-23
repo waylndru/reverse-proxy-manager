@@ -5,7 +5,7 @@ import { kindOf } from '../map.js';
 
 const blank = () => ({
   name: '', bind_address: '*', bind_port: 443, mode: 'http', ssl_enabled: true, ssl_cert_id: null, ssl_crt_list: false, ssl_certificate_set_id: null,
-  ssl_certificate_ids: [], ssl_default_certificate_id: null, ssl_strict_sni: false, http_to_https: false, default_backend_id: null, maxconn: 10000, enabled: true, extra_config: '', routing_rules: [],
+  ssl_certificate_ids: [], ssl_default_certificate_id: null, ssl_strict_sni: false, http_to_https: false, default_backend_id: null, maxconn: 10000, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '', routing_rules: [],
 });
 const editable = ({ id, created_at, ...rest }) => ({ ...rest, routing_rules: byPriority(rest.routing_rules).map(({ id: _id, frontend_id, priority, ...rule }) => rule) });
 const payload = value => ({
@@ -56,8 +56,9 @@ function EntryForm({ value, change }) {
     <div class="form-grid"><${Switch} checked=${value.ssl_enabled} onChange=${ssl_enabled => change({ ssl_enabled, http_to_https: false })} label=${t('Encrypted (TLS)')} />
       ${value.ssl_enabled ? html`<${CertificateChoice} value=${value} change=${change} />` : value.mode === 'http' && html`<${Switch} checked=${value.http_to_https} onChange=${http_to_https => change({ http_to_https })} label=${t('Send everyone to HTTPS')} />`}</div>
     ${!value.http_to_https && html`<${Rules} value=${value} change=${change} />`}
-    <details open=${Boolean(value.extra_config)}><summary>${t('Fine tuning')}</summary><div class="stack"><${Field} label=${t('Connection limit')}><${Num} min="1" value=${value.maxconn} onInput=${maxconn => change({ maxconn })} required /><//>
-      <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this frontend section as they are, after the rules')}><${Area} class="mono" rows="5" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//></div></details>
+    <details open=${Boolean(value.extra_config || value.extra_nginx || value.extra_caddy)}><summary>${t('Fine tuning')}</summary><div class="stack"><${Field} label=${t('Connection limit')}><${Num} min="1" value=${value.maxconn} onInput=${maxconn => change({ maxconn })} required /><//>
+      <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this frontend section as they are, after the rules; nginx and Caddy get a translation')}><${Area} class="mono" rows="5" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
+      ${['nginx', 'caddy'].includes(store.live?.engine) && html`<${Field} wide label=${t('Own directives for {engine}')} hint=${t('Added to this entry point; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${store.live.engine}`]} onInput=${text => change({ [`extra_${store.live.engine}`]: text })} /><//>`}</div></details>
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Entry point is switched on')} /></div>`;
 }
 
@@ -70,7 +71,7 @@ function PassthroughDialog({ frontend, route, onClose }) {
     if (await attempt(() => api(`/passthrough${route ? `/${route.id}` : ''}`, route ? 'PUT' : 'POST', body), t('Saved. Apply the changes to put them to work.'))) { await refresh(); onClose(); }
   };
   return html`<${Dialog} title=${route ? route.name : t('Pass through without decrypting')} onClose=${onClose}><form class="stack" onSubmit=${event => { event.preventDefault(); save(); }}>
-    <p>${t('Connections to these names go straight to the server, which keeps its own certificate. HAProxy cannot see the requests inside.')}</p>
+    <p>${t('Connections to these names go straight to the server, which keeps its own certificate. {engine} cannot see the requests inside.')}</p>
     <${Field} label=${t('Name')}><${Text} value=${form.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
     <${Field} label=${t('Host names')} hint=${t('Separate with spaces')}><${Text} class="mono" value=${form.domains} onInput=${domains => change({ domains })} placeholder="mail.example.com" required /><//>
     <div class="form-grid"><${Field} label=${t('Server address')}><${Text} class="mono" value=${form.target_address} onInput=${target_address => change({ target_address })} required /><//>
@@ -85,7 +86,7 @@ function PassthroughDialog({ frontend, route, onClose }) {
 function Passthrough({ frontend }) {
   const [editing, setEditing] = useState(null);
   const routes = store.passthrough.filter(route => route.frontend_id === frontend.id);
-  const remove = async route => { if (await confirmAction({ title: t('Delete {name}?', { name: route.name }), text: t('HAProxy keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/passthrough/${route.id}`, 'DELETE'), t('Deleted'))) await refresh(); };
+  const remove = async route => { if (await confirmAction({ title: t('Delete {name}?', { name: route.name }), text: t('{engine} keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/passthrough/${route.id}`, 'DELETE'), t('Deleted'))) await refresh(); };
   return html`<section><h2>${t('Passed through without decrypting')}</h2>
     ${routes.length > 0 && html`<ul class="address-list">${routes.map(route => html`<li key=${route.id}><button type="button" class="link" onClick=${() => setEditing(route)}><${Icon} name="lock" /> ${route.domains.join(', ')}</button><span class="muted mono">${route.target_address}:${route.target_port}${route.enabled ? '' : ` ${t('(off)')}`}</span>
       <button type="button" class="icon-button" aria-label=${t('Delete')} onClick=${() => remove(route)}><${Icon} name="trash" /></button></li>`)}</ul>`}
@@ -102,7 +103,7 @@ function Editor({ frontend }) {
     const result = await attempt(() => api(`/frontends${frontend ? `/${frontend.id}` : ''}`, frontend ? 'PUT' : 'POST', payload(form)), t('Saved. Apply the changes to put them to work.'));
     if (result) { setTouched(false); setForm(editable(result)); await refresh(); location.hash = `#/entries/${result.id}`; }
   };
-  const remove = async () => { if (await confirmAction({ title: t('Delete {name}?', { name: frontend.name }), text: t('HAProxy keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/frontends/${frontend.id}`, 'DELETE'), t('Deleted'))) { location.hash = '#/entries'; await refresh(); } };
+  const remove = async () => { if (await confirmAction({ title: t('Delete {name}?', { name: frontend.name }), text: t('{engine} keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/frontends/${frontend.id}`, 'DELETE'), t('Deleted'))) { location.hash = '#/entries'; await refresh(); } };
   const clone = async () => { const copy = await attempt(() => api(`/frontends/${frontend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/entries/${copy.id}`; } };
   const stats = frontend && (store.live?.proxies[`hpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
   return html`<header class="page-head"><div class="gate-title">${frontend && html`<span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>`}<div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p>${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div></div>

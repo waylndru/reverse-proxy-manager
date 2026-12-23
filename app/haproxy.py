@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy.orm import Session
@@ -31,6 +32,8 @@ SYSTEM_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 # are deliberately not accepted as restore points.
 STATE_VERSION = 2
 CRT_LIST_DIR = DATA_DIR / "certs" / "crt-lists"
+# Of any engine: name, moment and suffix.
+BACKUP_RE = re.compile(r"(haproxy|nginx|caddy)_(\d{8})_(\d{6})(?:_(\d{6}))?\.(?:cfg|conf|json)")
 CRT_LIST_FILE_RE = re.compile(
     r"^(?:set|frontend)-\d+(?:-[a-f0-9]{16})?\.txt$"
 )
@@ -93,19 +96,20 @@ def _unique_acl_name(base: str, used: set[str]) -> str:
     return name
 
 
-def _write_frontend_crt_list(frontend: models.Frontend) -> Path:
+def frontend_certificates(frontend: models.Frontend) -> tuple[list[models.Certificate], int | None]:
+    """Checked certificates of a listener, the default one first, and the id of the default."""
+    if not frontend.ssl_crt_list:
+        return [frontend.ssl_cert], frontend.ssl_cert.id
     if frontend.certificate_set:
         certificates = certificate_sets.ordered_named_set_certificates(
             frontend.certificate_set
         )
         default_certificate_id = frontend.certificate_set.default_certificate_id
-        file_prefix = f"set-{frontend.certificate_set.id}"
     else:
         certificates = certificate_sets.ordered_certificates(
             frontend.certificate_links
         )
         default_certificate_id = frontend.ssl_default_certificate_id
-        file_prefix = f"frontend-{frontend.id}"
     certificate_sets.validate_certificate_set(
         certificates,
         default_certificate_id,
@@ -114,6 +118,14 @@ def _write_frontend_crt_list(frontend: models.Frontend) -> Path:
             for rule in frontend.routing_rules
             if rule.rule_type == "host"
         ],
+    )
+    return certificates, default_certificate_id
+
+
+def _write_frontend_crt_list(frontend: models.Frontend) -> Path:
+    certificates, _default = frontend_certificates(frontend)
+    file_prefix = (
+        f"set-{frontend.certificate_set.id}" if frontend.certificate_set else f"frontend-{frontend.id}"
     )
     content = "".join(
         f"{certificate.combined_path}\n"
@@ -169,16 +181,11 @@ def cleanup_crt_lists(current_config: str = "") -> int:
             )
         except OSError:
             pass
-    if BACKUP_DIR.is_dir():
-        for backup in BACKUP_DIR.glob("haproxy_*.cfg"):
-            try:
-                referenced.update(
-                    _crt_lists_referenced_by(
-                        backup.read_text(encoding="utf-8")
-                    )
-                )
-            except OSError:
-                continue
+    for backup in backup_files():
+        try:
+            referenced.update(_crt_lists_referenced_by(backup.read_text(encoding="utf-8")))
+        except OSError:
+            continue
 
     deleted = 0
     for path in CRT_LIST_DIR.iterdir():
@@ -197,63 +204,18 @@ def get_global_defaults(db: Session) -> dict:
     return {c.key: c.value for c in configs}
 
 
-def generate_config(db: Session) -> str:
-    gc = get_global_defaults(db)
+@dataclass(frozen=True)
+class Topology:
+    """Everything that is switched on, checked for conflicts. Shared by all engines."""
 
-    config_lines = []
+    frontends: list[models.Frontend]
+    backends: list[models.Backend]
+    passthrough_routes: list[models.PassthroughRoute]
+    routes_by_frontend: dict[int, list[models.PassthroughRoute]]
+    acme_routes_by_frontend: dict[int, list[models.PassthroughRoute]]
 
-    config_lines.append("global")
-    config_lines.append(f"    log /dev/log local0")
-    config_lines.append(f"    log /dev/log local1 notice")
-    config_lines.append(f"    log {ACCESS_LOG_ADDRESS} len 4096 format raw local0")
-    config_lines.append(f"    chroot /var/lib/haproxy")
-    config_lines.append(f"    stats socket /run/haproxy/admin.sock mode 660 level admin")
-    if _service_group_exists():
-        config_lines.append(
-            f"    stats socket {MONITOR_SOCKET} mode 660 group {SERVICE_GROUP} level user"
-        )
-    config_lines.append(f"    stats timeout 30s")
-    config_lines.append(f"    user haproxy")
-    config_lines.append(f"    group haproxy")
-    config_lines.append(f"    daemon")
-    config_lines.append(f"    maxconn {gc.get('global_maxconn', '50000')}")
-    config_lines.extend(f"    {line}" for line in TLS_DEFAULTS)
-    if gc.get("global_extra"):
-        config_lines.append(gc["global_extra"])
-    config_lines.append("")
 
-    config_lines.append("defaults")
-    config_lines.append(f"    log     global")
-    config_lines.append(f"    option  dontlognull")
-    config_lines.append(f"    timeout connect {gc.get('timeout_connect', '5s')}")
-    config_lines.append(f"    timeout client  {gc.get('timeout_client', '50s')}")
-    config_lines.append(f"    timeout server  {gc.get('timeout_server', '50s')}")
-    config_lines.append(f"    timeout tunnel  {gc.get('timeout_tunnel', '1h')}")
-    config_lines.append(f"    errorfile 400 /etc/haproxy/errors/400.http")
-    config_lines.append(f"    errorfile 403 /etc/haproxy/errors/403.http")
-    config_lines.append(f"    errorfile 408 /etc/haproxy/errors/408.http")
-    config_lines.append(f"    errorfile 500 /etc/haproxy/errors/500.http")
-    config_lines.append(f"    errorfile 502 /etc/haproxy/errors/502.http")
-    config_lines.append(f"    errorfile 503 /etc/haproxy/errors/503.http")
-    config_lines.append(f"    errorfile 504 /etc/haproxy/errors/504.http")
-    if gc.get("defaults_extra"):
-        config_lines.append(gc["defaults_extra"])
-    config_lines.append("")
-
-    stats_enabled = gc.get("stats_enabled", "true")
-    if stats_enabled == "true":
-        stats_port = gc.get("stats_port", "8404")
-        config_lines.append("frontend stats")
-        config_lines.append(f"    bind *:{stats_port}")
-        config_lines.append(f"    mode http")
-        config_lines.append(f"    stats enable")
-        config_lines.append(f"    stats uri /stats")
-        config_lines.append(f"    stats refresh 10s")
-        stats_user = gc.get("stats_user", "admin")
-        stats_pass = gc.get("stats_pass", "admin")
-        config_lines.append(f"    stats auth {stats_user}:{stats_pass}")
-        config_lines.append("")
-
+def collect(db: Session) -> Topology:
     frontends = db.query(models.Frontend).filter(models.Frontend.enabled == True).all()
     backends = db.query(models.Backend).filter(models.Backend.enabled == True).all()
     passthrough_routes = db.query(models.PassthroughRoute).filter(
@@ -340,18 +302,93 @@ def generate_config(db: Session) -> str:
         for frontend in matching_http_frontends:
             acme_routes_by_frontend.setdefault(frontend.id, []).append(route)
 
-    needs_acme_backend = False
-    portal = protection.portal_settings(gc)
-    portal_hosts = portal.hosts if portal else []
-    termination_backends: list[tuple[models.Frontend, int]] = []
-
     for fe in frontends:
         if fe.default_backend and not fe.default_backend.enabled:
             raise ValueError(f"Frontend '{fe.name}' references disabled backend '{fe.default_backend.name}'")
         for rule in fe.routing_rules:
             if rule.backend and not rule.backend.enabled:
                 raise ValueError(f"Frontend '{fe.name}' references disabled backend '{rule.backend.name}'")
+        if fe.ssl_enabled and not fe.ssl_crt_list and not (fe.ssl_cert and fe.ssl_cert.combined_path):
+            # Without "ssl crt" HAProxy would accept the bind as plaintext.
+            raise ValueError(
+                f"Frontend '{fe.name}' has SSL enabled but no certificate; "
+                "select a certificate or disable the frontend"
+            )
 
+    return Topology(
+        frontends, backends, passthrough_routes, routes_by_frontend, acme_routes_by_frontend
+    )
+
+
+def generate_config(db: Session) -> str:
+    gc = get_global_defaults(db)
+
+    config_lines = []
+
+    config_lines.append("global")
+    config_lines.append(f"    log /dev/log local0")
+    config_lines.append(f"    log /dev/log local1 notice")
+    config_lines.append(f"    log {ACCESS_LOG_ADDRESS} len 4096 format raw local0")
+    config_lines.append(f"    chroot /var/lib/haproxy")
+    config_lines.append(f"    stats socket /run/haproxy/admin.sock mode 660 level admin")
+    if _service_group_exists():
+        config_lines.append(
+            f"    stats socket {MONITOR_SOCKET} mode 660 group {SERVICE_GROUP} level user"
+        )
+    config_lines.append(f"    stats timeout 30s")
+    config_lines.append(f"    user haproxy")
+    config_lines.append(f"    group haproxy")
+    config_lines.append(f"    daemon")
+    config_lines.append(f"    maxconn {gc.get('global_maxconn', '50000')}")
+    config_lines.extend(f"    {line}" for line in TLS_DEFAULTS)
+    if gc.get("global_extra"):
+        config_lines.append(gc["global_extra"])
+    config_lines.append("")
+
+    config_lines.append("defaults")
+    config_lines.append(f"    log     global")
+    config_lines.append(f"    option  dontlognull")
+    config_lines.append(f"    timeout connect {gc.get('timeout_connect', '5s')}")
+    config_lines.append(f"    timeout client  {gc.get('timeout_client', '50s')}")
+    config_lines.append(f"    timeout server  {gc.get('timeout_server', '50s')}")
+    config_lines.append(f"    timeout tunnel  {gc.get('timeout_tunnel', '1h')}")
+    config_lines.append(f"    errorfile 400 /etc/haproxy/errors/400.http")
+    config_lines.append(f"    errorfile 403 /etc/haproxy/errors/403.http")
+    config_lines.append(f"    errorfile 408 /etc/haproxy/errors/408.http")
+    config_lines.append(f"    errorfile 500 /etc/haproxy/errors/500.http")
+    config_lines.append(f"    errorfile 502 /etc/haproxy/errors/502.http")
+    config_lines.append(f"    errorfile 503 /etc/haproxy/errors/503.http")
+    config_lines.append(f"    errorfile 504 /etc/haproxy/errors/504.http")
+    if gc.get("defaults_extra"):
+        config_lines.append(gc["defaults_extra"])
+    config_lines.append("")
+
+    stats_enabled = gc.get("stats_enabled", "true")
+    if stats_enabled == "true":
+        stats_port = gc.get("stats_port", "8404")
+        config_lines.append("frontend stats")
+        config_lines.append(f"    bind *:{stats_port}")
+        config_lines.append(f"    mode http")
+        config_lines.append(f"    stats enable")
+        config_lines.append(f"    stats uri /stats")
+        config_lines.append(f"    stats refresh 10s")
+        stats_user = gc.get("stats_user", "admin")
+        stats_pass = gc.get("stats_pass", "admin")
+        config_lines.append(f"    stats auth {stats_user}:{stats_pass}")
+        config_lines.append("")
+
+    topology = collect(db)
+    frontends, backends = topology.frontends, topology.backends
+    passthrough_routes = topology.passthrough_routes
+    routes_by_frontend = topology.routes_by_frontend
+    acme_routes_by_frontend = topology.acme_routes_by_frontend
+
+    needs_acme_backend = False
+    portal = protection.portal_settings(gc)
+    portal_hosts = portal.hosts if portal else []
+    termination_backends: list[tuple[models.Frontend, int]] = []
+
+    for fe in frontends:
         routes = routes_by_frontend.get(fe.id, [])
         frontend_name = fe.name
         bind_address = fe.bind_address
@@ -397,12 +434,6 @@ def generate_config(db: Session) -> str:
             # The dispatcher announces the real client address to this listener.
             bind_line += " accept-proxy"
         if fe.ssl_enabled:
-            if not fe.ssl_crt_list and not (fe.ssl_cert and fe.ssl_cert.combined_path):
-                # Without "ssl crt" HAProxy would accept the bind as plaintext.
-                raise ValueError(
-                    f"Frontend '{fe.name}' has SSL enabled but no certificate; "
-                    "select a certificate or disable the frontend"
-                )
             if fe.ssl_crt_list:
                 bind_line += f" ssl crt-list {_write_frontend_crt_list(fe)}"
             else:
@@ -643,82 +674,12 @@ def live_config_uses(path: str) -> bool:
     return any(path in text.split() for text in texts)
 
 
-def reload_haproxy() -> tuple[bool, str]:
-    return _control_haproxy("reload")
-
-
-def restart_haproxy() -> tuple[bool, str]:
-    return _control_haproxy("restart")
-
-
-def start_haproxy() -> tuple[bool, str]:
-    return _control_haproxy("start")
-
-
-def stop_haproxy() -> tuple[bool, str]:
-    return _control_haproxy("stop")
-
-
 def _control_haproxy(action: str) -> tuple[bool, str]:
     try:
         message = run_helper(action, timeout=20)
         return True, message or f"HAProxy {action} completed"
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
-
-
-def get_haproxy_status() -> dict:
-    status = {
-        "running": False,
-        "pid": None,
-        "version": "",
-        "uptime": "",
-        "config_valid": False,
-    }
-
-    try:
-        ver = subprocess.run(["haproxy", "-v"], capture_output=True, text=True)
-        if ver.returncode == 0:
-            status["version"] = ver.stdout.split("\n")[0]
-    except Exception:
-        pass
-
-    try:
-        result = subprocess.run(
-            ["systemctl", "is-active", "haproxy"],
-            capture_output=True, text=True,
-        )
-        status["running"] = result.stdout.strip() == "active"
-    except Exception:
-        try:
-            result = subprocess.run(["pgrep", "-x", "haproxy"], capture_output=True, text=True)
-            status["running"] = result.returncode == 0
-            if status["running"]:
-                status["pid"] = int(result.stdout.strip().split("\n")[0])
-        except Exception:
-            pass
-
-    if status["running"]:
-        try:
-            result = subprocess.run(
-                ["systemctl", "show", "haproxy", "--property=MainPID,ActiveEnterTimestamp"],
-                capture_output=True, text=True,
-            )
-            for line in result.stdout.strip().split("\n"):
-                if line.startswith("MainPID="):
-                    pid = line.split("=")[1]
-                    if pid and pid != "0":
-                        status["pid"] = int(pid)
-                elif line.startswith("ActiveEnterTimestamp="):
-                    status["uptime"] = line.split("=", 1)[1].strip()
-        except Exception:
-            pass
-
-    if os.path.exists(HAPROXY_CONFIG):
-        valid, _ = validate_config(Path(HAPROXY_CONFIG).read_text())
-        status["config_valid"] = valid
-
-    return status
 
 
 def _backup_state_path(config_path: Path) -> Path:
@@ -743,16 +704,23 @@ def remove_backup_files(config_path: Path) -> None:
     shutil.rmtree(_backup_certs_dir(config_path), ignore_errors=True)
 
 
-def get_backups() -> list[dict]:
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    backups = []
-    for f in sorted(
-        BACKUP_DIR.glob("haproxy_*.cfg"),
-        key=lambda item: item.name,
+def backup_files() -> list[Path]:
+    """Backups of every engine, the newest first."""
+    if not BACKUP_DIR.is_dir():
+        return []
+    return sorted(
+        (path for path in BACKUP_DIR.iterdir() if BACKUP_RE.fullmatch(path.name)),
+        key=lambda path: path.name.split("_", 1)[1],
         reverse=True,
-    ):
+    )
+
+
+def get_backups() -> list[dict]:
+    backups = []
+    for f in backup_files():
         backups.append({
             "filename": f.name,
+            "engine": f.name.split("_", 1)[0],
             "path": str(f),
             "size": f.stat().st_size,
             "created": _backup_created_at(f).isoformat(),
@@ -762,13 +730,10 @@ def get_backups() -> list[dict]:
 
 
 def _backup_created_at(path: Path) -> datetime:
-    match = re.fullmatch(
-        r"haproxy_(\d{8})_(\d{6})(?:_(\d{6}))?\.cfg",
-        path.name,
-    )
+    match = BACKUP_RE.fullmatch(path.name)
     if match:
         value = datetime.strptime(
-            f"{match.group(1)}{match.group(2)}{match.group(3) or '000000'}",
+            f"{match.group(2)}{match.group(3)}{match.group(4) or '000000'}",
             "%Y%m%d%H%M%S%f",
         )
         return value.replace(tzinfo=timezone.utc)
@@ -779,22 +744,17 @@ def prune_backups(limit: int) -> int:
     if not 5 <= limit <= 500:
         raise ValueError("Config backup limit must be between 5 and 500")
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    backups = sorted(
-        BACKUP_DIR.glob("haproxy_*.cfg"),
-        key=lambda item: item.name,
-        reverse=True,
-    )
     deleted = 0
-    for path in backups[limit:]:
+    for path in backup_files()[limit:]:
         remove_backup_files(path)
         deleted += 1
     # Remove orphaned restore-point sidecars whose config file is gone.
-    remaining = {path.name for path in BACKUP_DIR.glob("haproxy_*.cfg")}
-    for sidecar in BACKUP_DIR.glob("haproxy_*.state.json"):
-        if sidecar.name[: -len(".state.json")] + ".cfg" not in remaining:
+    remaining = {path.stem for path in backup_files()}
+    for sidecar in BACKUP_DIR.glob("*_*.state.json"):
+        if sidecar.name.removesuffix(".state.json") not in remaining:
             sidecar.unlink(missing_ok=True)
-    for sidecar_dir in BACKUP_DIR.glob("haproxy_*.certs"):
-        if sidecar_dir.name[: -len(".certs")] + ".cfg" not in remaining:
+    for sidecar_dir in BACKUP_DIR.glob("*_*.certs"):
+        if sidecar_dir.name.removesuffix(".certs") not in remaining:
             shutil.rmtree(sidecar_dir, ignore_errors=True)
     return deleted
 

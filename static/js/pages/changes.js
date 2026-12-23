@@ -1,10 +1,11 @@
 import { html, useState, useEffect, Lamp, Action, Button, Switch, Select, Field, Note, useLoad, confirmAction } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, refreshReview, dateTime, milliseconds, bytes, toast, lineStyle } from '../core.js';
+import { t, tn, engineName, store, api, attempt, refresh, refreshReview, dateTime, milliseconds, bytes, toast, lineStyle } from '../core.js';
 import { EventList } from './overview.js';
+import { NoteList, conflictText } from './engines.js';
 
 const FIELDS = {
   name: 'Name', mode: 'Kind', balance: 'How to share the load', health_check: 'Check with an HTTP request', health_check_interval: 'Check every', health_check_uri: 'Page to request', ssl_to_backend: 'The servers expect HTTPS', ssl_verify: 'Verify their certificate', ssl_server_name: 'Name in the certificate', sticky_sessions: 'Keep a visitor on one server',
-  enabled: 'Switched on', extra_config: 'Extra HAProxy directives', forward_headers: 'Tell the application the visitor address', security_headers: 'Add browser security headers', compression: 'Compress text responses', maintenance: 'Closed for maintenance', maintenance_message: 'What visitors read meanwhile', rate_limit: 'Requests per minute from one address',
+  enabled: 'Switched on', extra_config: 'Extra HAProxy directives', extra_nginx: 'Own nginx directives', extra_caddy: 'Own Caddy directives', forward_headers: 'Tell the application the visitor address', security_headers: 'Add browser security headers', compression: 'Compress text responses', maintenance: 'Closed for maintenance', maintenance_message: 'What visitors read meanwhile', rate_limit: 'Requests per minute from one address',
   allow_networks: 'Only these networks may enter', auth_users: 'Password at the door', bind_address: 'Listen on address', bind_port: 'Port', ssl_enabled: 'Encrypted (TLS)', ssl_cert_id: 'Certificate', certificate_set_id: 'Certificate set', ssl_strict_sni: 'Refuse unknown host names', http_to_https: 'Send everyone to HTTPS', default_backend_id: 'Everything else goes to', maxconn: 'Connection limit', rules: 'Rules',
   default_certificate_id: 'Default certificate', title: 'Name for people', sso: 'Only after signing in', sso_users: 'Who may enter', sso_open_paths: 'Open without signing in', status_page: 'Show on the public status page', domains: 'Host names', target_address: 'Server address', target_port: 'Port', value: 'Value', certificates: 'Certificates',
 };
@@ -22,7 +23,7 @@ function show(value) {
 const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'forward_acme', 'ssl_crt_list', 'sso', 'status_page']);
 
 const SETTINGS = {
-  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page',
+  engine: 'Web server',  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page',
   global_maxconn: 'Connection limit', timeout_connect: 'Connecting to a server', timeout_client: 'Silence from a visitor', timeout_server: 'Silence from a server', timeout_tunnel: 'Silence in WebSocket and TCP',
   stats_enabled: 'HAProxy statistics page', stats_port: 'Statistics port', stats_user: 'Statistics user', stats_pass: 'Statistics password', global_extra: 'Extra directives in global', defaults_extra: 'Extra directives in defaults',
 };
@@ -35,7 +36,7 @@ function narrow({ before, after }) {
 }
 function Item({ item }) {
   return html`<li class="change ${item.action}"><header>${item.kind === 'service' ? html`<span class="line-tag" style=${lineStyle(store.backends.find(backend => backend.name === item.name))}>${item.name}</span>` : html`<b>${item.kind === 'setting' ? t(SETTINGS[item.name] || item.name) : item.name}</b>`}<span class="muted">${t(KINDS[item.kind])}</span><em>${t(ACTIONS[item.action])}</em></header>
-    ${item.fields.map(field => { const name = field.field.startsWith('server ') ? t('Server {name}', { name: field.field.slice(7) }) : t(FIELDS[field.field] || field.field); const cast = value => (flags.has(field.field) ? show(Boolean(value)) : show(value)); const [before, after] = narrow(field); return html`<div class="change-field"><span>${name}</span><del>${cast(before)}</del><ins>${cast(after)}</ins></div>`; })}</li>`;
+    ${item.fields.map(field => { const name = field.field.startsWith('server ') ? t('Server {name}', { name: field.field.slice(7) }) : t(FIELDS[field.field] || field.field); const cast = value => (item.name === 'engine' ? engineName(value || 'haproxy') : flags.has(field.field) ? show(Boolean(value)) : show(value)); const [before, after] = narrow(field); return html`<div class="change-field"><span>${name}</span><del>${cast(before)}</del><ins>${cast(after)}</ins></div>`; })}</li>`;
 }
 function Diff({ text }) {
   const lines = text.split('\n').slice(2);
@@ -52,6 +53,7 @@ export function Changes() {
   const [confirmSeconds, setConfirmSeconds] = useState(localStorage.getItem('hpm.confirm') || '120');
   const [checkSites, setCheckSites] = useState(true);
   const [raw, setRaw] = useState(false);
+  const [takeOver, setTakeOver] = useState(false);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const backups = useLoad(() => api('/backups'), []);
@@ -59,18 +61,18 @@ export function Changes() {
   const apply = async () => {
     setBusy(true); setResult(null);
     localStorage.setItem('hpm.confirm', confirmSeconds);
-    const answer = await attempt(() => api('/changes/apply', 'POST', { confirm_seconds: Number(confirmSeconds), check_sites: checkSites }));
+    const answer = await attempt(() => api('/changes/apply', 'POST', { confirm_seconds: Number(confirmSeconds), check_sites: checkSites, take_over: takeOver }));
     setBusy(false);
-    if (answer) { setResult(answer); if (!answer.rolled_back) toast(t('HAProxy is running the new configuration')); }
+    if (answer) { setResult(answer); if (!answer.rolled_back) toast(t('{engine} is running the new configuration')); }
     await refresh(); backups.reload();
   };
-  const discard = async () => { if (await confirmAction({ title: t('Discard all changes?'), text: t('The saved configuration returns to what HAProxy is running now. Issued certificates stay.'), action: t('Discard changes') }) && await attempt(() => api('/changes/discard', 'POST'), t('Changes discarded'))) await refresh(); };
+  const discard = async () => { if (await confirmAction({ title: t('Discard all changes?'), text: t('The saved configuration returns to what {engine} is running now. Issued certificates stay.'), action: t('Discard changes') }) && await attempt(() => api('/changes/discard', 'POST'), t('Changes discarded'))) await refresh(); };
   const restore = async backup => {
-    if (!await confirmAction({ title: t('Return to {date}?', { date: dateTime(backup.created) }), text: backup.has_state ? t('Services, entry points and settings return to that moment and are applied at once.') : t('This copy holds only the HAProxy file. Your saved configuration stays as it is, and the next apply will overwrite the file again.'), action: t('Restore'), kind: 'primary' })) return;
+    if (!await confirmAction({ title: t('Return to {date}?', { date: dateTime(backup.created) }), text: backup.has_state ? t('Services, entry points and settings return to that moment and are applied at once.') : t('This copy holds only the configuration file. Your saved configuration stays as it is, and the next apply will overwrite the file again.'), action: t('Restore'), kind: 'primary' })) return;
     await attempt(() => api(`/backups/${backup.filename}/restore${backup.has_state ? '' : '?allow_config_only=true'}`, 'POST'), t('Restored')); await refresh(); backups.reload();
   };
   if (!changes) return null;
-  return html`<header class="page-head"><h1>${changes.pending ? t('Waiting for confirmation') : changes.dirty ? t('Changes to apply') : t('Everything is applied')}</h1><p class="muted">${changes.dirty ? t('HAProxy does not know about this yet.') : t('HAProxy is running exactly what is saved here.')}</p></header>
+  return html`<header class="page-head"><h1>${changes.pending ? t('Waiting for confirmation') : changes.dirty ? t('Changes to apply') : t('Everything is applied')}</h1><p class="muted">${changes.dirty ? t('{engine} does not know about this yet.') : t('{engine} is running exactly what is saved here.')}</p></header>
     ${changes.error && html`<${Note} kind="bad">${changes.error}<//>`}
     ${result?.rolled_back && html`<section class="plate"><${Note} kind="bad"><b>${t('The previous configuration was put back')}</b><br />${t('These sites stopped answering: {names}. Your changes are still saved, so you can correct them.', { names: result.broken.map(name => name.replace(/:(443|80)$/, '')).join(', ') })}<//><${Sites} result=${result} /></section>`}
     ${result && !result.rolled_back && html`<section class="plate"><h2>${t('Applied')}</h2><${Sites} result=${result} /></section>`}
@@ -79,10 +81,13 @@ export function Changes() {
         ${!changes.items && !raw && html`<p>${t('The running file was not created from a known state, so only the text can be compared.')}</p>`}
         ${(raw || !changes.items?.length) && changes.diff && html`<${Diff} text=${changes.diff} />`}
         ${changes.items?.length > 0 && html`<button type="button" class="link" onClick=${() => setRaw(!raw)}>${raw ? t('Show as a list') : t('Show the configuration file')}</button>`}</section>
-      <section class="plate apply"><${Switch} checked=${checkSites} onChange=${setCheckSites} label=${t('Check every site before and after')} hint=${t('If one stops answering, the previous configuration returns by itself')} />
+      <section class="plate apply">${changes.engine && html`<h2>${t('{old} hands over to {name}', { old: engineName(changes.engine.from), name: engineName(changes.engine.to) })}</h2><${NoteList} notes=${changes.engine.notes} />`}
+        ${changes.conflicts?.map(conflict => html`<${Note} kind=${conflict.can_stop ? 'warn' : 'bad'}>${conflictText(conflict)}<//>`)}
+        ${changes.conflicts?.some(conflict => conflict.can_stop) && html`<${Switch} checked=${takeOver} onChange=${setTakeOver} label=${t('Stop {names} and take the ports', { names: [...new Set(changes.conflicts.filter(conflict => conflict.can_stop).map(conflict => conflict.unit))].join(', ') })} hint=${t('It will not start with the machine any more. Its files stay.')} />`}
+        <${Switch} checked=${checkSites} onChange=${setCheckSites} label=${t('Check every site before and after')} hint=${t('If one stops answering, the previous configuration returns by itself')} />
         <${Field} label=${t('Return the previous configuration unless I confirm')} hint=${t('Saves you if the change cuts off your own access')}><${Select} value=${confirmSeconds} onChange=${setConfirmSeconds} options=${[['0', t('no confirmation')], ['60', t('within 1 minute')], ['120', t('within 2 minutes')], ['300', t('within 5 minutes')]]} /><//>
         <${Button} kind="primary big" busy=${busy} disabled=${Boolean(changes.pending || changes.error)} onClick=${apply}>${busy ? t('Applying and checking…') : t('Apply')}<//>
         ${changes.known && html`<${Button} kind="danger" disabled=${busy} onClick=${discard}>${t('Discard changes')}<//>`}</section></div>`}
-    <div class="columns even"><section class="plate"><h2>${t('Earlier configurations')}</h2>${backups.data?.length ? html`<ul class="address-list backups">${backups.data.slice(0, 12).map(backup => html`<li key=${backup.filename}><span>${dateTime(backup.created)}</span><span class="muted">${backup.has_state ? '' : t('file only')} ${bytes(backup.size)}</span><${Action} onClick=${() => restore(backup)}>${t('Restore')}<//></li>`)}</ul>` : html`<p class="muted">${t('A copy is saved every time you apply.')}</p>`}</section>
+    <div class="columns even"><section class="plate"><h2>${t('Earlier configurations')}</h2>${backups.data?.length ? html`<ul class="address-list backups">${backups.data.slice(0, 12).map(backup => html`<li key=${backup.filename}><span>${dateTime(backup.created)}</span><span class="muted">${backup.engine && backup.engine !== (store.live?.engine || 'haproxy') ? engineName(backup.engine) : ''} ${backup.has_state ? '' : t('file only')} ${bytes(backup.size)}</span><${Action} onClick=${() => restore(backup)}>${t('Restore')}<//></li>`)}</ul>` : html`<p class="muted">${t('A copy is saved every time you apply.')}</p>`}</section>
       <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${store.events} limit=${14} /></section></div>`;
 }

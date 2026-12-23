@@ -1,0 +1,633 @@
+"""Writes the plan as nginx configuration.
+
+TLS connections that stay encrypted share their port with ordinary sites: a
+listener in the ``stream`` section reads the requested name and hands the
+connection either to the server behind it or to the web server on a loopback
+port, together with the address of the visitor.
+"""
+
+import re
+
+from .. import passes, protection
+from ..certificate_sets import certificate_names, dns_name_matches
+from ..haproxy import _internal_tls_port, _target
+from .extras import ALWAYS, Answer, Condition, HeaderChange
+from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
+
+BLOCKED_HTTP = "# hpm:blocked-http"
+BLOCKED_STREAM = "# hpm:blocked-stream"
+AUTH_PATH = "/.hpm-auth"
+NOWHERE = "127.0.0.1:9"  # discard: refuses at once
+CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+MAX_WORKER_CONNECTIONS = 20_000
+VARIABLES = {
+    "host": "$host", "uri": "$request_uri", "path": "$uri", "source": "$remote_addr",
+    "method": "$request_method",
+}
+METHODS = {
+    "leastconn": "least_conn", "source": "hash $remote_addr consistent",
+    "uri": "hash $request_uri consistent", "random": "random",
+}
+
+
+def _seconds(value: int) -> str:
+    return f"{value}ms" if value % 1000 else f"{value // 1000}s"
+
+
+def quote(text: str, variables: bool = False) -> str:
+    """A quoted string. A dollar sign can only be written through a variable."""
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    if not variables:
+        text = text.replace("$", "${hpm_dollar}")
+    return f'"{text}"'
+
+
+def _pattern(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _expression(parts: tuple) -> str:
+    """A string made of literal text and request variables."""
+    text = ""
+    for part in parts:
+        if isinstance(part, str):
+            text += part.replace("$", "${hpm_dollar}")
+        else:
+            kind = part[1]
+            text += (
+                f"$http_{kind[7:].lower().replace('-', '_')}" if kind.startswith("header:")
+                else VARIABLES[kind]
+            )
+    return quote(text, variables=True)
+
+
+class Writer:
+    def __init__(self, plan: Plan) -> None:
+        self.plan = plan
+        self.maps: list[str] = []
+        self._variables: dict[object, str] = {}
+        self.pages: dict[Answer, int] = {}
+
+    def _variable(self, key: object, lines) -> str:
+        """Define a mapping once and return the variable that holds its result."""
+        if key not in self._variables:
+            name = f"$hpm_v{len(self._variables) + 1}"
+            self._variables[key] = name
+            self.maps += [line.replace("@", name, 1) if index == 0 else line for index, line in enumerate(lines)]
+        return self._variables[key]
+
+    def _test(self, test) -> str:
+        if test.kind == "source":
+            return self._variable(("net", test.values), [
+                "geo @ {", "    default 0;", *(f"    {value} 1;" for value in dict.fromkeys(test.values)), "}",
+            ])
+        source = (
+            f"$http_{test.kind[7:].lower().replace('-', '_')}" if test.kind.startswith("header:")
+            else VARIABLES[test.kind]
+        )
+        flag = "~*" if test.ignore_case else "~"
+        shape = {"str": "^{}$", "beg": "^{}", "end": "{}$", "sub": "{}"}
+        patterns = [
+            value if test.match == "reg" else shape[test.match].format(re.escape(value))
+            for value in dict.fromkeys(test.values)
+        ]
+        return self._variable((test.kind, test.match, test.values, test.ignore_case), [
+            f"map {source} @ {{", "    default 0;", *(f"    {_pattern(flag + value)} 1;" for value in patterns), "}",
+        ])
+
+    def condition(self, when: Condition) -> str:
+        """A variable that is 1 when the condition holds, or "" when it always does."""
+        if when == ALWAYS:
+            return ""
+        tests = list(dict.fromkeys(self._test(test) for alternative in when for test in alternative))
+        rows = []
+        for alternative in when:
+            wanted = {self._test(test): "0" if test.negate else "1" for test in alternative}
+            rows.append("".join(wanted.get(name, ".") for name in tests))
+        return self._variable(("condition", when), [
+            f'map "{"".join(tests)}" @ {{', "    default 0;", *(f'    "~^{row}$" 1;' for row in dict.fromkeys(rows)), "}",
+        ])
+
+    # --- answers -------------------------------------------------------------
+
+    def answer(self, answer: Answer) -> list[str]:
+        """Directives for the rewrite phase of a server."""
+        if answer.status == 0:
+            action = "return 444;"
+        elif answer.location:
+            action = f"return {answer.status} {_expression(answer.location)};"
+        elif answer.body or answer.headers:
+            action = f"rewrite ^ {self.page_path(answer)} last;"
+        else:
+            action = f"return {answer.status};"
+        variable = self.condition(answer.when)
+        return [f"if ({variable}) {{", f"    {action}", "}"] if variable else [action]
+
+    def page_path(self, answer: Answer) -> str:
+        return f"/.hpm-page-{self.pages.setdefault(answer, len(self.pages) + 1)}"
+
+    def page(self, answer: Answer, owner: str = "") -> list[str]:
+        """The parser takes at most 4 KB per parameter, so long pages are joined from pieces."""
+        lines = [f"location = {self.page_path(answer)} {{", "    internal;"]
+        if owner:
+            lines.append(f"    set $hpm_be {quote(owner)};")
+        lines.append(f"    default_type {quote(answer.content_type)};")
+        lines += [f"    add_header {name} {_expression(value)} always;" for name, value in answer.headers]
+        if answer.status == 0:
+            return [*lines, "    return 444;", "}"]
+        if answer.location:
+            return [*lines, f"    return {answer.status} {_expression(answer.location)};", "}"]
+        pieces, piece = [], ""
+        for char in answer.body:
+            piece += char
+            if len(piece.encode()) > 2000:
+                pieces.append(piece)
+                piece = ""
+        pieces.append(piece)
+        for index, piece in enumerate(pieces):
+            lines.append(f"    set $hpm_part{index} {quote(piece)};")
+        text = "".join(f"$hpm_part{index}" for index in range(len(pieces)))
+        return [*lines, f'    return {answer.status} "{text}";', "}"]
+
+    # --- services ------------------------------------------------------------
+
+    def upstream(self, service: Service) -> list[str]:
+        backend, servers = service.backend, service.servers
+        if not servers:
+            return []
+        balance = "source" if backend.sticky_sessions and backend.mode == "http" else backend.balance
+        lines = [f"upstream {service.name} {{", f"    zone {service.name} 64k;"]
+        method = METHODS.get(balance)
+        if method and backend.mode == "tcp" and balance == "uri":
+            method = None
+        if method:
+            lines.append(f"    {method};")
+        weighted = any(server.weight != 100 for server in backend.servers)
+        for index, server in enumerate(servers):
+            options = ""
+            if weighted and server.weight:
+                options += f" weight={server.weight}"
+            if server.max_connections:
+                options += f" max_conns={server.max_connections}"
+            if len(servers) > 1:
+                options += " max_fails=3 fail_timeout=10s"
+            if balance == "first" and index:
+                options += " backup"
+            if server.weight == 0:
+                options += " down"
+            lines.append(
+                f"    server {_target(server.address, server.port)}{options}; "
+                f"# hpm:{service.name}/{server.name}"
+            )
+        if backend.mode == "http":
+            lines += ["    keepalive 16;", "    keepalive_timeout 30s;"]
+        return [*lines, "}", ""]
+
+    def _tls_to_server(self, service: Service) -> list[str]:
+        backend, servers = service.backend, service.servers
+        used = {bool(server.ssl or backend.ssl_to_backend) for server in servers}
+        if used <= {False}:
+            return []
+        if len(used) > 1:
+            raise ValueError(f"'{service.name}': nginx cannot mix servers with and without HTTPS")
+        names = {service.tls_name(server) for server in servers}
+        if len(names) > 1:
+            raise ValueError(f"'{service.name}': nginx needs one TLS server name for all servers")
+        name = names.pop()
+        if not name:
+            return ["proxy_ssl_verify off;"]
+        return [
+            "proxy_ssl_verify on;", "proxy_ssl_verify_depth 5;", f"proxy_ssl_trusted_certificate {CA_FILE};",
+            "proxy_ssl_server_name on;", f"proxy_ssl_name {name};",
+        ]
+
+    def _header_changes(self, changes: list[HeaderChange], headers: dict[str, str]) -> list[str]:
+        response = []
+        for change in changes:
+            own = change.name.lower().replace("-", "_")
+            value = _expression(change.value) if change.action != "del" else '""'
+            before = f"$http_{own}" if change.side == "request" else f"$upstream_http_{own}"
+            if change.side == "request" and change.name in headers:
+                before = headers[change.name].strip('"') or before
+            if change.action == "add" and change.side == "request":
+                value = self._variable(("add", before, value), [
+                    f"map {before} @ {{", f"    '' {value};", f'    default "{before}, {value[1:]};', "}",
+                ])
+            condition = self.condition(change.when)
+            if condition:
+                fallback = '""' if change.action == "add" and change.side == "response" else before
+                value = self._variable((condition, own, value, change.side), [
+                    f"map {condition} @ {{", f"    1 {value};", f"    default {fallback};", "}",
+                ])
+            if change.side == "request":
+                headers[change.name] = value
+                continue
+            if change.action != "add":
+                response.append(f"proxy_hide_header {change.name};")
+            if value != '""':
+                response.append(f"add_header {change.name} {value} always;")
+        return response
+
+    def service(self, service: Service, site: Site) -> list[str]:
+        """The inside of a location that leads to a service."""
+        backend, plan = service.backend, self.plan
+        lines = [f"set $hpm_be {quote(service.name)};"]
+        if backend.networks:
+            lines += [*(f"allow {network};" for network in backend.networks), "deny all;"]
+        if backend.rate_limit:
+            lines.append(f"limit_req zone=hpm_rate_{backend.id} burst={max(1, backend.rate_limit)} nodelay;")
+        if service.asks:
+            lines += [
+                f"auth_request {AUTH_PATH}-{backend.id};",
+                "auth_request_set $hpm_sign_in $upstream_http_x_hpm_location;",
+                "auth_request_set $hpm_user $upstream_http_remote_user;",
+                "error_page 401 = @hpm_sign_in;",
+            ]
+        page = service.page
+        if page or not service.servers and not service.native:
+            page = page or Answer(ALWAYS, 503)
+            return [*lines, f"try_files /.hpm-none {self.page_path(page)};"]
+        headers = {"Host": "$http_host", "Upgrade": "$http_upgrade", "Connection": "$hpm_connection"}
+        if plan.portal and plan.portal.host:
+            headers["Cookie"] = "$hpm_cookie"
+        if backend.sso:
+            headers["Remote-User"] = "$hpm_user"
+        if backend.auth_credentials:
+            headers["Authorization"] = '""'
+        response = self._header_changes(site.extras.headers, headers)
+        if backend.forward_headers or service.extras.forward_for or site.extras.forward_for:
+            headers["X-Forwarded-For"] = "$proxy_add_x_forwarded_for"
+        if backend.forward_headers:
+            headers |= {
+                "X-Real-IP": "$remote_addr", "X-Forwarded-Host": "$http_host", "X-Forwarded-Proto": "$scheme",
+            }
+        response += self._header_changes(service.extras.headers, headers)
+        if backend.security_headers:
+            values = {
+                "X-Content-Type-Options": "nosniff", "X-Frame-Options": "SAMEORIGIN",
+                "Referrer-Policy": "strict-origin-when-cross-origin",
+            }
+            if site.tls:
+                values = {"Strict-Transport-Security": '"max-age=31536000"', **values}
+            for name, value in values.items():
+                response += [f"proxy_hide_header {name};", f"add_header {name} {value} always;"]
+        tls = self._tls_to_server(service)
+        lines += [f"proxy_set_header {name} {value};" for name, value in headers.items()]
+        lines += list(dict.fromkeys(response))
+        if backend.compression:
+            types = protection.COMPRESSED_TYPES.replace("text/html ", "")
+            lines += ["gzip on;", "gzip_proxied any;", "gzip_vary on;", f"gzip_types {types};"]
+        # nginx has one limit for a silent server, also while a WebSocket is idle.
+        read = _seconds(max(plan.timeout("server", service), plan.timeout("tunnel", service)))
+        lines += [
+            f"proxy_connect_timeout {_seconds(plan.timeout('connect', service))};",
+            f"proxy_read_timeout {read};", f"proxy_send_timeout {read};", *tls,
+        ]
+        if service.native:
+            lines += service.native.splitlines()
+        if service.servers:
+            lines.append(f"proxy_pass {'https' if tls else 'http'}://{service.name};")
+        return lines
+
+    def _auth(self, service: Service) -> list[str]:
+        host, port = protection.PORTAL_ADDRESS
+        return [
+            f"location = {AUTH_PATH}-{service.backend.id} {{",
+            "    internal;",
+            f"    proxy_pass http://{host}:{port}/check;",
+            "    proxy_pass_request_body off;",
+            f"    proxy_set_header Host {protection.CHECK_HOST};",
+            '    proxy_set_header Content-Length "";',
+            '    proxy_set_header Connection "";', '    proxy_set_header Upgrade "";',
+            f"    proxy_set_header X-Hpm-Service {service.backend.id};",
+            "    proxy_set_header X-Hpm-Host $http_host;",
+            "    proxy_set_header X-Hpm-Uri $request_uri;",
+            "    proxy_set_header X-Hpm-Method $request_method;",
+            "    proxy_set_header X-Real-IP $remote_addr;",
+            "}",
+        ]
+
+    # --- HTTP listeners ------------------------------------------------------
+
+    def _locations(self, site: Site, host: str) -> list[str]:
+        """Rules for one host name, in the order in which HAProxy would try them."""
+        lines: list[str] = []
+        if site.acme:
+            address, port = site.acme_targets.get(host, ACME_ADDRESS)
+            lines += [
+                f"location ^~ {ACME_PREFIX} {{", '    set $hpm_be "acme_challenge";',
+                "    proxy_set_header Host $http_host;", f"    proxy_pass http://{_target(address, port)};", "}",
+            ]
+        if host in site.portal_hosts:
+            address, port = protection.PORTAL_ADDRESS
+            return [
+                *lines, "location / {", f'    set $hpm_be "{protection.PORTAL_BACKEND}";',
+                "    proxy_set_header Host $http_host;", "    proxy_set_header X-Real-IP $remote_addr;",
+                f"    proxy_pass http://{address}:{port};", "}",
+            ]
+        used: list[Service] = []
+        catch_all: Service | None = site.default
+        for route in site.routes:
+            if route.host and route.host != host:
+                continue
+            if not route.path:
+                catch_all = route.service
+                break
+            # Regular expressions are tried one after the other, the first match wins.
+            pattern = "^" + re.escape(route.path) + ("" if route.prefix else "$")
+            lines += [
+                f"location ~* {_pattern(pattern)} {{",
+                *(f"    {line}" for line in self.service(route.service, site)), "}",
+            ]
+            used.append(route.service)
+        if catch_all:
+            lines += ["location / {", *(f"    {line}" for line in self.service(catch_all, site)), "}"]
+            used.append(catch_all)
+        else:
+            lines += ["location / {", "    return 503;", "}"]
+        for service in {item.name: item for item in used}.values():
+            if service.asks:
+                lines += self._auth(service)
+            if service.page or not service.servers and not service.native:
+                lines += self.page(service.page or Answer(ALWAYS, 503), service.name)
+        if any(service.asks for service in used):
+            lines += [
+                "location @hpm_sign_in {", "    if ($hpm_sign_in) {", "        return 302 $hpm_sign_in;", "    }", "    return 401;", "}",
+            ]
+        return lines
+
+    def _server(self, site: Site, listen: str, names: list[str], certificate, host: str = "") -> list[str]:
+        frontend = site.frontend
+        lines = [f"listen {listen};", f"server_name {' '.join(names) or '_'};"]
+        if site.tls:
+            if certificate is None:
+                lines.append("ssl_reject_handshake on;")
+            else:
+                lines += [
+                    f"ssl_certificate {certificate.combined_path};",
+                    f"ssl_certificate_key {certificate.combined_path};",
+                ]
+        if site.passthrough:
+            lines += ["set_real_ip_from 127.0.0.1;", "real_ip_header proxy_protocol;"]
+        lines += [
+            f"set $hpm_fe {quote(frontend.name)};", 'set $hpm_be "";',
+            "if ($hpm_blocked) {", "    return 444;", "}",
+        ]
+        answers = [for_host(answer, host) for answer in site.answers] if host else site.answers
+        answers = [answer for answer in answers if answer]
+        for answer in answers:
+            lines += self.answer(answer)
+        if site.native:
+            lines += site.native.splitlines()
+        lines += self._locations(site, host)
+        for answer in answers:
+            if answer.status and not answer.location and (answer.body or answer.headers):
+                lines += self.page(answer)
+        return ["server {", *(f"    {line}" for line in lines), "}", ""]
+
+    def site(self, site: Site) -> list[str]:
+        frontend = site.frontend
+        if site.passthrough:
+            listen = f"127.0.0.1:{_internal_tls_port(frontend.id)}"
+        else:
+            address = "" if frontend.bind_address in {"*", "0.0.0.0", ""} else frontend.bind_address.strip("[]")
+            listen = _target(address, frontend.bind_port) if address else str(frontend.bind_port)
+        options = ""
+        if site.tls:
+            options += " ssl http2"
+        if site.passthrough:
+            options += " proxy_protocol"
+        hosts = list(dict.fromkeys(
+            [route.host for route in site.routes if route.host] + list(site.acme_targets) + site.portal_hosts
+        ))
+        strict = site.tls and frontend.ssl_strict_sni
+        lines = self._server(
+            site, f"{listen}{options} default_server", [], None if strict else site.default_certificate
+        )
+        for host in hosts:
+            certificate = next((
+                item for item in site.certificates
+                if any(dns_name_matches(name, host) for name in certificate_names(item))
+            ), site.default_certificate)
+            lines += self._server(site, listen + options, [host], certificate, host)
+        # Names of a certificate without a rule of their own get the default service.
+        taken = set(hosts)
+        for certificate in site.certificates:
+            names = [name for name in certificate_names(certificate) if name not in taken]
+            taken.update(names)
+            if names and (strict or certificate is not site.default_certificate):
+                lines += self._server(site, listen + options, names, certificate)
+        return lines
+
+    # --- TCP listeners -------------------------------------------------------
+
+    def dispatcher(self, site: Site) -> list[str]:
+        """Shares a port between sites and connections that stay encrypted."""
+        frontend = site.frontend
+        inside = f"hpm_tls_terminate_{frontend.id}"
+        lines = [
+            f"upstream {inside} {{", f"    server 127.0.0.1:{_internal_tls_port(frontend.id)};", "}",
+        ]
+        names = []
+        for route in site.passthrough:
+            port = passthrough_port(route.id)
+            lines += [
+                f"upstream hpm_pt_tls_{route.id} {{", f"    server 127.0.0.1:{port};", "}",
+                "server {", f"    listen 127.0.0.1:{port} proxy_protocol;",
+                f"    proxy_pass {_target(route.target_address, route.target_port)};",
+                *self._stream_timeouts(None), "}",
+            ]
+            names += [f"    {name} hpm_pt_tls_{route.id};" for name in route.domains]
+        variable = f"$hpm_to_{frontend.id}"
+        return [
+            *lines, *stream_log(frontend, variable), f"map $ssl_preread_server_name {variable} {{", "    hostnames;", f"    default {inside};", *names, "}",
+            "server {", f"    listen {self._stream_address(frontend)};", "    ssl_preread on;", "    proxy_protocol on;",
+            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {variable};",
+            *self._stream_timeouts(None), "}", "",
+        ]
+
+    @staticmethod
+    def _stream_address(frontend) -> str:
+        if frontend.bind_address in {"*", "0.0.0.0", ""}:
+            return str(frontend.bind_port)
+        return _target(frontend.bind_address.strip("[]"), frontend.bind_port)
+
+    def _stream_timeouts(self, service: Service | None) -> list[str]:
+        return [
+            f"    proxy_connect_timeout {_seconds(self.plan.timeout('connect', service))};",
+            f"    proxy_timeout {_seconds(self.plan.timeout('tunnel', service))};",
+        ]
+
+    def stream(self, stream: Stream) -> list[str]:
+        frontend, lines = stream.frontend, []
+        if not stream.services:
+            return []
+        if len(stream.certificates) > 1:
+            self.plan.note("different", "stream_certificates", frontend.name)
+
+        def target(service: Service) -> str:
+            if not service.servers:
+                return NOWHERE
+            if not service.backend.networks:
+                return service.name
+            return f"$hpm_gate_{service.backend.id}"
+
+        variable = f"$hpm_to_{frontend.id}"
+        source = "$ssl_server_name" if stream.tls else "$ssl_preread_server_name"
+        first: dict[str, Service] = {}
+        for route in stream.routes:
+            first.setdefault(route.host, route.service)
+        default = target(stream.default) if stream.default else NOWHERE
+        lines += [
+            *stream_log(frontend, variable), f"map {source} {variable} {{", "    hostnames;", f"    default {default};",
+            *(f"    {host} {target(service)};" for host, service in first.items()), "}",
+            "server {", f"    listen {self._stream_address(frontend)}{' ssl' if stream.tls else ''};",
+        ]
+        for answer in stream.extras.answers:
+            for alternative in answer.when:
+                networks = [value for test in alternative for value in test.values]
+                if any(test.negate for test in alternative) or len(alternative) != 1:
+                    if answer.when != ALWAYS and all(test.negate for test in alternative) and len(answer.when) == 1:
+                        lines += [*(f"    allow {value};" for value in networks), "    deny all;"]
+                        continue
+                    raise ValueError(f"'{frontend.name}': this tcp-request rule cannot be carried over to nginx")
+                lines += [f"    deny {value};" for value in networks]
+        if stream.tls:
+            path = stream.default_certificate.combined_path
+            lines += [f"    ssl_certificate {path};", f"    ssl_certificate_key {path};"]
+        elif stream.routes:
+            lines.append("    ssl_preread on;")
+        tls = {tuple(self._tls_to_server(service)) for service in stream.services if service.servers}
+        if len(tls) > 1:
+            raise ValueError(f"'{frontend.name}': nginx cannot mix servers with and without TLS behind one TCP entry")
+        if tls and (options := tls.pop()):
+            lines += ["    proxy_ssl on;", *(f"    {line}" for line in options)]
+        slowest = max(stream.services, key=lambda item: self.plan.timeout("tunnel", item))
+        lines += [
+            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {variable};",
+            *self._stream_timeouts(slowest), *(f"    {line}" for line in stream.native.splitlines()), "}", "",
+        ]
+        return lines
+
+    def gates(self) -> list[str]:
+        """TCP services that only some networks may reach."""
+        lines = []
+        for service in self.plan.services.values():
+            backend = service.backend
+            if backend.mode != "tcp" or not backend.networks or not service.servers:
+                continue
+            lines += [
+                f"geo $hpm_net_{backend.id} {{", "    default 0;",
+                *(f"    {network} 1;" for network in backend.networks), "}",
+                f"map $hpm_net_{backend.id} $hpm_gate_{backend.id} {{", f"    1 {service.name};",
+                f"    default {NOWHERE};", "}",
+            ]
+        return [*lines, ""] if lines else []
+
+
+def passthrough_port(route_id: int) -> int:
+    return 19000 + route_id
+
+
+def _indent(lines: list[str]) -> list[str]:
+    return [f"    {line}" if line else "" for line in lines]
+
+
+LOG_FORMAT = """log_format hpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$hpm_fe","be":"$hpm_be",'
+    '"to":"$upstream_addr","tls":"$https","status":"$status","bytes":"$bytes_sent","time":"$request_time",'
+    '"wait":"$upstream_header_time","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
+    '"path":"$request_uri"}';""".splitlines()
+LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=hpm"
+ACCESS_LOG = f"access_log {LOG_TARGET} hpm;"
+
+
+def stream_log(frontend, target: str) -> list[str]:
+    """Each listener names its target itself: ``set`` runs before the name is known here."""
+    return [
+        f"""log_format hpm_{frontend.id} escape=json '{{"type":"tcp","ip":"$remote_addr","fe":"{frontend.name}",'""",
+        f"""    '"be":"{target}","to":"$upstream_addr","tls":"$ssl_protocol","status":"$status",'""",
+        """    '"bytes":"$bytes_sent","time":"$session_time","wait":"$upstream_connect_time"}';""",
+    ]
+
+
+def generate(plan: Plan) -> str:
+    plan.require_translatable()
+    writer = Writer(plan)
+    connections = min(MAX_WORKER_CONNECTIONS, 2 * int(plan.values.get("global_maxconn") or 50_000))
+    client = _seconds(plan.timeout("client"))
+
+    sites = [line for site in plan.sites for line in writer.site(site)]
+    http_services = [service for service in plan.services.values() if service.backend.mode == "http"]
+    http = [
+        "default_type application/octet-stream;",
+        # Without sites its variables would be unknown.
+        *([*LOG_FORMAT, ACCESS_LOG] if sites else []),
+        "server_tokens off;", "merge_slashes off;", "underscores_in_headers on;", "root /var/empty;",
+        "client_max_body_size 0;", f"client_header_timeout {client};", f"client_body_timeout {client};",
+        f"send_timeout {client};", f"keepalive_timeout {client};", "large_client_header_buffers 8 32k;",
+        "server_names_hash_max_size 4096;", "server_names_hash_bucket_size 256;",
+        "map_hash_max_size 4096;", "map_hash_bucket_size 256;", "variables_hash_max_size 4096;",
+        "proxy_headers_hash_max_size 1024;", "proxy_headers_hash_bucket_size 128;",
+        "proxy_http_version 1.1;", "proxy_buffering off;", "proxy_request_buffering off;", "proxy_buffer_size 32k;",
+        "proxy_buffers 8 32k;",
+        "ssl_protocols TLSv1.2 TLSv1.3;",
+        "ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;",
+        "ssl_session_cache shared:hpm:5m;", "ssl_session_timeout 1h;", "limit_req_status 429;",
+        "",
+        "geo $hpm_dollar {", '    default "$";', "}",
+        "geo $hpm_blocked {", "    default 0;", f"    {BLOCKED_HTTP}", "}",
+        "map $http_upgrade $hpm_connection {", "    default upgrade;", "    '' '';", "}",
+    ]
+    if plan.portal and plan.portal.host:
+        # Applications must never see the pass that opens all the others.
+        http += [
+            "map $http_cookie $hpm_cookie {", "    default $http_cookie;",
+            f'    "~^(?<hpm_before>(?:.*;\\\\s*)?){passes.COOKIE}=[^;]*(?:;\\\\s*(?<hpm_after>.*))?$" $hpm_before$hpm_after;', "}",
+        ]
+    http += writer.maps
+    http += [
+        f"limit_req_zone $binary_remote_addr zone=hpm_rate_{service.backend.id}:2m rate={service.backend.rate_limit}r/m;"
+        for service in http_services if service.backend.rate_limit
+    ]
+    http += ["", *(line for service in http_services for line in writer.upstream(service)), *sites]
+
+    tcp = [service for service in plan.services.values() if service.backend.mode == "tcp"]
+    dispatchers = [line for site in plan.sites if site.passthrough for line in writer.dispatcher(site)]
+    listeners = [line for stream in plan.streams for line in writer.stream(stream)]
+    result = [
+        "# Written by Reverse Proxy Manager. Changes made here are replaced by the next apply.",
+        "user www-data;", "worker_processes auto;", f"worker_rlimit_nofile {connections * 2};",
+        "pid /run/reverse-proxy-nginx.pid;", "error_log stderr warn;", "",
+        "events {", f"    worker_connections {connections};", "}", "",
+        "http {", *_indent(http), "}", "",
+    ]
+    if dispatchers or listeners:
+        result += [
+            "stream {", *_indent([
+                "map_hash_bucket_size 256;", "ssl_protocols TLSv1.2 TLSv1.3;",
+                BLOCKED_STREAM, "",
+                *(line for service in tcp for line in writer.upstream(service)), *writer.gates(),
+                *dispatchers, *listeners,
+            ]), "}", "",
+        ]
+    return "\n".join(result)
+
+
+SERVER_LINE = re.compile(r"^(\s*server .+?)( down)?; # hpm:(\S+)$")
+
+
+def activate(config: str, blocked: list[str], down: set[str]) -> str:
+    """The same configuration with blocked clients and servers taken out of use."""
+    lines = []
+    for line in config.split("\n"):
+        match = SERVER_LINE.match(line)
+        if match and match[3] in down:
+            line = f"{match[1]} down; # hpm:{match[3]}"
+        indent = line[: len(line) - len(line.lstrip())]
+        if line.strip() == BLOCKED_HTTP:
+            lines += [f"{indent}{address} 1;" for address in blocked]
+        elif line.strip() == BLOCKED_STREAM:
+            lines += [f"{indent}deny {address};" for address in blocked]
+        lines.append(line)
+    return "\n".join(lines)

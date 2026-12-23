@@ -21,6 +21,7 @@ def apply_changes(body: schemas.ApplyRequest, db: Session = Depends(get_db)):
             db,
             confirm_seconds=body.confirm_seconds,
             check_sites=body.check_sites,
+            take_over=body.take_over,
             finalize=_finalize_storage,
         )
     except ValueError as exc:

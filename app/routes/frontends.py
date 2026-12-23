@@ -176,6 +176,7 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
             ssl_strict_sni=data.ssl_strict_sni,
             default_backend_id=data.default_backend_id, maxconn=data.maxconn,
             enabled=data.enabled, extra_config=data.extra_config,
+            extra_nginx=data.extra_nginx, extra_caddy=data.extra_caddy,
         )
         db.add(fe)
         db.flush()
@@ -209,7 +210,8 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
 
         for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
                     "ssl_crt_list", "ssl_strict_sni", "http_to_https",
-                    "default_backend_id", "maxconn", "enabled", "extra_config"]:
+                    "default_backend_id", "maxconn", "enabled", "extra_config",
+                    "extra_nginx", "extra_caddy"]:
             setattr(fe, key, getattr(data, key))
         fe.ssl_cert_id = None if data.ssl_crt_list else data.ssl_cert_id
         fe.certificate_set_id = (
@@ -322,6 +324,7 @@ def clone_frontend(frontend_id: int, db: Session = Depends(get_db)):
             maxconn=source.maxconn,
             enabled=False,
             extra_config=source.extra_config,
+            extra_nginx=source.extra_nginx, extra_caddy=source.extra_caddy,
         )
         db.add(clone)
         db.flush()

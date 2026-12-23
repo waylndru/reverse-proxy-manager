@@ -1,0 +1,141 @@
+"""Access log messages of nginx and Caddy in the shape the rest of the manager uses."""
+
+import json
+import re
+from collections import OrderedDict
+
+from . import applied
+
+NO_SERVER = "<NOSRV>"
+MAX_DIALS = 5000
+
+
+def server_name(backend: str, address: str) -> str:
+    address = address.split(",")[-1].split(" : ")[-1].strip()
+    if not address:
+        return NO_SERVER
+    if backend.startswith("hpm_"):
+        return "passthrough_target" if backend.startswith("hpm_pt_tls_") else "portal"
+    tables = applied.tables()
+    identifier = next((row["id"] for row in tables.get("backends", []) if row["name"] == backend), None)
+    host, _, port = address.rpartition(":")
+    host = host.strip("[]")
+    servers = [row for row in tables.get("servers", []) if row["backend_id"] == identifier and str(row["port"]) == port]
+    # A server given by name is logged with its address.
+    exact = next((row for row in servers if row["address"].strip("[]") == host), None)
+    return (exact or (servers[0] if len(servers) == 1 else {"name": NO_SERVER}))["name"]
+
+
+def _milliseconds(value: str) -> int:
+    parts = re.findall(r"\d+(?:\.\d+)?", str(value or ""))
+    return round(float(parts[-1]) * 1000) if parts else 0
+
+
+def _entry(kind: str, ip: str, frontend: str, backend: str, address: str, **values) -> dict:
+    return {
+        "type": kind, "ip": ip.removeprefix("::ffff:"), "fe": frontend, "tls": False,
+        "be": backend or frontend, "srv": server_name(backend, address) if backend else NO_SERVER,
+        "status": 0, "bytes": 0, "ms": 0, "wait": 0, "term": "", "host": "", "ua": "",
+        "method": "TCP" if kind == "tcp" else "", "path": "", **values,
+    }
+
+
+def _path(uri: str) -> str:
+    if "://" in uri:
+        uri = "/" + uri.split("://", 1)[1].partition("/")[2]
+    return uri.partition("?")[0][:300]
+
+
+def nginx(value: dict) -> dict | None:
+    common = {
+        "bytes": int(value["bytes"] or 0), "ms": _milliseconds(value["time"]), "wait": _milliseconds(value["wait"]),
+        "tls": bool(value["tls"]),
+    }
+    if value["type"] == "tcp":
+        if value["be"].startswith("hpm_tls_terminate_"):
+            return None  # the decrypted half is logged as requests
+        backend = "" if ":" in value["be"] else value["be"]
+        return _entry("tcp", value["ip"], value["fe"], backend, value["to"], **common)
+    status = int(value["status"] or 0)
+    # 444 is nginx closing the connection without an answer.
+    return _entry(
+        "http", value["ip"], value["fe"], value["be"], value["to"], **common,
+        status=-1 if status in {444, 499} else status, host=value["host"].lower(), ua=value["ua"],
+        method=value["method"], path=_path(value["path"]) if value["method"] else "<BADREQ>",
+        term="PR--" if status == 444 else "",
+    )
+
+
+class Caddy:
+    """Connections are described by several messages that share the address of the visitor."""
+
+    def __init__(self) -> None:
+        self._dials: OrderedDict[str, str] = OrderedDict()
+
+    def parse(self, value: dict) -> dict | None:
+        logger, message = value.get("logger", ""), value.get("msg", "")
+        if logger.startswith("http.log.access"):
+            return self._request(value)
+        if message == "dial upstream":
+            self._dials[value["remote"]] = value["upstream"]
+            if len(self._dials) > MAX_DIALS:
+                self._dials.popitem(last=False)
+        elif message.endswith("connection stats"):
+            return self._connection(value)
+        return None
+
+    @staticmethod
+    def _request(value: dict) -> dict:
+        request = value["request"]
+        frontend = value["logger"].removeprefix("http.log.access.")
+        status = int(value.get("status") or 0)
+        agent = request.get("headers", {}).get("User-Agent") or [""]
+        return _entry(
+            "http", request["remote_ip"], frontend, value.get("be") or "", value.get("to") or "",
+            tls="tls" in request, status=status or -1, bytes=int(value.get("size") or 0),
+            ms=round(value.get("duration", 0) * 1000), wait=round(float(value.get("wait") or 0)),
+            host=request["host"].lower(), ua=agent[0], method=request["method"], path=_path(request["uri"]),
+            term="" if status else "PR--",
+        )
+
+    def _connection(self, value: dict) -> dict | None:
+        upstream = self._dials.pop(value["remote"], "")
+        port = value.get("local", "").rpartition(":")[2]
+        if not port and not upstream:
+            return None  # an ordinary site; its requests are logged one by one
+        tables = applied.tables()
+        frontend, backend = "", ""
+        if port:
+            row = next((
+                row for row in tables.get("frontends", []) if str(row["bind_port"]) == port and row["enabled"]
+            ), {})
+            frontend = row.get("name", port)
+            names = {item["id"]: item["name"] for item in tables.get("backends", [])}
+            used = [rule["backend_id"] for rule in tables.get("routing_rules", []) if rule["frontend_id"] == row.get("id")]
+            used.append(row.get("default_backend_id"))
+            backend = next((
+                names[identifier] for identifier in used
+                if identifier in names and server_name(names[identifier], upstream) != NO_SERVER
+            ), "")
+        else:
+            for route in tables.get("passthrough_routes", []):
+                if upstream.rpartition(":") == (route["target_address"], ":", str(route["target_port"])):
+                    backend = f"hpm_pt_tls_{route['id']}"
+                    frontend = next(
+                        (row["name"] for row in tables["frontends"] if row["id"] == route["frontend_id"]), ""
+                    )
+        return _entry(
+            "tcp", value["remote"].rpartition(":")[0].strip("[]"), frontend, backend, upstream,
+            bytes=int(value.get("written") or 0), ms=round(value.get("duration", 0) * 1000),
+        )
+
+
+_caddy = Caddy()
+
+
+def parse(line: str) -> dict | None:
+    try:
+        value = json.loads(line[line.index("{"):])
+        return _caddy.parse(value) if "logger" in value else nginx(value)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None

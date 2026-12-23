@@ -20,7 +20,7 @@ export function Guard() {
     ${data.enforced === false && html`<${Note} kind="warn">${t('The list works after the configuration is applied once.')} <a href="#/changes">${t('Go to changes')}</a><//>`}
     <section class="guard-switch plate"><${Switch} checked=${data.enabled} onChange=${enabled => save({ enabled })} label=${t('Block scanners by itself')}
         hint=${t('For an hour the first time, for a day the second, then for a week. People who signed in here are never blocked.')} />
-      <p class="turned"><b>${number(data.turned_away)}</b> ${t('requests turned away since HAProxy started')}</p></section>
+      <p class="turned"><b>${number(data.turned_away)}</b> ${t('requests turned away since {engine} started')}</p></section>
     <div class="columns"><section class="plate"><h2>${t('Closed for')}</h2>
         ${data.blocked.length ? html`<ul class="rows">${data.blocked.map(item => { const examples = item.detail.split('\n').filter(Boolean); return html`<li key=${item.address}><div><b class="address">${item.address}</b>
           <span>${reasonOf(item.reason)}${item.times > 1 ? `, ${tn('{n} time|{n} times', item.times)}` : ''}</span>${examples.length > 0 && html`<small class="mono">${examples.slice(0, 3).join('  ')}</small>`}</div>

@@ -264,6 +264,51 @@ def list_audit_events(args) -> int:
         return 0
 
 
+def server_status(args) -> int:
+    from . import engines
+
+    live = engines.live()
+    for name in engines.NAMES:
+        version = engines.version(name) or "not installed"
+        print(f"{'*' if name == live else ' '} {engines.LABELS[name]:8} {version}")
+    return 0
+
+
+def server_use(args) -> int:
+    from . import changes, engines
+    from .privileged import PrivilegedOperationError, run_helper
+
+    if not engines.version(args.name):
+        print(f"Installing {engines.LABELS[args.name]}...", flush=True)
+        channel = "project" if args.name == "caddy" else "distribution"
+        try:
+            print(run_helper("engine-install", json_input={"engine": args.name, "channel": channel}, timeout=960))
+        except PrivilegedOperationError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    with SessionLocal() as db:
+        row = db.query(models.GlobalConfig).filter_by(key="engine").first()
+        if row is None:
+            row = models.GlobalConfig(key="engine", value="haproxy")
+            db.add(row)
+        before, row.value = row.value, args.name
+        db.commit()
+        problem = ""
+        try:
+            result = changes.apply(db, take_over=args.take_over)
+            if result["rolled_back"]:
+                problem = f"Sites stopped answering, the previous server is back: {', '.join(result['broken'])}"
+        except ValueError as exc:
+            problem = str(exc)
+        if problem:
+            row.value = before
+            db.commit()
+            print(problem, file=sys.stderr)
+            return 1
+    print(result["message"])
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="haproxy-managerctl",
@@ -279,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     groups = parser.add_subparsers(
         dest="group",
         required=True,
-        metavar="{user,sessions,copy,audit}",
+        metavar="{user,sessions,copy,server,audit}",
     )
 
     user = groups.add_parser(
@@ -372,6 +417,16 @@ def build_parser() -> argparse.ArgumentParser:
         "restore", help="Replace the data of this manager with a copy: copy restore FILE"
     )
     copy_restore.set_defaults(handler=restore_copy)
+
+    server = groups.add_parser("server", help="Show or change the web server: HAProxy, nginx or Caddy")
+    server_actions = server.add_subparsers(dest="action", required=True)
+    server_actions.add_parser("status", help="Versions; the one in use is marked").set_defaults(handler=server_status)
+    use = server_actions.add_parser(
+        "use", help="Install a web server if needed and hand the saved configuration over to it"
+    )
+    use.add_argument("name", choices=("haproxy", "nginx", "caddy"))
+    use.add_argument("--take-over", action="store_true", help="Stop another web server that holds the ports")
+    use.set_defaults(handler=server_use)
 
     audit = groups.add_parser(
         "audit",

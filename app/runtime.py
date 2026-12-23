@@ -1,17 +1,22 @@
-"""Keeps the runtime tables of HAProxy equal to what the database says.
+"""Keeps the running server equal to what the database says about clients and servers.
 
-HAProxy forgets its tables on every reload. The monitoring socket only reveals
+nginx and Caddy get the same facts written into the configuration they read, see
+``engines.activate``. HAProxy forgets its tables on every reload. The monitoring socket only reveals
 how many entries a table holds, which is enough to notice that and refill it.
 """
 
+import json
 import re
+import subprocess
 import threading
 from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
-from . import auth, metrics, models, protection
+from . import auth, engines, haproxy, metrics, models, protection
 from .database import SessionLocal
+from .engines import applied
+from .engines.health import prober
 from .privileged import PrivilegedOperationError, run_helper
 
 _lock = threading.Lock()
@@ -47,8 +52,97 @@ def table_sizes() -> dict[str, int]:
     return {name: int(used) for name, used in re.findall(r"# table: (\S+?),.*?used:(\d+)", text)}
 
 
+# What the administrator chose until the next apply, by "service/server".
+_chosen: dict[str, str] = {}
+CHOSEN_PATH = haproxy.DATA_DIR / "servers.json"
+
+
+def _load_chosen() -> None:
+    try:
+        _chosen.update(json.loads(CHOSEN_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+
+
+_load_chosen()
+
+
+def server_state(backend: str, server: str) -> str:
+    return _chosen.get(f"{backend}/{server}", "ready")
+
+
+def _out_of_use() -> set[str]:
+    """Servers to leave out. The last one of a service stays: it may recover unnoticed."""
+    chosen, failed = {name for name, state in _chosen.items() if state != "ready"}, prober.failed()
+    servers: dict[str, set[str]] = {}
+    tables = applied.tables()
+    names = {row["id"]: row["name"] for row in tables.get("backends", [])}
+    for row in tables.get("servers", []):
+        if row["enabled"] and row["backend_id"] in names:
+            servers.setdefault(names[row["backend_id"]], set()).add(f"{names[row['backend_id']]}/{row['name']}")
+    return chosen.union(*(items & failed for items in servers.values() if items - failed - chosen))
+
+
+def _network(address: str) -> str:
+    # An IPv6 client is known by the network it owns.
+    return f"{address}/64" if ":" in address else address
+
+
+def active_config(name: str, config: str, fresh: bool = False) -> str:
+    """``fresh`` starts with all servers in use, like a reload of HAProxy."""
+    with SessionLocal() as db:
+        blocked = sorted(_network(address) for address in blocked_addresses(db))
+    if fresh:
+        _chosen.clear()
+        CHOSEN_PATH.unlink(missing_ok=True)
+    return engines.activate(name, config, blocked, set() if fresh else _out_of_use())
+
+
+def _push(name: str) -> bool:
+    """Give the server the current lists if they differ from what it runs."""
+    config = engines.read_live()
+    if not config:
+        return False
+    active = active_config(name, config)
+    try:
+        running = engines.ACTIVE[name].read_text(encoding="utf-8")
+        # The helper loads the TCP module of nginx where it is a separate file.
+        if re.sub(r"\Aload_module [^\n]*\n", "", running) == active:
+            return True
+    except OSError:
+        pass
+    run_helper("engine-runtime", json_input={"engine": name, "active": active}, timeout=40)
+    return True
+
+
+def set_server(backend: str, server: str, state: str) -> str:
+    """Drain, stop or resume one server until the next apply."""
+    name = engines.live()
+    if name == "haproxy":
+        return run_helper(
+            "server-state", json_input={"backend": backend, "server": server, "state": state}, timeout=10
+        )
+    with _lock:
+        _chosen[f"{backend}/{server}"] = state
+        if state == "ready":
+            del _chosen[f"{backend}/{server}"]
+        CHOSEN_PATH.write_text(json.dumps(_chosen), encoding="utf-8")
+        _push(name)
+    return f"{backend}/{server}: {state}"
+
+
 def update(table: str, *, add: list[str] = (), remove: list[str] = ()) -> bool:
     """Change single entries at once; False if HAProxy has no such table yet."""
+    name = engines.live()
+    if name != "haproxy":
+        if table != protection.BLOCKED_TABLE:
+            return True  # passes are checked against the database for every request
+        try:
+            with _lock:
+                return _push(name)
+        except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
+            print(f"blocked clients: {exc}", flush=True)
+            return False
     try:
         run_helper("runtime-table", json_input={
             "table": table, "set": list(add), "clear": list(remove), "reset": False,
@@ -72,6 +166,14 @@ def sync(force: bool = False) -> bool:
             models.BlockedClient.until < now - timedelta(days=30)
         ).delete()
         db.commit()
+        name = engines.live()
+        if name != "haproxy":
+            try:
+                enforced = _push(name)
+            except (PrivilegedOperationError, subprocess.TimeoutExpired, ValueError) as exc:
+                print(f"runtime state: {exc}", flush=True)
+                enforced = False
+            return enforced
         try:
             sizes = table_sizes()
         except (OSError, ValueError):

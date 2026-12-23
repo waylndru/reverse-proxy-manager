@@ -1,0 +1,39 @@
+[Unit]
+Description=Caddy run by Reverse Proxy Manager
+Documentation=https://github.com/waylndru/reverse-proxy-manager
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+ConditionPathExists=/etc/reverse-proxy-manager/caddy/active.json
+
+[Service]
+Type=notify
+User=reverse-proxy-caddy
+Group=reverse-proxy-caddy
+Environment=HOME=/var/lib/reverse-proxy-caddy XDG_DATA_HOME=/var/lib/reverse-proxy-caddy XDG_CONFIG_HOME=/var/lib/reverse-proxy-caddy
+ExecStart=/usr/local/lib/reverse-proxy-manager/caddy run --config /etc/reverse-proxy-manager/caddy/active.json
+ExecReload=/usr/local/lib/reverse-proxy-manager/caddy reload --force --address unix//run/reverse-proxy-caddy/admin.sock --config /etc/reverse-proxy-manager/caddy/active.json
+# Caddy would wait for open connections before it frees the ports.
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RuntimeDirectory=reverse-proxy-caddy
+RuntimeDirectoryMode=0750
+StateDirectory=reverse-proxy-caddy
+StateDirectoryMode=0750
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

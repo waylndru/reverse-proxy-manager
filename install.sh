@@ -8,6 +8,7 @@ SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PORT_ARG=""
 NON_INTERACTIVE=false
 ASSUME_YES=false
+SERVER_ARG=""
 WAS_ACTIVE=false
 ENV_TMP=""
 TLS_ARG=""
@@ -16,6 +17,9 @@ CHANGED=false
 FINISHED=false
 BACKUP_ROOT="/var/backups/haproxy-manager"
 ENV_FILE="/etc/default/haproxy-manager"
+SERVER_USER="reverse-proxy-caddy"
+SERVER_LIBRARY="/usr/local/lib/reverse-proxy-manager"
+SERVER_ETC="/etc/reverse-proxy-manager"
 MIN_HAPROXY="2.6"
 MIN_PYTHON="3.10"
 
@@ -31,6 +35,8 @@ Options:
   --port PORT          Web UI port (default: existing value or 8888)
   --tls                Serve the Web UI over HTTPS (default for new installations)
   --no-tls             Serve the Web UI over plain HTTP
+  --server NAME        Web server to manage: haproxy, nginx or caddy (default:
+                       haproxy; can be changed later in the Web UI)
   --non-interactive    Do not read from the terminal
   --yes, -y            Confirm installation/update
   --help, -h           Show this help
@@ -60,6 +66,11 @@ while (($#)); do
         --no-tls)
             TLS_ARG=false
             shift
+            ;;
+        --server)
+            [[ "${2:-}" =~ ^(haproxy|nginx|caddy)$ ]] || die "--server requires haproxy, nginx or caddy"
+            SERVER_ARG="$2"
+            shift 2
             ;;
         --non-interactive)
             NON_INTERACTIVE=true
@@ -145,6 +156,9 @@ fi
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) ||
     die "port must be an integer between 1 and 65535"
 
+if [[ "$ACTION" == "Update" && -n "$SERVER_ARG" ]]; then
+    die "--server is for new installations; use the Web UI or: haproxy-managerctl server use $SERVER_ARG"
+fi
 if [[ -z "$TLS" ]]; then
     # An unattended update must not change the URL behind the administrator's back.
     [[ "$ACTION" == "Update" ]] && TLS=false || TLS=true
@@ -218,6 +232,12 @@ install_system_files() {
     install -o root -g root -m 0644 \
         "$INSTALL_DIR/deploy/haproxy-manager.service" \
         /etc/systemd/system/haproxy-manager.service
+    # Older versions, which an unsuccessful update puts back, do not have these.
+    if [[ -d "$INSTALL_DIR/deploy/units" ]]; then
+        install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/units/*.service /etc/systemd/system/
+        install -d -m 0755 -o root -g root "$SERVER_LIBRARY/keys"
+        install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/keys/*.asc "$SERVER_LIBRARY/keys/"
+    fi
     systemctl daemon-reload
 }
 
@@ -281,9 +301,11 @@ older_than() {
 echo "[1/9] Checking system packages..."
 export DEBIAN_FRONTEND=noninteractive
 packages=(
-    ca-certificates curl haproxy python3 python3-venv openssl openssh-client certbot
-    python3-certbot-dns-cloudflare sudo rsync
+    ca-certificates curl python3 python3-venv openssl openssh-client certbot
+    python3-certbot-dns-cloudflare sudo rsync iproute2
 )
+# Whoever runs another server already does not need HAProxy.
+[[ "$ACTION" == "Update" || "${SERVER_ARG:-haproxy}" != haproxy ]] || packages+=(haproxy)
 missing=()
 for package in "${packages[@]}"; do
     dpkg-query -W -f '${db:Status-Status}\n' "$package" 2>/dev/null | grep -qx installed ||
@@ -297,10 +319,12 @@ if ((${#missing[@]})); then
 fi
 certbot plugins 2>/dev/null | grep -q 'dns-cloudflare' ||
     die "Certbot Cloudflare plugin was installed but is not available"
-HAPROXY_VERSION="$(haproxy -v | sed -nE 's/^HA-?Proxy version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
-[[ -n "$HAPROXY_VERSION" ]] || die "cannot tell the version of HAProxy"
-! older_than "$HAPROXY_VERSION" "$MIN_HAPROXY" ||
-    die "HAProxy $MIN_HAPROXY or newer is needed, this system has $HAPROXY_VERSION (see https://haproxy.debian.net)"
+if command -v haproxy >/dev/null; then
+    HAPROXY_VERSION="$(haproxy -v | sed -nE 's/^HA-?Proxy version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+    [[ -n "$HAPROXY_VERSION" ]] || die "cannot tell the version of HAProxy"
+    ! older_than "$HAPROXY_VERSION" "$MIN_HAPROXY" ||
+        die "HAProxy $MIN_HAPROXY or newer is needed, this system has $HAPROXY_VERSION (see https://haproxy.debian.net)"
+fi
 PYTHON_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 ! older_than "$PYTHON_VERSION" "$MIN_PYTHON" ||
     die "Python $MIN_PYTHON or newer is needed, this system has $PYTHON_VERSION"
@@ -314,7 +338,14 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
         --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
-install -d -m 0755 -o root -g root "$INSTALL_DIR"
+# Caddy runs as an account of its own. The manager reads what Caddy was given.
+if ! id "$SERVER_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "/var/lib/$SERVER_USER" \
+        --no-create-home --shell /usr/sbin/nologin "$SERVER_USER"
+fi
+usermod --append --groups "$SERVER_USER" "$SERVICE_USER"
+
+install -d -m 0755 -o root -g root "$INSTALL_DIR" "$SERVER_ETC" "$SERVER_ETC/nginx" "$SERVER_ETC/caddy"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
     "$INSTALL_DIR/data" \
     "$INSTALL_DIR/data/certs" \
@@ -473,6 +504,10 @@ if ! service_answers; then
 fi
 
 FINISHED=true
+if [[ -n "$SERVER_ARG" && "$SERVER_ARG" != haproxy ]]; then
+    /usr/local/sbin/haproxy-managerctl server use "$SERVER_ARG" ||
+        echo "WARNING: $SERVER_ARG is not in use yet; choose it in the Web UI under Settings." >&2
+fi
 rm -rf -- "$VENV.old"
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 SERVER_IP="${SERVER_IP:-127.0.0.1}"

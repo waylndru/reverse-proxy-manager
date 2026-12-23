@@ -1,0 +1,25 @@
+[Unit]
+Description=nginx run by Reverse Proxy Manager
+Documentation=https://github.com/waylndru/reverse-proxy-manager
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+ConditionPathExists=/etc/reverse-proxy-manager/nginx/active.conf
+
+[Service]
+Type=forking
+PIDFile=/run/reverse-proxy-nginx.pid
+ExecStart=/usr/sbin/nginx -c /etc/reverse-proxy-manager/nginx/active.conf
+ExecReload=/usr/sbin/nginx -c /etc/reverse-proxy-manager/nginx/active.conf -s reload
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillMode=mixed
+LimitNOFILE=1048576
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

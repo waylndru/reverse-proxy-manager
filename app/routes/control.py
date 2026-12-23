@@ -1,42 +1,22 @@
 from fastapi import APIRouter, HTTPException
 
-from .. import haproxy
+from .. import engines
 
 router = APIRouter()
 
 
 @router.get("/api/status")
 def get_status():
-    return haproxy.get_haproxy_status()
+    return engines.status()
 
 
-@router.post("/api/haproxy/start")
-def start():
-    ok, msg = haproxy.start_haproxy()
+@router.post("/api/server/{action}")
+@router.post("/api/haproxy/{action}", include_in_schema=False)
+def control(action: str):
+    """Start, stop, reload or restart the web server that is in use."""
+    if action not in {"start", "stop", "reload", "restart"}:
+        raise HTTPException(404, "Unknown action")
+    ok, message = engines.control(action)
     if not ok:
-        raise HTTPException(500, msg)
-    return {"ok": True, "message": msg}
-
-
-@router.post("/api/haproxy/stop")
-def stop():
-    ok, msg = haproxy.stop_haproxy()
-    if not ok:
-        raise HTTPException(500, msg)
-    return {"ok": True, "message": msg}
-
-
-@router.post("/api/haproxy/reload")
-def reload():
-    ok, msg = haproxy.reload_haproxy()
-    if not ok:
-        raise HTTPException(500, msg)
-    return {"ok": True, "message": msg}
-
-
-@router.post("/api/haproxy/restart")
-def restart():
-    ok, msg = haproxy.restart_haproxy()
-    if not ok:
-        raise HTTPException(500, msg)
-    return {"ok": True, "message": msg}
+        raise HTTPException(500, message)
+    return {"ok": True, "message": message}
