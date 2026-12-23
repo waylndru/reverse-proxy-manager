@@ -81,6 +81,8 @@ def server_options() -> dict:
     options = {
         "host": os.environ.get("HPM_HOST", "").strip() or "0.0.0.0",
         "port": int(os.environ.get("PORT", "8888")),
+        # Live streams never end on their own.
+        "timeout_graceful_shutdown": 3,
     }
     proxies = os.environ.get("HPM_TRUSTED_PROXIES", "").strip()
     options["proxy_headers"] = bool(proxies)

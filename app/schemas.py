@@ -130,7 +130,59 @@ class ServerOut(ServerCreate):
     model_config = {"from_attributes": True}
 
 
-class BackendCreate(StrictModel):
+class ServiceUser(StrictModel):
+    """Password of a protected service; omitted to keep the stored one."""
+
+    username: str
+    password: Optional[str] = Field(default=None, max_length=256)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", value):
+            raise ValueError("user names may contain letters, digits and _ . @ -")
+        return value
+
+
+class ProtectionFields(StrictModel):
+    forward_headers: bool = False
+    security_headers: bool = False
+    compression: bool = False
+    maintenance: bool = False
+    maintenance_message: str = Field(default="", max_length=300)
+    rate_limit: int = Field(default=0, ge=0, le=1_000_000)
+    allow_networks: str = Field(default="", max_length=1200)
+    auth_users: list[ServiceUser] = Field(default_factory=list, max_length=50)
+
+    @field_validator("maintenance_message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        if any(ord(char) < 32 and char != "\n" for char in value):
+            raise ValueError("maintenance_message contains control characters")
+        return value.replace("\r", "")
+
+    @field_validator("allow_networks")
+    @classmethod
+    def validate_networks(cls, value: str) -> str:
+        networks = []
+        for item in re.split(r"[\s,;]+", value.strip()):
+            if not item:
+                continue
+            try:
+                networks.append(str(ipaddress.ip_network(item, strict=False)))
+            except ValueError as exc:
+                raise ValueError(f"'{item}' is not an IP address or network") from exc
+        return " ".join(dict.fromkeys(networks))
+
+    @field_validator("auth_users")
+    @classmethod
+    def validate_users(cls, value: list[ServiceUser]) -> list[ServiceUser]:
+        if len({item.username for item in value}) != len(value):
+            raise ValueError("user names must be unique")
+        return value
+
+
+class BackendCreate(ProtectionFields):
     name: str
     mode: Literal["http", "tcp"] = "http"
     balance: Literal["roundrobin", "leastconn", "source", "uri", "first", "random"] = "roundrobin"
@@ -198,6 +250,14 @@ class BackendOut(BaseModel):
     sticky_sessions: bool
     enabled: bool
     extra_config: str
+    forward_headers: bool
+    security_headers: bool
+    compression: bool
+    maintenance: bool
+    maintenance_message: str
+    rate_limit: int
+    allow_networks: str
+    auth_users: list[dict] = Field(default_factory=list)
     servers: list[ServerOut] = Field(default_factory=list)
     created_at: Optional[datetime] = None
 
@@ -208,6 +268,7 @@ class RoutingRuleCreate(StrictModel):
     backend_id: int
     rule_type: Literal["sni", "host", "path", "path_prefix"]
     match_value: str
+    match_host: str = ""
     priority: int = Field(default=0, ge=0, le=100_000)
 
     @field_validator("match_value")
@@ -217,6 +278,20 @@ class RoutingRuleCreate(StrictModel):
         if any(char.isspace() for char in value):
             raise ValueError("match_value must not contain whitespace")
         return value
+
+    @field_validator("match_host")
+    @classmethod
+    def validate_match_host(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value and not SERVER_NAME_RE.fullmatch(value):
+            raise ValueError("match_host must be a host name")
+        return value
+
+    @model_validator(mode="after")
+    def validate_host_condition(self):
+        if self.rule_type in {"sni", "host"}:
+            self.match_host = ""
+        return self
 
 
 class RoutingRuleOut(RoutingRuleCreate):
@@ -755,3 +830,79 @@ class UserSessionOut(BaseModel):
     ip_address: str
     user_agent: str
     current: bool = False
+
+
+class RouteCreate(RoutingRuleCreate):
+    frontend_id: int = Field(gt=0)
+    first: bool = False
+
+
+class ServicePublish(ProtectionFields):
+    """Everything needed to put an application behind HAProxy in one step."""
+
+    hostname: str
+    path: str = "/"
+    target: str = Field(min_length=3, max_length=300)
+    name: str = ""
+    frontend_id: int = Field(gt=0)
+    ssl_verify: bool = False
+    health_check: bool = True
+
+    @field_validator("hostname")
+    @classmethod
+    def validate_hostname(cls, value: str) -> str:
+        value = value.strip().lower().rstrip(".")
+        if not SERVER_NAME_RE.fullmatch(value):
+            raise ValueError("hostname must be a host name such as app.example.com")
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        value = value.strip() or "/"
+        if not value.startswith("/") or any(char.isspace() for char in value) or len(value) > 255:
+            raise ValueError("path must start with / and contain no spaces")
+        return value
+
+
+class ApplyRequest(StrictModel):
+    confirm_seconds: int = Field(default=0, ge=0, le=900)
+    check_sites: bool = True
+
+
+class TraceRequest(StrictModel):
+    url: str = Field(min_length=1, max_length=2000)
+    source: str = Field(default="", max_length=64)
+
+
+class ProbeRequest(StrictModel):
+    target: str = Field(min_length=3, max_length=300)
+
+
+class ServerStateRequest(StrictModel):
+    backend: str
+    server: str
+    state: Literal["ready", "drain", "maint"]
+
+    _validate_names = field_validator("backend", "server")(_haproxy_name)
+
+
+class NotificationSettings(StrictModel):
+    telegram_token: Optional[str] = Field(default=None, max_length=200)
+    telegram_chat: str = Field(default="", max_length=100)
+    webhook: str = Field(default="", max_length=1000)
+    language: Literal["en", "ru"] = "en"
+
+    @field_validator("telegram_token")
+    @classmethod
+    def validate_token(cls, value: Optional[str]) -> Optional[str]:
+        if value and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", value):
+            raise ValueError("this does not look like a Telegram bot token")
+        return value
+
+    @field_validator("webhook")
+    @classmethod
+    def validate_webhook(cls, value: str) -> str:
+        if value and not re.fullmatch(r"https?://[^\s]+", value):
+            raise ValueError("webhook must be an http:// or https:// address")
+        return value

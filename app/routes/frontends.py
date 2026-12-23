@@ -338,6 +338,7 @@ def clone_frontend(frontend_id: int, db: Session = Depends(get_db)):
                 backend_id=rule.backend_id,
                 rule_type=rule.rule_type,
                 match_value=rule.match_value,
+                match_host=rule.match_host,
                 priority=rule.priority,
             ))
         db.commit()

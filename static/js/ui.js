@@ -1,0 +1,105 @@
+// Shared interface parts.
+import { html, useState, useEffect, useRef } from '/static/vendor/preact-htm.js';
+import { t, store, useStore, dismissToast } from './core.js';
+
+export { html, useState, useEffect, useRef };
+export { useMemo } from '/static/vendor/preact-htm.js';
+
+const ICONS = {
+  plus: 'M10 4v12M4 10h12', close: 'M5 5l10 10M15 5L5 15', search: 'M9 4a5 5 0 100 10A5 5 0 009 4zM13 13l4 4',
+  up: 'M5 12l5-5 5 5', down: 'M5 8l5 5 5-5', right: 'M8 5l5 5-5 5', trash: 'M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10',
+  lock: 'M6 9V7a4 4 0 018 0v2M5 9h10v7H5z', sun: 'M10 6.5a3.5 3.5 0 100 7 3.5 3.5 0 000-7zM10 2v2M10 16v2M2 10h2M16 10h2M4.5 4.5l1.4 1.4M14.1 14.1l1.4 1.4M4.5 15.5l1.4-1.4M14.1 5.9l1.4-1.4',
+  moon: 'M16 11.5A6.5 6.5 0 018.5 4 6.5 6.5 0 1016 11.5z', copy: 'M7 7h9v9H7zM4 13V4h9', pause: 'M7 5v10M13 5v10', play: 'M7 5l8 5-8 5z',
+  external: 'M8 5H4v11h11v-4M11 4h5v5M16 4l-7 7',
+};
+export const Icon = ({ name }) => html`<svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d=${ICONS[name]} /></svg>`;
+export const Lamp = ({ state = 'idle', label }) => html`<span class="lamp ${state}" role=${label ? 'img' : undefined} aria-label=${label} title=${label}></span>`;
+
+export function Button({ kind = '', icon, busy, children, ...rest }) {
+  return html`<button type="button" class="button ${kind}" disabled=${busy || rest.disabled} aria-busy=${busy} ...${rest}>
+    ${icon && html`<${Icon} name=${icon} />`}${children}</button>`;
+}
+/** Button that stays busy until its async handler finishes. */
+export function Action({ onClick, ...rest }) {
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  const run = async event => {
+    setBusy(true);
+    try { await onClick(event); } finally { if (mounted.current) setBusy(false); }
+  };
+  return html`<${Button} ...${rest} busy=${busy} onClick=${run} />`;
+}
+
+let counter = 0;
+export function useId(prefix = 'f') {
+  const ref = useRef(null);
+  if (!ref.current) { counter += 1; ref.current = `${prefix}${counter}`; }
+  return ref.current;
+}
+export function Field({ label, hint, error, wide, children }) {
+  return html`<label class="field ${wide ? 'wide' : ''}"><span class="field-label">${label}</span>${children}
+    ${error ? html`<span class="field-error">${error}</span>` : hint && html`<span class="field-hint">${hint}</span>`}</label>`;
+}
+export const Text = ({ value, onInput, ...rest }) => html`<input value=${value ?? ''} onInput=${event => onInput(event.target.value)} autocomplete="off" spellcheck="false" ...${rest} />`;
+export const Num = ({ value, onInput, ...rest }) => html`<input type="number" inputmode="numeric" value=${value} onInput=${event => onInput(event.target.value === '' ? '' : Number(event.target.value))} ...${rest} />`;
+export const Area = ({ value, onInput, ...rest }) => html`<textarea spellcheck="false" onInput=${event => onInput(event.target.value)} ...${rest} value=${value ?? ''}></textarea>`;
+export function Select({ value, onChange, options, ...rest }) {
+  return html`<select onChange=${event => onChange(event.target.value)} ...${rest}>
+    ${options.map(([key, name]) => html`<option key=${key} value=${key} selected=${String(key) === String(value ?? '')}>${name}</option>`)}</select>`;
+}
+export function Switch({ checked, onChange, label, hint, disabled }) {
+  return html`<label class="switch ${disabled ? 'disabled' : ''}"><input type="checkbox" role="switch" checked=${checked} disabled=${disabled} onChange=${event => onChange(event.target.checked)} />
+    <span class="switch-track" aria-hidden="true"></span><span><span class="switch-label">${label}</span>${hint && html`<span class="field-hint">${hint}</span>`}</span></label>`;
+}
+export function Segmented({ value, onChange, options, label }) {
+  return html`<div class="segmented" role="radiogroup" aria-label=${label}>${options.map(([key, name]) => html`
+    <button type="button" role="radio" key=${key} aria-checked=${key === value} onClick=${() => onChange(key)}>${name}</button>`)}</div>`;
+}
+
+export function Dialog({ title, onClose, children, wide }) {
+  const ref = useRef(null);
+  useEffect(() => { ref.current.showModal(); }, []);
+  return html`<dialog ref=${ref} class="dialog ${wide ? 'wide' : ''}" onCancel=${event => { event.preventDefault(); onClose(); }}
+      onMouseDown=${event => event.target === ref.current && onClose()}>
+    <div class="dialog-body"><header><h2>${title}</h2><button type="button" class="icon-button" aria-label=${t('Close')} onClick=${onClose}><${Icon} name="close" /></button></header>${children}</div></dialog>`;
+}
+
+let ask = null;
+/** Ask before something irreversible: resolves to true or false. */
+export const confirmAction = options => new Promise(resolve => ask({ ...options, resolve }));
+export function ConfirmHost() {
+  const [request, setRequest] = useState(null);
+  ask = setRequest;
+  if (!request) return null;
+  const close = answer => { setRequest(null); request.resolve(answer); };
+  return html`<${Dialog} title=${request.title} onClose=${() => close(false)}>
+    <p>${request.text}</p>
+    <footer><${Button} onClick=${() => close(false)}>${t('Cancel')}<//>
+    <${Button} kind=${request.kind || 'danger'} onClick=${() => close(true)}>${request.action}<//></footer><//>`;
+}
+export function Toasts() {
+  useStore();
+  return html`<div class="toasts" role="status" aria-live="polite">${store.toasts.map(item => html`
+    <div key=${item.id} class="toast ${item.kind}"><${Lamp} state=${item.kind} /><span>${item.message}</span>
+    <button type="button" class="icon-button" aria-label=${t('Dismiss')} onClick=${() => dismissToast(item.id)}><${Icon} name="close" /></button></div>`)}</div>`;
+}
+export const Empty = ({ title, children }) => html`<div class="empty"><h3>${title}</h3>${children}</div>`;
+export const Note = ({ kind = 'info', children }) => html`<div class="note ${kind}">${children}</div>`;
+export function Copy({ text }) {
+  const [done, setDone] = useState(false);
+  return html`<button type="button" class="icon-button" title=${t('Copy')} aria-label=${t('Copy')} onClick=${async () => {
+    await navigator.clipboard?.writeText(text); setDone(true); setTimeout(() => setDone(false), 1200);
+  }}>${done ? '✓' : html`<${Icon} name="copy" />`}</button>`;
+}
+/** Load data for a page part; reloads when a dependency changes. */
+export function useLoad(loader, dependencies) {
+  const [state, setState] = useState({ data: null, error: null });
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    let current = true;
+    loader().then(data => current && setState({ data, error: null }), error => current && setState({ data: null, error: error.message }));
+    return () => { current = false; };
+  }, [...dependencies, round]);
+  return { ...state, reload: () => setRound(value => value + 1) };
+}

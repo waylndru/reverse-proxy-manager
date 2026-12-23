@@ -81,7 +81,28 @@ class Backend(Base):
     sticky_sessions = Column(Boolean, default=False)
     enabled = Column(Boolean, default=True)
     extra_config = Column(Text, default="")
+    forward_headers = Column(Boolean, nullable=False, default=False, server_default="0")
+    security_headers = Column(Boolean, nullable=False, default=False, server_default="0")
+    compression = Column(Boolean, nullable=False, default=False, server_default="0")
+    maintenance = Column(Boolean, nullable=False, default=False, server_default="0")
+    maintenance_message = Column(Text, nullable=False, default="", server_default="")
+    rate_limit = Column(Integer, nullable=False, default=0, server_default="0")
+    allow_networks = Column(Text, nullable=False, default="", server_default="")
+    auth_users_json = Column("auth_users", Text, nullable=False, default="[]", server_default="[]")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    @property
+    def networks(self) -> list[str]:
+        return (self.allow_networks or "").split()
+
+    @property
+    def auth_credentials(self) -> list[dict]:
+        """User names with password hashes; for the generator only."""
+        return json.loads(self.auth_users_json or "[]")
+
+    @property
+    def auth_users(self) -> list[dict]:
+        return [{"username": item["username"]} for item in self.auth_credentials]
 
     servers = relationship("Server", back_populates="backend", cascade="all, delete-orphan")
 
@@ -111,6 +132,8 @@ class RoutingRule(Base):
     backend_id = Column(Integer, ForeignKey("backends.id"), nullable=False)
     rule_type = Column(String(20), nullable=False)  # sni / host / path / path_prefix
     match_value = Column(String(255), nullable=False)
+    # Optional additional condition for path rules.
+    match_host = Column(String(255), nullable=False, default="", server_default="")
     priority = Column(Integer, default=0)
 
     frontend = relationship("Frontend", back_populates="routing_rules")
@@ -291,6 +314,21 @@ class DNSProvider(Base):
         self.zones_json = json.dumps(value, separators=(",", ":"))
 
 
+DEFAULT_SETTINGS = {
+    "global_maxconn": "50000",
+    "timeout_connect": "5s",
+    "timeout_client": "50s",
+    "timeout_server": "50s",
+    "timeout_tunnel": "1h",
+    "stats_enabled": "true",
+    "stats_port": "8404",
+    "stats_user": "admin",
+    "stats_pass": "admin",
+    "global_extra": "",
+    "defaults_extra": "",
+}
+
+
 class GlobalConfig(Base):
     __tablename__ = "global_config"
 
@@ -348,6 +386,15 @@ class LoginThrottle(Base):
     failures = Column(Integer, nullable=False, default=0)
     locked_until = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, nullable=False)
+
+
+class AppSetting(Base):
+    """Preferences of the manager itself; never part of a restore point."""
+
+    __tablename__ = "app_settings"
+
+    key = Column(String(100), primary_key=True)
+    value = Column(Text, nullable=False, default="")
 
 
 class SecurityEvent(Base):

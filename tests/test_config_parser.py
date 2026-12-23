@@ -3,6 +3,9 @@ import unittest
 from app.config_parser import parse_haproxy_config
 
 
+from app.haproxy import TLS_DEFAULTS
+
+
 class ConfigParserTests(unittest.TestCase):
     def test_parses_basic_frontend_and_backend(self):
         parsed = parse_haproxy_config(
@@ -216,6 +219,11 @@ backend app
         self.assertTrue(frontend["ssl_enabled"])
         self.assertEqual([item["name"] for item in parsed["backends"]], ["app"])
         self.assertTrue(any("passthrough" in item for item in parsed["warnings"]))
+
+    def test_built_in_tls_defaults_are_not_repeated(self):
+        config = "global\n" + "".join(f"    {line}\n" for line in TLS_DEFAULTS) + "    nbthread 2\n"
+        parsed = parse_haproxy_config(config)
+        self.assertEqual(parsed["global"]["global_extra"], "nbthread 2")
 
 
 if __name__ == "__main__":

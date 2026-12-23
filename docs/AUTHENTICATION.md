@@ -5,7 +5,7 @@ used. Account creation and emergency recovery are deliberately available only
 from the server console; the login page does not advertise a recovery path.
 
 The first authentication release supports one `owner` account. The database
-schema, role field, account menu and server-side sessions are structured so
+schema, role field, account page and server-side sessions are structured so
 that additional users and roles can be added later.
 
 ## Initial owner creation
@@ -124,12 +124,11 @@ New installations use HTTPS. An interactive update asks before switching an
 existing HTTP installation; an unattended update keeps HTTP and prints a
 warning. `install.sh --tls` and `--no-tls` select the mode explicitly.
 
-## Account menu in the Web UI
+## Account page in the Web UI
 
-Open the account menu by selecting the avatar in the top-right corner. The
-owner can:
+Open **Settings, Account**. The owner can:
 
-- view the username, role and last successful login;
+- view the username;
 - change the display name;
 - change the password;
 - choose whether a password change revokes other sessions;

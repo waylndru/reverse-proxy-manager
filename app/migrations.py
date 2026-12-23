@@ -242,6 +242,26 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "UPDATE users SET failed_login_attempts = 0, locked_until = NULL",
         ),
     ),
+    (
+        6,
+        (
+            "ALTER TABLE backends ADD COLUMN forward_headers BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN security_headers BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN compression BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN maintenance BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN maintenance_message TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN rate_limit INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN allow_networks TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN auth_users TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE routing_rules ADD COLUMN match_host VARCHAR(255) NOT NULL DEFAULT ''",
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key VARCHAR(100) PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            )
+            """,
+        ),
+    ),
 )
 
 
@@ -375,9 +395,9 @@ def run_migrations(engine: Engine) -> None:
                     ) and not has_set_links:
                         continue
                 if (
-                    version == 5
-                    and upper.startswith("ALTER TABLE BACKENDS")
-                    and not _table_exists(connection, "backends")
+                    version >= 5
+                    and upper.startswith("ALTER TABLE")
+                    and not _table_exists(connection, normalized.split()[2])
                 ):
                     continue
                 alter_match = normalized.split()

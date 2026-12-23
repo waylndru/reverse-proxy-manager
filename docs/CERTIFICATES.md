@@ -4,7 +4,7 @@ HAProxy Manager supports self-signed and uploaded certificates plus Let's
 Encrypt issuance through HTTP-01 or Cloudflare DNS-01. Certificate operations
 do not attach a certificate to a frontend and do not apply the generated
 HAProxy configuration. Frontend changes still take effect only through
-Configuration → Apply or Apply and Reload.
+**Apply** on the **Changes** page.
 
 ## HTTP-01
 
@@ -36,7 +36,7 @@ Create a least-privilege token:
 4. Select only the zones this manager must use.
 5. Create and copy the token.
 
-In HAProxy Manager open **SSL Certificates → DNS Providers**. Add a connection,
+In HAProxy Manager open **Certificates**, **DNS accounts**. Add an account,
 enter the exact zone names and paste the token. The manager verifies the token,
 finds each exact active zone, creates a unique harmless verification TXT record
 and removes it immediately.
@@ -86,8 +86,8 @@ restart.
 ## Certificate sets (multiple certificates on one frontend)
 
 One HTTPS frontend can serve several independent certificates on the same bind
-address and port. Open **SSL Certificates → Certificate Sets**, create a named
-set, select its certificates and mark exactly one as **Default**. Then select
+address and port. Open **Certificates**, **Sets**, create a named
+set, select its certificates and mark exactly one as **default**. Then select
 that set in one or more frontend editors. A set is reusable: several frontends
 may deliberately reference the same membership and default certificate.
 
@@ -110,10 +110,10 @@ sharing port 443. A wildcard such as `*.example.com` matches exactly one label
 and does not cover `example.com` or `a.b.example.com`.
 
 Certificate termination is supported for both HTTP and TCP frontends. With
-**SSL Enabled**, a TCP frontend's generated `bind` contains either
+**Encrypted (TLS)**, a TCP frontend's generated `bind` contains either
 `ssl crt <combined.pem>` or `ssl crt-list <list>`. SNI routing on such a
 terminated TCP frontend uses HAProxy's decrypted-connection SNI. A TCP frontend
-without **SSL Enabled** remains a raw TCP listener and its SNI rules inspect the
+without **Encrypted (TLS)** remains a raw TCP listener and its SNI rules inspect the
 incoming TLS ClientHello without terminating TLS.
 
 The manager prevents ambiguous or broken sets:
@@ -145,8 +145,7 @@ frontend, where the certificate set is selected by SNI.
 Creating or editing a certificate set and saving, cloning, enabling or
 disabling a frontend changes only the manager database. It does **not** rewrite
 the live HAProxy configuration. The selected set and generated configuration
-become effective only after the usual explicit **Configuration → Apply** or
-**Apply and Reload** action.
+become effective only after **Apply** on the **Changes** page.
 
 ## Renewal
 

@@ -1,0 +1,200 @@
+"""Metrics history and event journal, kept apart from the configuration database.
+
+``data/metrics.db`` can be deleted at any time: it holds observations only and
+is neither part of restore points nor required for managing HAProxy.
+"""
+
+import json
+import sqlite3
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from . import haproxy
+
+DB_PATH: Path = haproxy.DATA_DIR / "metrics.db"
+MINUTE_RETENTION = 48 * 3600
+QUARTER_RETENTION = 90 * 86400
+EVENT_RETENTION = 180 * 86400
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS minute (
+    ts INTEGER NOT NULL, proxy TEXT NOT NULL,
+    req INTEGER NOT NULL, e4 INTEGER NOT NULL, e5 INTEGER NOT NULL,
+    bin INTEGER NOT NULL, bout INTEGER NOT NULL,
+    ms REAL NOT NULL, conn INTEGER NOT NULL, up REAL,
+    PRIMARY KEY (proxy, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quarter (
+    ts INTEGER NOT NULL, proxy TEXT NOT NULL,
+    req INTEGER NOT NULL, e4 INTEGER NOT NULL, e5 INTEGER NOT NULL,
+    bin INTEGER NOT NULL, bout INTEGER NOT NULL,
+    ms REAL NOT NULL, conn INTEGER NOT NULL, up REAL,
+    PRIMARY KEY (proxy, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL,
+    severity TEXT NOT NULL, subject TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+"""
+FIELDS = ("req", "e4", "e5", "bin", "bout", "ms", "conn", "up")
+
+_lock = threading.Lock()
+_listeners: list = []
+recent: deque = deque(maxlen=200)
+
+
+def _connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DB_PATH, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.executescript(SCHEMA)
+    return connection
+
+
+def subscribe(callback) -> None:
+    _listeners.append(callback)
+
+
+def add_event(kind: str, severity: str, subject: str, **data) -> dict:
+    event = {
+        "ts": time.time(), "kind": kind, "severity": severity,
+        "subject": subject, "data": data,
+    }
+    with _lock:
+        connection = _connect()
+        try:
+            with connection:
+                cursor = connection.execute(
+                    "INSERT INTO events(ts, kind, severity, subject, data) VALUES (?,?,?,?,?)",
+                    (event["ts"], kind, severity, subject, json.dumps(data, ensure_ascii=False)),
+                )
+            event["id"] = cursor.lastrowid
+        finally:
+            connection.close()
+        recent.append(event)
+    for callback in _listeners:
+        callback(event)
+    return event
+
+
+def list_events(limit: int = 100, before: int | None = None, subject: str = "") -> list[dict]:
+    query = "SELECT * FROM events WHERE 1"
+    arguments: list = []
+    if before:
+        query += " AND id < ?"
+        arguments.append(before)
+    if subject:
+        query += " AND (subject = ? OR subject LIKE ?)"
+        arguments += [subject, f"{subject}/%"]
+    connection = _connect()
+    try:
+        rows = connection.execute(f"{query} ORDER BY id DESC LIMIT ?", (*arguments, limit)).fetchall()
+    finally:
+        connection.close()
+    return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+
+def store_minute(ts: int, rows: dict[str, dict]) -> None:
+    with _lock:
+        connection = _connect()
+        try:
+            with connection:
+                connection.executemany(
+                    "INSERT OR REPLACE INTO minute(ts, proxy, req, e4, e5, bin, bout, ms, conn, up) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [(ts, proxy, *(row[field] for field in FIELDS)) for proxy, row in rows.items()],
+                )
+        finally:
+            connection.close()
+
+
+def compact(now: float, lookback: int = 7200) -> None:
+    """Fold finished quarters of an hour and drop expired rows."""
+    boundary = int(now) // 900 * 900
+    with _lock:
+        connection = _connect()
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO quarter
+                    SELECT ts / 900 * 900, proxy, sum(req), sum(e4), sum(e5), sum(bin), sum(bout),
+                           CASE WHEN sum(req) > 0 THEN sum(ms * req) / sum(req) ELSE avg(ms) END,
+                           max(conn), avg(up)
+                    FROM minute WHERE ts >= ? AND ts < ? GROUP BY proxy, ts / 900
+                    """,
+                    (boundary - lookback, boundary),
+                )
+                connection.execute("DELETE FROM minute WHERE ts < ?", (now - MINUTE_RETENTION,))
+                connection.execute("DELETE FROM quarter WHERE ts < ?", (now - QUARTER_RETENTION,))
+                connection.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_RETENTION,))
+        finally:
+            connection.close()
+
+
+def history(proxy: str, seconds: int, points: int = 180) -> dict:
+    """Evenly spaced series; missing observations are returned as None."""
+    now = int(time.time())
+    table, base = ("minute", 60) if seconds <= MINUTE_RETENTION else ("quarter", 900)
+    step = max(base, -(-seconds // points // base) * base)
+    start = (now - seconds) // step * step
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            f"""
+            SELECT ts / :step * :step AS bucket, count(*) AS observed, sum(req) AS req, sum(e4) AS e4, sum(e5) AS e5,
+                   sum(bin) AS bin, sum(bout) AS bout, max(conn) AS conn, avg(up) AS up,
+                   CASE WHEN sum(req) > 0 THEN sum(ms * req) / sum(req) ELSE avg(ms) END AS ms
+            FROM {table} WHERE proxy = :proxy AND ts >= :start GROUP BY bucket
+            """,
+            {"step": step, "proxy": proxy, "start": start},
+        ).fetchall()
+    finally:
+        connection.close()
+    # A bucket may be partly observed (the current one always is), so counters are
+    # scaled to a full bucket and a chart does not dip at its end.
+    found = {}
+    for row in rows:
+        values = dict(row)
+        for field in ("req", "e4", "e5", "bin", "bout"):
+            values[field] = round(values[field] * step / base / values["observed"], 2)
+        found[row["bucket"]] = values
+    times = list(range(start, now + 1, step))
+    return {
+        "step": step,
+        "t": times,
+        **{
+            field: [found[ts][field] if ts in found else None for ts in times]
+            for field in FIELDS
+        },
+    }
+
+
+def availability(days: int = 30) -> dict[str, list[float | None]]:
+    """Share of time each proxy was available, one value per day, oldest first."""
+    today = int(time.time()) // 86400
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            """
+            SELECT proxy, ts / 86400 AS day, avg(up) AS up FROM (
+                SELECT proxy, ts, up FROM quarter WHERE up IS NOT NULL AND ts >= :start
+                UNION ALL
+                SELECT proxy, ts, up FROM minute WHERE up IS NOT NULL
+                    AND ts >= (SELECT coalesce(max(ts) + 900, 0) FROM quarter)
+            ) GROUP BY proxy, day
+            """,
+            {"start": (today - days + 1) * 86400},
+        ).fetchall()
+    finally:
+        connection.close()
+    result: dict[str, list[float | None]] = {}
+    for row in rows:
+        index = row["day"] - (today - days + 1)
+        if 0 <= index < days:
+            result.setdefault(row["proxy"], [None] * days)[index] = round(row["up"], 5)
+    return result

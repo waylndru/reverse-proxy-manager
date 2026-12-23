@@ -1,3 +1,4 @@
+import grp
 import subprocess
 import os
 import shutil
@@ -10,11 +11,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy.orm import Session
 
-from . import certificate_sets, models
+from . import certificate_sets, models, protection
 from .privileged import PrivilegedOperationError, run_helper
 from .safety import bind_addresses_overlap, tls_domains_overlap
 
 HAPROXY_CONFIG = "/etc/haproxy/haproxy.cfg"
+SERVICE_GROUP = "haproxy-manager"
+# Read-only statistics for the service account; the helper allows exactly this.
+MONITOR_SOCKET = "/run/haproxy/haproxy-manager.sock"
+ACCESS_LOG_ADDRESS = "127.0.0.1:8403"
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 BACKUP_DIR = DATA_DIR / "backups"
@@ -27,6 +32,21 @@ CRT_LIST_DIR = DATA_DIR / "certs" / "crt-lists"
 CRT_LIST_FILE_RE = re.compile(
     r"^(?:set|frontend)-\d+(?:-[a-f0-9]{16})?\.txt$"
 )
+
+
+TLS_DEFAULTS = (
+    "ssl-default-bind-options ssl-min-ver TLSv1.2",
+    "ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+)
+
+
+def _service_group_exists() -> bool:
+    try:
+        grp.getgrnam(SERVICE_GROUP)
+    except KeyError:
+        return False
+    return True
 
 
 def _internal_tls_port(frontend_id: int) -> int:
@@ -183,15 +203,19 @@ def generate_config(db: Session) -> str:
     config_lines.append("global")
     config_lines.append(f"    log /dev/log local0")
     config_lines.append(f"    log /dev/log local1 notice")
+    config_lines.append(f"    log {ACCESS_LOG_ADDRESS} len 4096 format raw local0")
     config_lines.append(f"    chroot /var/lib/haproxy")
     config_lines.append(f"    stats socket /run/haproxy/admin.sock mode 660 level admin")
+    if _service_group_exists():
+        config_lines.append(
+            f"    stats socket {MONITOR_SOCKET} mode 660 group {SERVICE_GROUP} level user"
+        )
     config_lines.append(f"    stats timeout 30s")
     config_lines.append(f"    user haproxy")
     config_lines.append(f"    group haproxy")
     config_lines.append(f"    daemon")
     config_lines.append(f"    maxconn {gc.get('global_maxconn', '50000')}")
-    config_lines.append(f"    ssl-default-bind-options ssl-min-ver TLSv1.2")
-    config_lines.append(f"    ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384")
+    config_lines.extend(f"    {line}" for line in TLS_DEFAULTS)
     if gc.get("global_extra"):
         config_lines.append(gc["global_extra"])
     config_lines.append("")
@@ -396,6 +420,9 @@ def generate_config(db: Session) -> str:
                 config_lines.append(f"    tcp-request content accept if {{ req_ssl_hello_type 1 }}")
         else:
             config_lines.append(f"    option httplog")
+            # Both appear in the standard HTTP log line as {host|user agent}.
+            config_lines.append("    capture request header Host len 100")
+            config_lines.append("    capture request header User-Agent len 160")
             has_acme = fe.bind_port in (80, 443)
             if has_acme:
                 config_lines.append(f"    acl is_acme path_beg /.well-known/acme-challenge/")
@@ -422,25 +449,20 @@ def generate_config(db: Session) -> str:
             if not backend:
                 continue
 
-            if rule.rule_type == "sni":
-                acl_name = _unique_acl_name(f"sni_{backend.name}", acl_names)
-                sni_fetch = "ssl_fc_sni" if fe.ssl_enabled else "req.ssl_sni"
-                config_lines.append(
-                    f"    acl {acl_name} {sni_fetch} -i {rule.match_value}"
-                )
-                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
-            elif rule.rule_type == "host":
-                acl_name = _unique_acl_name(f"host_{backend.name}", acl_names)
-                config_lines.append(f"    acl {acl_name} hdr(host) -i {rule.match_value}")
-                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
-            elif rule.rule_type == "path":
-                acl_name = _unique_acl_name(f"path_{backend.name}", acl_names)
-                config_lines.append(f"    acl {acl_name} path -i {rule.match_value}")
-                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
-            elif rule.rule_type == "path_prefix":
-                acl_name = _unique_acl_name(f"pathpfx_{backend.name}", acl_names)
-                config_lines.append(f"    acl {acl_name} path_beg -i {rule.match_value}")
-                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
+            prefix, fetch = {
+                "sni": ("sni", "ssl_fc_sni" if fe.ssl_enabled else "req.ssl_sni"),
+                "host": ("host", "hdr(host)"),
+                "path": ("path", "path"),
+                "path_prefix": ("pathpfx", "path_beg"),
+            }[rule.rule_type]
+            acl_name = _unique_acl_name(f"{prefix}_{backend.name}", acl_names)
+            condition = acl_name
+            config_lines.append(f"    acl {acl_name} {fetch} -i {rule.match_value}")
+            if rule.match_host:
+                host_acl = _unique_acl_name(f"host_{backend.name}", acl_names)
+                config_lines.append(f"    acl {host_acl} hdr(host) -i {rule.match_host}")
+                condition = f"{host_acl} {acl_name}"
+            config_lines.append(f"    use_backend {backend.name} if {condition}")
 
         if fe.default_backend:
             config_lines.append(f"    default_backend {fe.default_backend.name}")
@@ -478,6 +500,8 @@ def generate_config(db: Session) -> str:
             )
             config_lines.append("")
 
+    config_lines.extend(protection.userlist_lines(backends))
+
     for be in backends:
         config_lines.append(f"backend {be.name}")
         config_lines.append(f"    mode {be.mode}")
@@ -488,6 +512,8 @@ def generate_config(db: Session) -> str:
 
         if be.sticky_sessions and be.mode == "http":
             config_lines.append(f"    cookie SERVERID insert indirect nocache")
+
+        config_lines.extend(protection.rule_lines(be))
 
         if be.extra_config:
             for line in be.extra_config.strip().split("\n"):

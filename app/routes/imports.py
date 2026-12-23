@@ -54,21 +54,10 @@ def _imported_settings(db: Session, parsed: dict) -> dict[str, str]:
     """Settings present in the imported file, validated together with the rest."""
     current = {row.key: row.value for row in db.query(models.GlobalConfig).all()}
     imported = {**parsed["global"], **parsed["defaults"]}
-    defaults = {
-        "global_maxconn": "50000",
-        "timeout_connect": "5s",
-        "timeout_client": "50s",
-        "timeout_server": "50s",
-        "timeout_tunnel": "1h",
-        "stats_enabled": "true",
-        "stats_port": "8404",
-        "stats_user": "admin",
-        "global_extra": "",
-        "defaults_extra": "",
-    }
     candidate = schemas.SettingsUpdate(**{
         key: imported.get(key, current.get(key, default))
-        for key, default in defaults.items()
+        for key, default in models.DEFAULT_SETTINGS.items()
+        if key != "stats_pass" or key in imported
     })
     return {key: str(getattr(candidate, key)) for key in imported}
 
@@ -132,7 +121,7 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
             if data.name in backend_ids:
                 warnings.append(f"Backend '{data.name}' already exists and was left unchanged")
                 continue
-            backend = models.Backend(**data.model_dump(exclude={"servers"}))
+            backend = models.Backend(**data.model_dump(exclude={"servers", "auth_users"}))
             backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
             db.add(backend)
             db.flush()

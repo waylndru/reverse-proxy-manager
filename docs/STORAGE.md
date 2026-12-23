@@ -3,7 +3,7 @@
 HAProxy Manager separates desired state, the currently applied HAProxy
 configuration, configuration backups, certificate material and installer
 backups. Saving an object in the UI changes desired state only. HAProxy is
-changed only by an explicit **Configuration → Apply** or **Apply and Reload**.
+changed only by **Apply** on the **Changes** page.
 
 ## Paths and ownership
 
@@ -15,6 +15,8 @@ changed only by an explicit **Configuration → Apply** or **Apply and Reload**.
 | `/opt/haproxy-manager/data/certs/` | Managed certificate and combined PEM files |
 | `/opt/haproxy-manager/data/certs/crt-lists/` | Generated immutable certificate-list versions |
 | `/opt/haproxy-manager/data/applied/` | State that produced the currently applied configuration |
+| `/opt/haproxy-manager/data/metrics.db` | History of figures and the journal of events |
+| `/opt/haproxy-manager/data/pending.json` | Change waiting for confirmation, if any |
 | `/opt/haproxy-manager/data/tls/` | Self-signed certificate of the Web UI |
 | `/var/backups/haproxy-manager/` | Full pre-update/pre-maintenance backups made by the installer or administrator |
 
@@ -39,8 +41,8 @@ remain in `data/certs/<domain>/` and are renewed there.
 
 ## Configuration backup retention
 
-The **Settings → Storage & Backups** section controls how many configuration
-backups are retained. The default is `50`; accepted values are `5` through
+**Settings, HAProxy, Earlier configurations to keep** controls how many
+configuration backups are retained. The default is `50`; accepted values are `5` through
 `500`. Lowering the limit prunes the oldest excess snapshots immediately.
 Apply also enforces the selected limit after creating its new backup.
 

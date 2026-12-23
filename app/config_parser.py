@@ -8,6 +8,8 @@ that really has to be left out is reported in ``warnings``.
 import re
 from pathlib import Path
 
+from .haproxy import TLS_DEFAULTS
+
 
 UNSUPPORTED_TOP_LEVEL_SECTIONS = {
     "resolvers", "peers", "userlist", "mailers", "program", "ring", "cache",
@@ -19,6 +21,8 @@ MANAGED_GLOBAL = {
     "chroot /var/lib/haproxy", "user haproxy", "group haproxy",
     "stats timeout 30s",
     "stats socket /run/haproxy/admin.sock mode 660 level admin",
+    "stats socket /run/haproxy/haproxy-manager.sock mode 660 group haproxy-manager level user",
+    "log 127.0.0.1:8403 len 4096 format raw local0",
 }
 # Replaced by the managed equivalents above; importing them is not possible.
 UNMANAGEABLE_GLOBAL = ("stats socket", "stats timeout", "chroot ", "user ", "group ", "uid ", "gid ", "pidfile ")
@@ -143,10 +147,18 @@ def _strip_comment(line: str) -> str:
 def _split_sections(text: str) -> list[tuple[str, str, list[str]]]:
     sections = []
     current_lines = None
+    skipping = False
     for raw_line in text.split("\n"):
         line = _strip_comment(raw_line).strip()
         if not line:
             continue
+        if line.startswith("userlist hpm_users_"):
+            # Written by the manager for protected services; see _parse_backend.
+            skipping = True
+            continue
+        if skipping and line.startswith("user "):
+            continue
+        skipping = False
         keyword, _separator, rest = line.partition(" ")
         if keyword in {"global", "defaults", "frontend", "backend", "listen"}:
             current_lines = []
@@ -176,7 +188,7 @@ def _parse_global(lines: list[str], warnings: list[str]) -> dict:
     for line in lines:
         if re.fullmatch(r"maxconn \d+", line):
             values["global_maxconn"] = line.split()[1]
-        elif line in MANAGED_GLOBAL:
+        elif line in MANAGED_GLOBAL or line in TLS_DEFAULTS:
             continue
         elif line.startswith(UNMANAGEABLE_GLOBAL):
             warnings.append(f"global: '{line}' is managed by HAProxy Manager and was not imported")
@@ -370,6 +382,10 @@ def _parse_frontend(
             and (not ssl_enabled or "ssl_fc" in line)
         ):
             http_to_https = not ssl_enabled
+        elif line in {
+            "capture request header Host len 100", "capture request header User-Agent len 160",
+        }:
+            continue
         elif line == ("option httplog" if mode == "http" else "option tcplog"):
             continue
         else:
@@ -441,6 +457,14 @@ def _parse_backend(name: str, lines: list[str], default_mode: str, warnings: lis
 
     kept = []
     server_lines = []
+    if any("http_auth(hpm_users_" in line for line in lines):
+        warnings.append(
+            f"Backend '{name}': password protection was not imported; set its users again"
+        )
+        lines = [
+            line for line in lines
+            if "http_auth(hpm_users_" not in line and line != "http-request del-header Authorization"
+        ]
     for line in lines:
         words = line.split()
         if words[0] == "mode" or (backend["sticky_sessions"] and words[:2] == ["cookie", "SERVERID"]):

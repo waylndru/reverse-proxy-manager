@@ -1,0 +1,301 @@
+"""Reviewing, applying and automatically undoing configuration changes."""
+
+import difflib
+import json
+import threading
+import time
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from . import haproxy, journal, models, restore, sitecheck, trace
+from .locks import FRONTEND_WRITE_LOCK
+from .metrics import collector
+
+PENDING_PATH = haproxy.DATA_DIR / "pending.json"
+IGNORED_FIELDS = {"id", "created_at", "updated_at", "frontend_id", "backend_id", "priority"}
+SECRET_FIELDS = {"stats_pass", "auth_users"}
+SETTLE_SECONDS = 1.5
+
+
+def _read_live() -> str:
+    try:
+        return Path(haproxy.HAPROXY_CONFIG).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def applied_state(live: str) -> dict | None:
+    """State of the running configuration, if it was produced by this manager."""
+    try:
+        state = restore.load_state(restore.APPLIED_DIR / "state.json")
+    except restore.RestoreError:
+        return None
+    return state if state.get("config_sha256") == restore._digest(live.encode("utf-8")) else None
+
+
+def _objects(state: dict) -> dict[tuple[str, str], dict]:
+    """Flatten a snapshot into named objects a person can recognise."""
+    tables = state["tables"]
+    names = {row["id"]: row["name"] for row in tables.get("backends", [])}
+    certificates = {row["id"]: row["domain"] for row in tables.get("certificates", [])}
+    sets = {row["id"]: row["name"] for row in tables.get("certificate_sets", [])}
+    objects: dict[tuple[str, str], dict] = {}
+    for row in tables.get("backends", []):
+        value = {key: item for key, item in row.items() if key not in IGNORED_FIELDS}
+        for server in tables.get("servers", []):
+            if server["backend_id"] == row["id"]:
+                value[f"server {server['name']}"] = {
+                    key: item for key, item in server.items()
+                    if key not in IGNORED_FIELDS | {"name"}
+                }
+        objects["service", row["name"]] = value
+    for row in tables.get("frontends", []):
+        value = {key: item for key, item in row.items() if key not in IGNORED_FIELDS}
+        value["default_backend_id"] = names.get(row["default_backend_id"])
+        value["ssl_cert_id"] = certificates.get(row.get("ssl_cert_id"))
+        value["certificate_set_id"] = sets.get(row.get("certificate_set_id"))
+        rules = sorted(
+            (rule for rule in tables.get("routing_rules", []) if rule["frontend_id"] == row["id"]),
+            key=lambda rule: (rule["priority"], rule["id"]),
+        )
+        value["rules"] = [
+            f"{rule['rule_type']} {rule.get('match_host') or ''}{rule['match_value']} → "
+            f"{names.get(rule['backend_id'])}"
+            for rule in rules
+        ]
+        objects["entry", row["name"]] = value
+    for row in tables.get("passthrough_routes", []):
+        objects["passthrough", row["name"]] = {
+            key: item for key, item in row.items() if key not in IGNORED_FIELDS
+        }
+    for row in tables.get("certificate_sets", []):
+        members = sorted(
+            certificates.get(link["certificate_id"], "?") for link in tables.get("certificate_set_certificates", [])
+            if link["certificate_set_id"] == row["id"]
+        )
+        objects["certificate_set", row["name"]] = {
+            "default_certificate_id": certificates.get(row["default_certificate_id"]),
+            "certificates": members,
+        }
+    settings = models.DEFAULT_SETTINGS | {
+        row["key"]: row["value"] for row in tables.get("global_config", [])
+    }
+    for key, value in settings.items():
+        if key != "config_backup_limit":
+            objects["setting", key] = {"value": value}
+    return objects
+
+
+def compare_states(before: dict, after: dict) -> list[dict]:
+    old, new = _objects(before), _objects(after)
+    result = []
+    for key in sorted(old.keys() | new.keys()):
+        kind, name = key
+        if key not in old or key not in new:
+            result.append({
+                "kind": kind, "name": name, "action": "added" if key in new else "removed",
+                "fields": [],
+            })
+            continue
+        fields = []
+        for field in sorted(old[key].keys() | new[key].keys()):
+            left, right = old[key].get(field), new[key].get(field)
+            if left == right:
+                continue
+            # Columns introduced by an update are absent from older snapshots.
+            if field not in old[key] and not right:
+                continue
+            secret = field in SECRET_FIELDS or name in SECRET_FIELDS
+            fields.append({
+                "field": field,
+                "before": "•••" if secret and left else left,
+                "after": "•••" if secret and right else right,
+            })
+        if fields:
+            result.append({"kind": kind, "name": name, "action": "changed", "fields": fields})
+    return result
+
+
+def _mask(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        words = line.split()
+        if words[:2] == ["stats", "auth"] or words[:1] == ["user"] and "password" in words:
+            line = line[: line.index(words[-1])] + "•••"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def review(db: Session) -> dict:
+    live = _read_live()
+    result = {
+        "dirty": False, "error": None, "items": None, "diff": "", "pending": pending(),
+        "known": False,
+    }
+    try:
+        config, state = restore.generate_consistent(db)
+    except ValueError as exc:
+        return {**result, "dirty": True, "error": str(exc)}
+    result["dirty"] = config != live
+    applied = applied_state(live)
+    result["known"] = applied is not None
+    if applied is not None:
+        result["items"] = compare_states(applied, state)
+    if result["dirty"]:
+        # Secrets are masked line by line, so a change of one still shows up.
+        diff = difflib.unified_diff(
+            live.splitlines(), config.splitlines(), "running", "new", lineterm="", n=3
+        )
+        result["diff"] = _mask("\n".join(diff))
+    return result
+
+
+def discard(db: Session) -> None:
+    """Return the saved configuration to what HAProxy is running."""
+    applied = applied_state(_read_live())
+    if applied is None:
+        raise ValueError("The running configuration was not produced from a known saved state")
+    current = restore.export_state(db)
+    # Issued certificates and DNS accounts exist outside the database as well.
+    tables = {
+        **applied["tables"],
+        "certificates": current["tables"]["certificates"],
+        "dns_providers": current["tables"]["dns_providers"],
+    }
+    try:
+        restore.apply_state(db, {"tables": tables})
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise ValueError(f"Could not discard the changes: {exc}") from exc
+
+
+def pending() -> dict | None:
+    try:
+        value = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
+        return {"backup": str(value["backup"]), "deadline": float(value["deadline"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def confirm() -> bool:
+    with FRONTEND_WRITE_LOCK:
+        if pending() is None:
+            return False
+        PENDING_PATH.unlink(missing_ok=True)
+    journal.add_event("confirmed", "good", "configuration")
+    return True
+
+
+def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
+    """Reinstall the previous live file. Saved edits stay, so they can be fixed."""
+    backup = haproxy.BACKUP_DIR / Path(backup_name).name
+    try:
+        config = backup.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"The previous configuration is not available: {exc}"
+    try:
+        state = restore.load_state(restore.state_path_for(backup))
+    except restore.RestoreError:
+        state = None
+    ok, message = restore.apply_generated(config, state, True)
+    journal.add_event(
+        "rolled_back" if ok else "rollback_failed", "warning" if ok else "critical",
+        "configuration", reason=reason, message="" if ok else message,
+    )
+    return ok, message
+
+
+def roll_back_pending(reason: str) -> tuple[bool, str]:
+    with FRONTEND_WRITE_LOCK:
+        waiting = pending()
+        if waiting is None:
+            return False, "Nothing is waiting for confirmation"
+        PENDING_PATH.unlink(missing_ok=True)
+        return _roll_back(waiting["backup"], reason)
+
+
+def _closed_on_purpose(db: Session, items: list[dict]) -> set[str]:
+    """Sites that the new configuration itself answers with an error."""
+    closed = set()
+    for item in items:
+        scheme = "https" if item["tls"] else "http"
+        expected = trace.trace(db, f"{scheme}://{item['host']}:{item['port']}/", live=False)
+        if expected["outcome"] == "503":
+            closed.add(f"{item['host']}:{item['port']}")
+    return closed
+
+
+def apply(
+    db: Session,
+    *,
+    confirm_seconds: int = 0,
+    check_sites: bool = True,
+    finalize=None,
+) -> dict:
+    """Apply with a before/after check of every published site.
+
+    When a site that worked stops answering, the previous configuration is put
+    back at once. With ``confirm_seconds`` it is also put back unless somebody
+    confirms in time, which covers losing access to the manager itself.
+    """
+    with FRONTEND_WRITE_LOCK:
+        if pending() is not None:
+            raise ValueError("The previous change is still waiting for confirmation")
+        config, state = restore.generate_consistent(db)
+        items = sitecheck.targets(db) if check_sites else []
+        closed = _closed_on_purpose(db, items)
+        before = sitecheck.check_all(items)
+        known = restore._backup_names()
+        ok, message = restore.apply_generated(config, state, True)
+        if not ok:
+            journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
+            raise ValueError(message)
+        created = sorted(restore._backup_names() - known)
+        backup = created[-1] if created else None
+
+        sites: list[dict] = []
+        rolled_back = False
+        if items:
+            time.sleep(SETTLE_SECONDS)
+            sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
+            if any(site["broken"] for site in sites):
+                # One retry tells a slow start from a real failure.
+                time.sleep(2)
+                sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
+        broken = [site["site"] for site in sites if site["broken"]]
+        if broken and backup:
+            rolled_back, message = _roll_back(backup, f"no answer from {', '.join(broken)}")
+            if not rolled_back:
+                raise ValueError(f"Sites stopped answering and the rollback failed: {message}")
+        else:
+            journal.add_event("applied", "good", "configuration", sites=len(sites), backup=backup or "")
+            if confirm_seconds and backup:
+                restore._atomic_write(PENDING_PATH, json.dumps({
+                    "backup": backup, "deadline": time.time() + confirm_seconds,
+                }), 0o600)
+            if finalize:
+                message += finalize(db, config)
+        collector.wake()
+        return {
+            "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
+            "sites": sites, "broken": broken, "pending": pending(),
+        }
+
+
+def _guard() -> None:
+    while True:
+        time.sleep(1)
+        waiting = pending()
+        if waiting and time.time() >= waiting["deadline"]:
+            try:
+                roll_back_pending("not confirmed in time")
+            except Exception as exc:  # keep guarding future changes
+                print(f"rollback failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+def start_guard() -> None:
+    threading.Thread(target=_guard, name="apply-guard", daemon=True).start()
+
+

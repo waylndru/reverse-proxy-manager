@@ -1,16 +1,48 @@
+// Syntax, imports, translations and the no-inline-code rule of the browser part.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import vm from "node:vm";
+import path from "node:path";
+
+const root = "static/js";
+const files = fs.readdirSync(root, { recursive: true }).filter(name => name.endsWith(".js")).map(name => path.join(root, name));
+const problems = [];
+const sources = new Map(files.map(file => [file, fs.readFileSync(file, "utf8")]));
 
 const html = fs.readFileSync("static/index.html", "utf8");
-const sources = [...html.matchAll(/<script src="\/(static\/js\/[\w-]+\.js)"><\/script>/g)].map(m => m[1]);
-const files = fs.readdirSync("static/js").map(name => `static/js/${name}`);
-if (!sources.length || /<script>/.test(html)) {
-  throw new Error("static/index.html must load scripts from static/js only");
+if (/<script>|\son\w+=/.test(html)) problems.push("static/index.html contains inline code, which the CSP blocks");
+
+for (const [file, source] of sources) {
+  try {
+    execFileSync(process.execPath, ["--input-type=module", "--check"], { input: source, stdio: "pipe" });
+  } catch (error) {
+    problems.push(`${file}: ${error.stderr}`);
+  }
+  for (const [, names, target] of source.matchAll(/(?:import|export) (?:(?:\w+, )?\{([^}]*)\}|\w+) from '([^']+)'/g)) {
+    const imported = target.startsWith("/") ? target.slice(1) : path.join(path.dirname(file), target);
+    if (!fs.existsSync(imported)) problems.push(`${file} imports missing ${imported}`);
+    else if (names && sources.has(imported)) {
+      for (const name of names.split(",").map(item => item.trim()).filter(Boolean)) {
+        const text = sources.get(imported);
+        const listed = [...text.matchAll(/export \{([^}]*)\}/g)].some(match => match[1].split(",").some(item => item.trim() === name));
+        if (!listed && !new RegExp(`export (?:async )?(?:const|function|let) ${name}\\b`).test(text)) problems.push(`${file}: ${imported} does not export ${name}`);
+      }
+    }
+  }
 }
-for (const file of files) {
-  if (!sources.includes(file)) throw new Error(`${file} is not loaded by index.html`);
+
+const ru = (await import(path.resolve(root, "ru.js"))).default;
+const holes = text => [...new Set([...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]))].sort().join();
+for (const [file, source] of sources) {
+  for (const [, text] of source.matchAll(/\btn?\('((?:[^'\\]|\\.)*)'/g)) {
+    if (!(text in ru)) problems.push(`${file}: no Russian text for "${text}"`);
+  }
 }
-// The files are classic scripts sharing one scope: compile them together so a
-// duplicate top-level declaration is reported too.
-new vm.Script(sources.map(file => fs.readFileSync(file, "utf8")).join("\n"), { filename: "static/js" });
-console.log(`Static JavaScript syntax is valid (${sources.length} files)`);
+for (const [english, russian] of Object.entries(ru)) {
+  if (holes(english) !== holes(russian)) problems.push(`placeholders differ in "${english}"`);
+  if (english.includes("|") && russian.split("|").length !== 3) problems.push(`three plural forms needed for "${english}"`);
+}
+if (problems.length) {
+  console.error(problems.join("\n"));
+  process.exit(1);
+}
+console.log(`Browser code is consistent (${files.length} files, ${Object.keys(ru).length} translations)`);

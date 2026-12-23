@@ -1,0 +1,111 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app import journal, metrics, sitecheck
+from app.accesslog import AccessLog, parse_line
+
+HTTP = (
+    'haproxy[1]: 203.0.113.9:51000 [23/Dec/2026:10:00:00.000] web~ shop/web1 '
+    '0/0/1/12/13 200 5120 - - ---- 3/2/0/0/0 0/0 {shop.example.com|Mozilla/5.0} '
+    '"GET /cart?token=secret HTTP/1.1"'
+)
+TCP = 'haproxy[1]: 203.0.113.9:51000 [23/Dec/2026:10:00:00.000] rdp rdp/pc 1/0/900 2048 -- 1/1/0/0/0 0/0'
+
+
+class AccessLogTests(unittest.TestCase):
+    def test_http_line_is_parsed_without_the_query_string(self):
+        entry = parse_line(HTTP)
+        self.assertEqual(entry["host"], "shop.example.com")
+        self.assertEqual((entry["status"], entry["ms"], entry["bytes"]), (200, 13, 5120))
+        self.assertEqual(entry["path"], "/cart")
+        self.assertTrue(entry["tls"])
+        self.assertNotIn("secret", str(entry))
+
+    def test_tcp_and_foreign_lines(self):
+        self.assertEqual(parse_line(TCP)["type"], "tcp")
+        self.assertIsNone(parse_line("Server shop/web1 is DOWN"))
+
+    def test_search_and_summary(self):
+        log = AccessLog()
+        log.feed(HTTP)
+        log.feed(HTTP.replace(" 200 ", " 502 "))
+        self.assertEqual(len(log.search(status="5xx")), 1)
+        self.assertEqual(len(log.search(q="CART")), 2)
+        self.assertEqual(log.search(backend="other"), [])
+        self.assertEqual(log.hosts(), {"shop|shop.example.com": 2})
+        self.assertEqual(log.summary()["errors"], [("502 shop.example.com/cart", 1)])
+        self.assertEqual([entry["id"] for entry in log.since(1)], [2])
+
+
+class JournalFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        for name, value in vars(journal).items():
+            if isinstance(value, Path):
+                patcher = patch.object(journal, name, Path(temporary.name) / value.name)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def row(**values):
+        return {"req": 0, "e4": 0, "e5": 0, "bin": 0, "bout": 0, "ms": 0, "conn": 0, "up": None, **values}
+
+
+class JournalTests(JournalFixture):
+    def test_partly_observed_bucket_keeps_its_rate(self):
+        now = int(time.time()) // 60 * 60
+        for index in range(1, 40):
+            journal.store_minute(now - index * 60, {"shop": self.row(req=60, up=1.0)})
+        result = journal.history("shop", 86400)
+        self.assertGreater(result["step"], 60)
+        rates = {value / (result["step"] / 60) for value in result["req"] if value is not None}
+        self.assertEqual(rates, {60})
+        self.assertIn(None, result["req"])
+
+    def test_old_minutes_are_folded_and_count_for_availability(self):
+        now = int(time.time())
+        start = now // 900 * 900 - 1800
+        for index in range(15):
+            journal.store_minute(start + index * 60, {"shop": self.row(req=2, up=float(index < 12))})
+        journal.compact(now)
+        known = [value for value in journal.availability(3)["shop"] if value is not None]
+        self.assertEqual(known, [0.8])
+
+
+class StateTests(JournalFixture):
+    @staticmethod
+    def server(status, code):
+        return {
+            "kind": "server", "proxy": "shop", "server": "web", "status": status,
+            "check_code": code, "check": "", "address": "",
+        }
+
+    def test_reload_does_not_report_a_dead_server_as_recovered(self):
+        collector = metrics.Collector()
+        with patch.object(metrics.journal, "add_event") as add_event:
+            for status, code in [
+                ("UP", "L4OK"), ("DOWN", "L4CON"),          # it stops
+                ("UP", "INI"), ("UP 1/3", "L4CON"), ("DOWN", "L4CON"),  # reload
+                ("UP", "L4OK"),                              # it returns
+            ]:
+                collector._track_states([self.server(status, code)])
+        self.assertEqual([call.args[0] for call in add_event.call_args_list], ["server_down", "server_up"])
+
+
+class SiteCheckTests(unittest.TestCase):
+    def test_only_working_sites_can_break_and_closed_ones_do_not_count(self):
+        good, bad = {"status": 200}, {"status": 503}
+        result = sitecheck.compare(
+            {"a": good, "b": good, "c": bad, "d": good},
+            {"a": good, "b": bad, "c": bad, "d": bad},
+            closed={"d"},
+        )
+        self.assertEqual([item["site"] for item in result if item["broken"]], ["b"])
+
+
+if __name__ == "__main__":
+    unittest.main()

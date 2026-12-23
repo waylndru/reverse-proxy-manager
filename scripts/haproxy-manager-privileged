@@ -19,6 +19,7 @@ import os
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -220,6 +221,11 @@ FIXED_GLOBAL = {
     "chroot": [["/var/lib/haproxy"]],
 }
 STATS_SOCKET = ["socket", "/run/haproxy/admin.sock", "mode", "660", "level", "admin"]
+MONITOR_SOCKET = [
+    "socket", "/run/haproxy/haproxy-manager.sock", "mode", "660",
+    "group", APP_GROUP, "level", "user",
+]
+OBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfiles"}
 MAP_RE = re.compile(r"\bmap[a-z_]*\(([^,)]+)")
 
@@ -309,7 +315,7 @@ def _check_global(words: list[str]) -> None:
             raise HelperError(f"global '{keyword}' may not be changed")
         return
     if keyword == "stats":
-        if arguments == STATS_SOCKET or arguments[:1] in (["timeout"], ["maxconn"]):
+        if arguments in (STATS_SOCKET, MONITOR_SOCKET) or arguments[:1] in (["timeout"], ["maxconn"]):
             return
         raise HelperError("Only the managed stats socket is allowed in the global section")
     if keyword not in ALLOWED_GLOBAL and not keyword.startswith(ALLOWED_GLOBAL_PREFIXES):
@@ -453,6 +459,25 @@ def control_haproxy(action: str) -> None:
     result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
     require_success(result, f"HAProxy {action}")
     print(f"HAProxy {action} completed")
+
+
+def set_server_state() -> None:
+    """Drain, stop or resume one server until the next reload."""
+    request = read_json()
+    backend, server, state = (request.get(key) for key in ("backend", "server", "state"))
+    for value in (backend, server):
+        if not isinstance(value, str) or not OBJECT_NAME_RE.fullmatch(value):
+            raise HelperError("Invalid server name")
+    if state not in {"ready", "drain", "maint"}:
+        raise HelperError("Invalid server state")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        client.connect(STATS_SOCKET[1])
+        client.sendall(f"set server {backend}/{server} state {state}\n".encode("ascii"))
+        answer = client.recv(4096).decode("utf-8", "replace").strip()
+    if answer:
+        raise HelperError(answer)
+    print(f"{backend}/{server}: {state}")
 
 
 def validate_domain(value: object) -> str:
@@ -926,6 +951,8 @@ def main() -> None:
         check_config()
     elif command in {"start", "stop", "reload", "restart"}:
         control_haproxy(command)
+    elif command == "server-state":
+        set_server_state()
     elif command == "certbot-issue":
         issue_certificate()
     elif command == "certbot-renew":

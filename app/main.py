@@ -5,8 +5,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import acme_server, auth, auth_routes, models, restore
+from . import acme_server, auth, auth_routes, changes, models, notify, restore
+from .accesslog import access_log
 from .database import SessionLocal, get_db, init_db
+from .metrics import collector
 from .routes import (
     backends,
     bulk_delete,
@@ -17,11 +19,14 @@ from .routes import (
     dns_providers,
     frontends,
     imports,
+    observability,
     passthrough,
+    review,
+    services,
     settings,
 )
 
-app = FastAPI(title="HAProxy Manager", version="1.2.5")
+app = FastAPI(title="HAProxy Manager", version="2.0.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
@@ -35,7 +40,10 @@ for module in (
     dns_providers,
     frontends,
     imports,
+    observability,
     passthrough,
+    review,
+    services,
     settings,
 ):
     app.include_router(module.router)
@@ -55,7 +63,7 @@ def _security_headers(response, path: str) -> None:
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; object-src 'none'; base-uri 'none'; "
         "frame-ancestors 'none'; form-action 'self'; "
-        "script-src 'self'; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'"
     )
     if path == "/" or path.startswith("/api/"):
@@ -111,24 +119,18 @@ def startup():
     if os.environ.get("HPM_DISABLE_ACME_SERVER", "").lower() not in {"1", "true", "yes"}:
         threading.Thread(target=acme_server.start_acme_server, daemon=True).start()
     db = next(get_db())
-    defaults = {
-        "global_maxconn": "50000",
-        "timeout_connect": "5s",
-        "timeout_client": "50s",
-        "timeout_server": "50s",
-        "timeout_tunnel": "1h",
-        "stats_enabled": "true",
-        "stats_port": "8404",
-        "stats_user": "admin",
-        "stats_pass": "admin",
-    }
-    for key, value in defaults.items():
+    for key, value in models.DEFAULT_SETTINGS.items():
         existing = db.query(models.GlobalConfig).filter(models.GlobalConfig.key == key).first()
         if not existing:
             db.add(models.GlobalConfig(key=key, value=value))
     db.commit()
     restore.record_live_state_if_unchanged(db)
     db.close()
+    changes.start_guard()
+    if os.environ.get("HPM_DISABLE_COLLECTORS", "").lower() not in {"1", "true", "yes"}:
+        notify.start()
+        access_log.start()
+        collector.start()
 
 
 @app.get("/")

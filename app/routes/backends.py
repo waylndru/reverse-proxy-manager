@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..database import get_db
-from .common import _next_clone_name
+from .common import _next_clone_name, protection_values
 
 router = APIRouter()
 
@@ -25,7 +25,7 @@ def create_backend(data: schemas.BackendCreate, db: Session = Depends(get_db)):
         health_check_uri=data.health_check_uri, ssl_to_backend=data.ssl_to_backend,
         ssl_verify=data.ssl_verify, ssl_server_name=data.ssl_server_name,
         sticky_sessions=data.sticky_sessions, enabled=data.enabled,
-        extra_config=data.extra_config,
+        extra_config=data.extra_config, **protection_values(data, None),
     )
     db.add(be)
     db.flush()
@@ -55,6 +55,8 @@ def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = D
                 "health_check_uri", "ssl_to_backend", "ssl_verify", "ssl_server_name",
                 "sticky_sessions", "enabled", "extra_config"]:
         setattr(be, key, getattr(data, key))
+    for key, value in protection_values(data, be).items():
+        setattr(be, key, value)
 
     db.query(models.Server).filter(models.Server.backend_id == backend_id).delete()
     for srv_data in data.servers:
@@ -100,6 +102,14 @@ def clone_backend(backend_id: int, db: Session = Depends(get_db)):
         sticky_sessions=source.sticky_sessions,
         enabled=False,
         extra_config=source.extra_config,
+        forward_headers=source.forward_headers,
+        security_headers=source.security_headers,
+        compression=source.compression,
+        maintenance=source.maintenance,
+        maintenance_message=source.maintenance_message,
+        rate_limit=source.rate_limit,
+        allow_networks=source.allow_networks,
+        auth_users_json=source.auth_users_json,
     )
     db.add(clone)
     db.flush()

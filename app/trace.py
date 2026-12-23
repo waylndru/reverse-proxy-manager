@@ -1,0 +1,199 @@
+"""Explains what the saved configuration does with a request."""
+
+import ipaddress
+from urllib.parse import urlsplit
+
+from sqlalchemy.orm import Session
+
+from . import certificate_sets, models, sitecheck
+from .metrics import collector
+from .safety import tls_domains_overlap
+
+UNSIMULATED = ("use_backend", "http-request", "tcp-request", "redirect", "default_backend")
+
+
+def frontend_certificates(frontend: models.Frontend) -> list[models.Certificate]:
+    if not frontend.ssl_enabled:
+        return []
+    if frontend.ssl_crt_list:
+        if frontend.certificate_set:
+            links = frontend.certificate_set.certificate_links
+        else:
+            links = frontend.certificate_links
+        return [link.certificate for link in links]
+    return [frontend.ssl_cert] if frontend.ssl_cert else []
+
+
+def covering_certificate(frontend: models.Frontend, host: str) -> models.Certificate | None:
+    for certificate in frontend_certificates(frontend):
+        if any(
+            certificate_sets.dns_name_matches(name, host)
+            for name in certificate_sets.certificate_names(certificate)
+        ):
+            return certificate
+    return None
+
+
+def rule_matches(rule: models.RoutingRule, host: str, path: str, sni: str) -> bool:
+    value = rule.match_value.lower()
+    if rule.match_host and rule.match_host.lower() != host:
+        return False
+    if rule.rule_type == "host":
+        return value == host
+    if rule.rule_type == "sni":
+        return value == sni
+    if rule.rule_type == "path":
+        return value == path.lower()
+    return path.lower().startswith(value)
+
+
+def _source_allowed(backend: models.Backend, source: str) -> bool | None:
+    if not backend.networks or not source:
+        return None
+    address = ipaddress.ip_address(source)
+    return any(address in ipaddress.ip_network(network) for network in backend.networks)
+
+
+def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
+    if "://" not in url:
+        url = f"https://{url}"
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https", "tcp"} or not parts.hostname:
+        raise ValueError("Enter an address such as https://app.example.com/path")
+    if source:
+        ipaddress.ip_address(source)
+    host = parts.hostname.lower()
+    tls = parts.scheme == "https"
+    port = parts.port or (443 if tls else 80)
+    path = parts.path or "/"
+
+    steps: list[dict] = []
+
+    def step(code: str, state: str = "ok", **data) -> None:
+        steps.append({"code": code, "state": state, **data})
+
+    result = {
+        "request": {"scheme": parts.scheme, "host": host, "port": port, "path": path},
+        "steps": steps, "outcome": None, "backend": None, "frontend": None, "live": None,
+    }
+
+    frontend = next((
+        item for item in db.query(models.Frontend).filter_by(enabled=True, bind_port=port)
+    ), None)
+    if not frontend:
+        disabled = db.query(models.Frontend).filter_by(enabled=False, bind_port=port).first()
+        step("no_listener", "fail", port=port, disabled=disabled.name if disabled else None)
+        result["outcome"] = "refused"
+        return result
+    result["frontend"] = {"id": frontend.id, "name": frontend.name}
+    step("listener", name=frontend.name, bind=f"{frontend.bind_address}:{port}", mode=frontend.mode)
+
+    def finish(backend: models.Backend | None) -> None:
+        if backend is None:
+            step("no_route", "fail")
+            result["outcome"] = "503"
+            return
+        result["backend"] = {"id": backend.id, "name": backend.name}
+        if not backend.enabled:
+            step("backend_disabled", "fail", name=backend.name)
+            result["outcome"] = "503"
+            return
+        step("backend", name=backend.name, mode=backend.mode, balance=backend.balance)
+        allowed = _source_allowed(backend, source)
+        if backend.networks:
+            step("networks", {True: "ok", False: "fail", None: "info"}[allowed],
+                 networks=backend.networks, source=source)
+            if allowed is False:
+                result["outcome"] = "403"
+                return
+        if backend.mode == "http":
+            if backend.rate_limit:
+                step("rate_limit", "info", limit=backend.rate_limit)
+            if backend.auth_credentials:
+                step("password", "info", users=[item["username"] for item in backend.auth_credentials])
+            if backend.maintenance:
+                step("maintenance", "fail")
+                result["outcome"] = "503"
+                return
+        states = collector.snapshot["proxies"].get(backend.name, {}).get("servers", {})
+        servers = [server for server in backend.servers if server.enabled]
+        alive = 0
+        for server in servers:
+            up = states.get(server.name, {}).get("up")
+            alive += up is not False
+            step("server", "fail" if up is False else "ok" if up else "info",
+                 name=server.name, address=f"{server.address}:{server.port}",
+                 status=states.get(server.name, {}).get("status", ""))
+        if servers and not alive or not servers and not backend.extra_config:
+            step("no_servers", "fail")
+            result["outcome"] = "503"
+        else:
+            result["outcome"] = "backend"
+
+    routes = db.query(models.PassthroughRoute).filter_by(
+        frontend_id=frontend.id, enabled=True
+    ).all()
+    passthrough = next((
+        route for route in routes for name in route.domains
+        if tls and (name == host or tls_domains_overlap(name, host))
+    ), None)
+    if passthrough:
+        step("passthrough", name=passthrough.name,
+             address=f"{passthrough.target_address}:{passthrough.target_port}")
+        result["outcome"] = "passthrough"
+    elif frontend.ssl_enabled and not tls:
+        step("plain_on_tls", "fail")
+        result["outcome"] = "400"
+    elif frontend.mode == "http" and tls and not frontend.ssl_enabled:
+        step("tls_on_plain", "fail")
+        result["outcome"] = "refused"
+    else:
+        rejected = False
+        if frontend.ssl_enabled:
+            certificate = covering_certificate(frontend, host)
+            if certificate:
+                step("certificate", domain=certificate.domain, id=certificate.id,
+                     expires=certificate.expires_at.isoformat() if certificate.expires_at else None)
+            elif frontend.ssl_strict_sni:
+                step("certificate_rejected", "fail", host=host)
+                result["outcome"] = "refused"
+                rejected = True
+            else:
+                step("certificate_mismatch", "warn", host=host)
+        acme = frontend.mode == "http" and port in (80, 443) and path.startswith(
+            "/.well-known/acme-challenge/"
+        )
+        if rejected:
+            pass
+        elif acme:
+            step("acme")
+            result["outcome"] = "acme"
+        elif frontend.mode == "http" and frontend.http_to_https and not frontend.ssl_enabled:
+            step("redirect", location=f"https://{host}{path}")
+            result["outcome"] = "301"
+        else:
+            hidden = [
+                line for line in (frontend.extra_config or "").splitlines()
+                if line.strip().startswith(UNSIMULATED)
+            ]
+            if hidden:
+                step("extra_config", "warn", lines=hidden[:5])
+            chosen = None
+            for rule in sorted(frontend.routing_rules, key=lambda item: (item.priority, item.id)):
+                matched = rule_matches(rule, host, path, host if tls else "")
+                step("rule", "ok" if matched else "skip", rule_type=rule.rule_type,
+                     value=rule.match_value, host=rule.match_host, backend=rule.backend.name)
+                if matched:
+                    chosen = rule.backend
+                    break
+            if chosen is None and frontend.default_backend:
+                chosen = frontend.default_backend
+                step("default", name=chosen.name)
+            finish(chosen)
+
+    if live and frontend.mode == "http":
+        result["live"] = sitecheck.probe(
+            sitecheck.local_address(frontend.bind_address), port,
+            tls=tls, host=host, path=path, certificate=tls, timeout=5,
+        )
+    return result

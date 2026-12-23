@@ -1,68 +1,228 @@
-const API = '/api';
+// Server access, shared state, translations and number formatting.
+import { useState, useEffect } from '/static/vendor/preact-htm.js';
+import ru from './ru.js';
 
-const state = {
-  backends: [],
-  frontends: [],
-  passthrough: [],
-  certificates: [],
-  certificateSets: [],
-  status: {},
-  settings: {},
-  user: null,
-  currentPage: 'dashboard',
+export const language = document.documentElement.lang;
+
+/** Translate an English source string and fill in {placeholders}. */
+export function t(text, values) {
+  let result = language === 'ru' ? ru[text] ?? text : text;
+  if (values) result = result.replace(/\{(\w+)\}/g, (match, key) => values[key] ?? match);
+  return result;
+}
+
+const plural = new Intl.PluralRules(language);
+/** Pick a form from "one|few|many" (Russian) or "one|other" (English). */
+export function tn(text, count, values) {
+  const forms = t(text).split('|');
+  const rule = plural.select(count);
+  const index = forms.length === 3 ? { one: 0, few: 1 }[rule] ?? 2 : rule === 'one' ? 0 : 1;
+  return forms[index].replace(/\{(\w+)\}/g, (match, key) => ({ n: number(count), ...values })[key] ?? match);
+}
+
+// ---- formatting ----
+const plain = new Intl.NumberFormat(language, { maximumFractionDigits: 0 });
+const precise = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
+export const number = value => (value == null ? '–' : (Math.abs(value) < 10 ? precise : plain).format(value));
+export function bytes(value) {
+  if (value == null) return '–';
+  const units = language === 'ru' ? ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'] : ['B', 'KB', 'MB', 'GB', 'TB'];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) { value /= 1000; index += 1; }
+  return `${number(value)} ${units[index]}`;
+}
+export const speed = value => `${bytes(value)}${t('/s')}`;
+export function milliseconds(value) {
+  if (value == null) return '–';
+  return value < 1000 ? `${number(Math.round(value))} ${t('ms')}` : `${precise.format(value / 1000)} ${t('s')}`;
+}
+export function duration(seconds) {
+  if (seconds == null) return '–';
+  const units = [[86400, t('d')], [3600, t('h')], [60, t('min')], [1, t('s')]];
+  for (let index = 0; index < units.length; index += 1) {
+    const [size, name] = units[index];
+    if (seconds < size && size > 1) continue;
+    const main = `${Math.floor(seconds / size)} ${name}`;
+    const next = units[index + 1];
+    const rest = next && index < 2 ? Math.floor((seconds % size) / next[0]) : 0;
+    return rest ? `${main} ${rest} ${next[1]}` : main;
+  }
+  return `0 ${t('s')}`;
+}
+const toDate = value => (typeof value === 'number' ? new Date(value * 1000)
+  : new Date(/Z|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`));
+export const clock = value => toDate(value).toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+export const dateTime = value => (value ? toDate(value).toLocaleString(language, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–');
+export const dateOnly = value => (value ? toDate(value).toLocaleDateString(language, { day: 'numeric', month: 'long', year: 'numeric' }) : '–');
+export const daysUntil = value => (value ? Math.floor((toDate(value) - Date.now()) / 86400000) : null);
+
+// ---- shared state ----
+const listeners = new Set();
+export const store = {
+  ready: false, user: null, configured: true,
+  frontends: [], backends: [], passthrough: [], certificates: [], certificateSets: [],
+  changes: null, insights: [], live: null, series: [], requests: [], events: [],
+  connected: false, toasts: [], pendingApply: null,
 };
-
-// Utils
-function csrfToken() {
-  const row = document.cookie.split('; ').find(item => item.startsWith('hpm_csrf='));
-  return row ? decodeURIComponent(row.split('=').slice(1).join('=')) : '';
+export function update(values) {
+  Object.assign(store, values);
+  listeners.forEach(listener => listener());
+}
+export function useStore() {
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    const listener = () => redraw(value => value + 1);
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }, []);
+  return store;
 }
 
-async function api(path, opts = {}) {
-  const method = (opts.method || 'GET').toUpperCase();
-  const headers = { 'Content-Type': 'application/json', ...opts.headers };
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const token = csrfToken();
-    if (token) headers['X-CSRF-Token'] = token;
+export function toast(message, kind = 'ok') {
+  const id = Math.random();
+  update({ toasts: [...store.toasts.slice(-2), { id, message, kind }] });
+  setTimeout(() => dismissToast(id), kind === 'bad' ? 9000 : 4000);
+}
+export const dismissToast = id => update({ toasts: store.toasts.filter(item => item.id !== id) });
+
+// ---- API ----
+const cookie = name => document.cookie.split('; ').find(item => item.startsWith(`${name}=`))?.slice(name.length + 1) || '';
+function readableError(detail, status) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(item => {
+      const field = (item.loc || []).filter(part => part !== 'body').join(' ');
+      return `${field ? `${field}: ` : ''}${(item.msg || '').replace(/^Value error, /, '')}`;
+    }).join('; ');
   }
-  const resp = await fetch(API + path, {
-    headers,
-    ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    if (resp.status === 401 && path !== '/auth/login') {
-      showLogin();
-      const error = new Error('Authentication required');
-      error.authentication = true;
-      throw error;
+  return detail?.message || t('The server answered with error {status}', { status });
+}
+export async function api(path, method = 'GET', body) {
+  const options = { method, headers: {} };
+  if (method !== 'GET') options.headers['X-CSRF-Token'] = decodeURIComponent(cookie('hpm_csrf'));
+  if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(`/api${path}`, options);
+  } catch {
+    throw new Error(t('The manager does not answer. Check that its service is running.'));
+  }
+  const data = await response.json().catch(() => null);
+  if (response.ok) return data;
+  if (response.status === 401 && path !== '/auth/login') {
+    disconnect();
+    update({ user: null });
+  }
+  const error = new Error(readableError(data?.detail, response.status));
+  error.status = response.status;
+  error.detail = data?.detail;
+  throw error;
+}
+
+/** Run an action and report its result; returns undefined after a failure. */
+export async function attempt(action, success) {
+  try {
+    const result = await action();
+    if (success) toast(success);
+    return result ?? true;
+  } catch (error) {
+    toast(error.message, 'bad');
+    return undefined;
+  }
+}
+
+export async function refresh() {
+  const [frontends, backends, passthrough, certificates, certificateSets] = await Promise.all([
+    api('/frontends'), api('/backends'), api('/passthrough'), api('/certificates'), api('/certificate-sets'),
+  ]);
+  update({ frontends, backends, passthrough, certificates, certificateSets });
+  await refreshReview();
+}
+export async function refreshReview() {
+  const [changes, insights] = await Promise.all([api('/changes'), api('/insights')]);
+  update({ changes, insights });
+}
+
+// ---- live stream ----
+const averages = new Map();
+/** Smooth two-second samples, so slow traffic does not flicker between zero and one. */
+function smooth(live) {
+  const settle = (key, row) => {
+    for (const field of ['rps', 'cps', 'in', 'out']) {
+      if (row[field] == null) continue;
+      const name = `${key}.${field}`;
+      const value = averages.has(name) ? averages.get(name) * 0.8 + row[field] * 0.2 : row[field];
+      averages.set(name, value);
+      row[field] = value < 0.05 ? 0 : value;
     }
-    const detail = data.detail;
-    const message = typeof detail === 'string'
-      ? detail
-      : (detail?.message || JSON.stringify(detail || data));
-    const error = new Error(message);
-    error.detail = detail;
-    throw error;
+  };
+  for (const [name, proxy] of Object.entries(live.proxies || {})) {
+    if (proxy.frontend) settle(`${name}<`, proxy.frontend);
+    if (proxy.backend) settle(`${name}>`, proxy.backend);
+    for (const [server, row] of Object.entries(proxy.servers)) settle(`${name}/${server}`, row);
   }
-  return data;
+  return live;
+}
+let stream = null;
+let streamRequests = false;
+export function connect(requests = streamRequests) {
+  if (stream && stream.readyState !== EventSource.CLOSED && requests === streamRequests) return;
+  stream?.close();
+  streamRequests = requests;
+  stream = new EventSource(`/api/live/stream?requests=${requests}`);
+  stream.onopen = () => update({ connected: true });
+  stream.onerror = () => update({ connected: false });
+  stream.addEventListener('history', event => update({ series: JSON.parse(event.data) }));
+  stream.addEventListener('live', event => {
+    const live = smooth(JSON.parse(event.data));
+    update({ live, series: [...store.series.slice(-299), { ts: live.ts, ...live.total }] });
+  });
+  stream.addEventListener('requests', event => {
+    update({ requests: [...JSON.parse(event.data).reverse(), ...store.requests].slice(0, 400) });
+  });
+  stream.addEventListener('journal', event => {
+    const item = JSON.parse(event.data);
+    update({ events: [item, ...store.events] });
+    if (item.kind === 'server_down') toast(t('{name} stopped answering', { name: item.subject }), 'bad');
+    if (item.kind === 'server_up') toast(t('{name} answers again', { name: item.subject }));
+    refreshReview().catch(() => {});
+  });
+}
+export function disconnect() {
+  stream?.close();
+  stream = null;
 }
 
-function toast(msg, type = 'success') {
-  const el = document.createElement('div');
-  el.className = `toast toast-${type}`;
-  el.textContent = msg;
-  document.getElementById('toasts').appendChild(el);
-  setTimeout(() => el.remove(), 4000);
-}
+// ---- configuration helpers ----
+export const find = (list, id) => list.find(item => item.id === Number(id));
+export const byPriority = rules => [...rules].sort((a, b) => a.priority - b.priority || a.id - b.id);
+export const ruleLabel = rule => (rule.rule_type.startsWith('path') ? `${rule.match_host || ''}${rule.match_value}` : rule.match_value);
 
-function escapeHtml(str) {
-  return String(str ?? '').replace(/[&<>"']/g, char => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[char]);
+/** Condition of a service: down, partial, maintenance, up, unknown or off. */
+export function serviceState(backend, live = store.live) {
+  if (!backend.enabled) return 'off';
+  if (backend.maintenance) return 'maintenance';
+  const states = Object.values(live?.proxies[backend.name]?.servers || {}).map(server => server.up);
+  if (!states.length || states.every(up => up === null)) return 'unknown';
+  if (states.every(up => up === false)) return 'down';
+  return states.includes(false) ? 'partial' : 'up';
+}
+export const lampOf = { up: 'ok', down: 'bad', partial: 'warn', maintenance: 'warn', unknown: 'idle', off: 'idle' };
+export const stateName = state => ({
+  up: t('Running'), down: t('Not answering'), partial: t('Partly down'),
+  maintenance: t('Maintenance'), unknown: t('Not checked'), off: t('Switched off'),
+})[state];
+
+export function addressesOf(backend) {
+  const result = [];
+  for (const frontend of store.frontends) {
+    for (const rule of byPriority(frontend.routing_rules)) {
+      if (rule.backend_id === backend.id) result.push({ frontend, rule });
+    }
+    if (frontend.default_backend_id === backend.id) result.push({ frontend, rule: null });
+  }
+  return result;
 }
