@@ -262,6 +262,19 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        7,
+        (
+            "ALTER TABLE backends ADD COLUMN title VARCHAR(80) NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN sso BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN sso_users TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN sso_open_paths TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN status_page BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN totp_secret VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
+        ),
+    ),
 )
 
 

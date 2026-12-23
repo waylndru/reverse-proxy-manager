@@ -70,6 +70,7 @@ def parse_csv(text: str) -> list[dict]:
         rows.append({
             "proxy": name, "server": server, "kind": kind,
             "status": row.get("status") or "",
+            "refused": _number(row.get("dcon")) + _number(row.get("dses")),
             "mode": row.get("mode") or "",
             "sessions": _number(row.get("scur")),
             "queue": _number(row.get("qcur")),
@@ -113,6 +114,8 @@ class Collector:
         self._minute = 0
         self._bucket: dict[str, dict] = {}
         self._wake = threading.Event()
+
+    turned_away = 0
 
     def start(self) -> None:
         threading.Thread(target=self._loop, name="metrics", daemon=True).start()
@@ -207,6 +210,7 @@ class Collector:
             "out": sum(item["frontend"]["out"] for item in outer),
             "sessions": sum(item["frontend"]["sessions"] for item in outer),
         }
+        self.turned_away = sum(row.get("refused", 0) for row in rows if row["kind"] == "frontend")
         self._track_states(rows)
         self._accumulate(now, rows, deltas)
         self._previous, self._previous_at = current, now

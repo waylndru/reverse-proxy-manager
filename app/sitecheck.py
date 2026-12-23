@@ -1,6 +1,7 @@
 """Requests to published sites through the local HAProxy."""
 
 import http.client
+import secrets
 import socket
 import ssl
 import subprocess
@@ -12,6 +13,8 @@ from sqlalchemy.orm import Session
 from . import models
 
 TIMEOUT = 3.0
+# Random, so a visitor cannot pass for one of our own checks in the log.
+USER_AGENT = f"haproxy-manager-check/{secrets.token_hex(8)}"
 
 
 def _tls_context() -> ssl.SSLContext:
@@ -78,7 +81,7 @@ def probe(
                 result["certificate"] = describe_certificate(der) if der else None
         client = http.client.HTTPConnection(host, port, timeout=timeout)
         client.sock = connection
-        client.request(method, path, headers={"Host": host, "User-Agent": "haproxy-manager-check"})
+        client.request(method, path, headers={"Host": host, "User-Agent": USER_AGENT})
         response = client.getresponse()
         result.update(
             status=response.status,
@@ -97,22 +100,34 @@ def probe(
 def targets(db: Session) -> list[dict]:
     """Every published host name together with the listener serving it."""
     found: dict[tuple[str, int], dict] = {}
+    settings = {row.key: row.value for row in db.query(models.GlobalConfig)}
+    own = [settings.get(key) for key in ("portal_host", "status_host") if settings.get(key)]
     frontends = db.query(models.Frontend).filter(models.Frontend.enabled.is_(True)).all()
     for frontend in frontends:
         if frontend.mode != "http":
             continue
         names = [
-            rule.match_value for rule in frontend.routing_rules if rule.rule_type == "host"
-        ] + [rule.match_host for rule in frontend.routing_rules if rule.match_host]
+            (rule.match_value, rule.backend.name, rule.backend_id)
+            for rule in frontend.routing_rules if rule.rule_type == "host"
+        ] + [
+            (rule.match_host, rule.backend.name, rule.backend_id)
+            for rule in frontend.routing_rules if rule.match_host
+        ]
         for route in db.query(models.PassthroughRoute).filter_by(
             frontend_id=frontend.id, enabled=True
         ):
-            names.extend(name for name in route.domains if not name.startswith("*."))
-        for name in names:
+            names.extend(
+                (name, f"hpm_pt_tls_{route.id}", None)
+                for name in route.domains if not name.startswith("*.")
+            )
+        if frontend.ssl_enabled:
+            names.extend((name, "hpm_portal", None) for name in own)
+        for name, backend, backend_id in names:
             found.setdefault((name.lower(), frontend.bind_port), {
                 "host": name.lower(), "port": frontend.bind_port,
                 "address": local_address(frontend.bind_address),
                 "tls": bool(frontend.ssl_enabled),
+                "backend": backend, "backend_id": backend_id,
             })
     return list(found.values())
 

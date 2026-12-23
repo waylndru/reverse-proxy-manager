@@ -179,5 +179,11 @@ class SchemaValidationTests(unittest.TestCase):
         self.assertEqual(schemas._extra_config("# note\noption forwardfor"), "# note\noption forwardfor")
 
 
+class RoundTripTests(unittest.TestCase):
+    def test_everything_that_can_be_saved_is_also_returned(self):
+        for saved, returned in ((schemas.BackendCreate, schemas.BackendOut), (schemas.FrontendCreate, schemas.FrontendOut)):
+            self.assertEqual(set(saved.model_fields) - set(returned.model_fields), set())
+
+
 if __name__ == "__main__":
     unittest.main()

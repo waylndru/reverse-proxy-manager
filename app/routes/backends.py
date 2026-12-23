@@ -110,6 +110,11 @@ def clone_backend(backend_id: int, db: Session = Depends(get_db)):
         rate_limit=source.rate_limit,
         allow_networks=source.allow_networks,
         auth_users_json=source.auth_users_json,
+        title=source.title,
+        sso=source.sso,
+        sso_users=source.sso_users,
+        sso_open_paths=source.sso_open_paths,
+        status_page=source.status_page,
     )
     db.add(clone)
     db.flush()

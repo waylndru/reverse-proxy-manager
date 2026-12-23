@@ -4,9 +4,10 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import models, trace
+from . import models, protection, runtime, trace
 from .metrics import collector
 from .accesslog import access_log
+from .watch import site_watch
 
 ORDER = {"critical": 0, "warning": 1, "info": 2}
 
@@ -79,6 +80,14 @@ def collect(db: Session) -> list[dict]:
         elif down:
             add("server_down", "warning", "services", backend.id, service=backend.name,
                 servers=", ".join(down))
+        trouble = site_watch.trouble.get(backend.name)
+        if trouble and not (down and len(down) == len(states)):
+            if trouble["kind"] == "slow":
+                add("service_slow", "warning", "services", backend.id, service=backend.name,
+                    ms=trouble["ms"], usual=trouble["usual"])
+            else:
+                add("service_failing", "critical", "services", backend.id, service=backend.name,
+                    status=trouble["status"], error=trouble.get("error") or "")
         if not backend.enabled:
             continue
         if backend.id not in used:
@@ -91,6 +100,20 @@ def collect(db: Session) -> list[dict]:
             add("no_servers", "warning", "services", backend.id, service=backend.name)
         if servers and not any(server.check for server in servers):
             add("no_health_check", "info", "services", backend.id, service=backend.name)
+
+    portal = protection.portal_settings(settings)
+    if portal and not any(
+        frontend.enabled and frontend.mode == "http" and frontend.ssl_enabled for frontend in frontends
+    ):
+        add("portal_without_entry", "warning", "entries", host=portal.hosts[0])
+    for frontend in frontends:
+        if portal and frontend.enabled and frontend.mode == "http" and frontend.ssl_enabled:
+            for name in portal.hosts:
+                if not trace.covering_certificate(frontend, name):
+                    add("host_without_certificate", "warning", "certificates", frontend.id,
+                        host=name, frontend=frontend.name)
+    if runtime.enforced is False and snapshot.get("ok"):
+        add("blocking_inactive", "info", "changes")
 
     certificates = db.query(models.Certificate).all()
     in_use = {

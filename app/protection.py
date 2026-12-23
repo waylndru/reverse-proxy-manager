@@ -2,8 +2,18 @@
 
 import html
 import subprocess
+from dataclasses import dataclass
 
-from . import models
+from . import models, passes
+
+# Runtime tables: filled over the admin socket, so nothing has to be reloaded.
+BLOCKED_TABLE = "hpm_blocked"
+REVOKED_TABLE = "hpm_revoked"
+PORTAL_BACKEND = "hpm_portal"
+PORTAL_ADDRESS = ("127.0.0.1", 8405)
+_IS_BLOCKED = f"{{ src,ipmask(32,64),in_table({BLOCKED_TABLE}) }}"
+BLOCKED_CONNECTION = f"tcp-request connection reject if {_IS_BLOCKED}"
+BLOCKED_REQUEST = f"http-request reject if {_IS_BLOCKED}"
 
 COMPRESSED_TYPES = (
     "text/html text/plain text/css text/javascript application/javascript "
@@ -16,6 +26,99 @@ MAINTENANCE_PAGE = (
     "p{{max-width:32em;padding:2em;border-left:6px solid #2446c4}}</style><p>{message}</p>"
 )
 DEFAULT_MESSAGE = "Maintenance in progress. Please come back in a few minutes."
+
+
+@dataclass(frozen=True)
+class Portal:
+    """Where people sign in, for which domain, and the public status address."""
+
+    host: str
+    domain: str
+    status_host: str
+
+    @property
+    def hosts(self) -> list[str]:
+        return [name for name in (self.host, self.status_host) if name]
+
+
+def portal_settings(values: dict) -> Portal | None:
+    portal = Portal(
+        values.get("portal_host", ""), values.get("portal_domain", ""), values.get("status_host", "")
+    )
+    return portal if portal.hosts else None
+
+
+def shared_lines(portal: Portal | None) -> list[str]:
+    lines = [
+        f"backend {BLOCKED_TABLE}",
+        "    stick-table type ipv6 size 100k expire 24d store gpc0",
+        "",
+    ]
+    if portal and portal.host:
+        lines += [
+            f"backend {REVOKED_TABLE}",
+            "    stick-table type string len 40 size 100k expire 24d store gpc0",
+            "",
+        ]
+    if portal:
+        host, port = PORTAL_ADDRESS
+        lines += [
+            f"backend {PORTAL_BACKEND}",
+            "    mode http",
+            "    http-request set-header X-Real-IP %[src]",
+            f"    server portal {host}:{port}",
+            "",
+        ]
+    return lines
+
+
+def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
+    """Check the signed pass inside HAProxy; the manager is not asked per request."""
+    cookie, key = passes.COOKIE, passes.public_key_path()
+    lines = [
+        f"    http-request set-var(txn.hpm_pass) req.cook({cookie})",
+        "    http-request set-var(txn.hpm_ok) bool(true) "
+        f"if {{ var(txn.hpm_pass),jwt_verify(RS256,{key}) -m int 1 }}",
+        "    http-request set-var(txn.hpm_until) var(txn.hpm_pass),jwt_payload_query('$.exp','int')",
+        "    http-request set-var(txn.hpm_session) var(txn.hpm_pass),jwt_payload_query('$.sid')",
+        "    http-request set-var(txn.hpm_user) var(txn.hpm_pass),jwt_payload_query('$.sub')",
+        "    http-request unset-var(txn.hpm_ok) if { date,sub(txn.hpm_until) -m int ge 0 }",
+        f"    http-request unset-var(txn.hpm_ok) if {{ var(txn.hpm_session),in_table({REVOKED_TABLE}) }}",
+    ]
+    signed_in = "{ var(txn.hpm_ok) -m bool }"
+    ask = f"!{signed_in}"
+    if backend.sso_open_paths:
+        # An application may read "/api/../admin" differently, so odd paths stay closed.
+        lines += [
+            f"    acl hpm_open path_beg {backend.sso_open_paths}",
+            r"    acl hpm_odd path_sub -i .. // %2e %2f %5c \\",
+            "    http-request set-var(txn.hpm_open) bool(true) if hpm_open !hpm_odd",
+        ]
+        ask += " !{ var(txn.hpm_open) -m bool }"
+    lines += [
+        f"    http-request redirect code 302 location https://{portal.host}/?to="
+        "https%%3A%%2F%%2F%[req.hdr(host),url_enc]%[pathq,url_enc] "
+        f"if {ask} {{ method GET }} {{ req.hdr(accept) -m sub text/html }}",
+        f"    http-request deny deny_status 401 if {ask}",
+    ]
+    if backend.sso_users:
+        lines.append(
+            f"    http-request deny deny_status 403 if {signed_in} "
+            f"!{{ var(txn.hpm_user) -m str {backend.sso_users} }}"
+        )
+    lines += [
+        "    http-request del-header Remote-User",
+        f"    http-request set-header Remote-User %[var(txn.hpm_user)] if {signed_in}",
+    ]
+    return lines
+
+
+def _hide_pass_lines() -> list[str]:
+    """Applications must never see the pass that opens all the others."""
+    return [
+        f"    http-request replace-header Cookie (^|.*;\\ *){passes.COOKIE}=[^;]*(;\\ *(.*))?$ \\1\\3",
+        "    http-request del-header Cookie if { req.hdr(cookie) -m len 0 }",
+    ]
 
 
 def hash_password(password: str) -> str:
@@ -50,8 +153,8 @@ def _quoted(value: str) -> str:
     return f'"{escaped}"'
 
 
-def rule_lines(backend: models.Backend) -> list[str]:
-    """Order matters: network, request rate, password, maintenance, then headers."""
+def rule_lines(backend: models.Backend, portal: Portal | None = None) -> list[str]:
+    """Order matters: network, rate, sign-in, password, maintenance, then headers."""
     networks = " ".join(backend.networks)
     if backend.mode != "http":
         return [f"    tcp-request content reject unless {{ src {networks} }}"] if networks else []
@@ -66,6 +169,14 @@ def rule_lines(backend: models.Backend) -> list[str]:
             "    http-request deny deny_status 429 "
             f"if {{ sc_http_req_rate(2) gt {backend.rate_limit} }}",
         ]
+    if backend.sso:
+        if not portal or not portal.host:
+            raise ValueError(
+                f"'{backend.name}' asks visitors to sign in, but the sign-in page has no address yet"
+            )
+        lines += _sign_in_lines(backend, portal)
+    if portal and portal.host:
+        lines += _hide_pass_lines()
     if backend.auth_credentials:
         lines += [
             f"    http-request auth realm {backend.name} "

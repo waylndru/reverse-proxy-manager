@@ -1,0 +1,379 @@
+"""Public pages behind HAProxy: signing in to services and the status page.
+
+They run as a separate application on a loopback port, so nothing of the
+manager itself becomes reachable from outside.
+"""
+
+import base64
+import html
+import json
+import secrets
+import threading
+import time
+from datetime import timedelta
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import uvicorn
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from . import auth, journal, models, passes, protection, runtime
+from .database import SessionLocal
+from .watch import site_watch
+
+LIFETIME = timedelta(days=30)
+STATIC = Path(__file__).resolve().parent.parent / "static"
+FILES = {
+    "portal.css": (STATIC / "css" / "portal.css", "text/css"),
+    "onest-latin.woff2": (STATIC / "fonts" / "onest-latin.woff2", "font/woff2"),
+    "onest-cyrillic.woff2": (STATIC / "fonts" / "onest-cyrillic.woff2", "font/woff2"),
+}
+LINES = 12
+TEXT = {
+    "en": {
+        "sign_in": "Sign in", "sign_out": "Sign out", "user": "User name", "password": "Password",
+        "to": "to open {host}", "wrong": "Wrong user name or password.",
+        "locked": "Too many attempts. Try again in {minutes} min.",
+        "hello": "Hello, {name}", "services": "Your services",
+        "nothing": "No service is open to you yet. Ask the owner of this server.",
+        "loop": "The service did not accept your sign-in. Open it again or sign out and back in.",
+        "status": "Service status", "all_good": "Everything works", "some_bad": "Not everything works",
+        "ok": "works", "bad": "does not work", "paused": "closed for maintenance", "unknown": "not checked yet",
+        "days": "{n} days ago", "today": "today", "no_data": "no data",
+        "empty": "No services are shown here yet.", "updated": "Updated at {time}",
+    },
+    "ru": {
+        "sign_in": "Войти", "sign_out": "Выйти", "user": "Имя пользователя", "password": "Пароль",
+        "to": "чтобы открыть {host}", "wrong": "Неверное имя или пароль.",
+        "locked": "Слишком много попыток. Попробуйте через {minutes} мин.",
+        "hello": "Здравствуйте, {name}", "services": "Ваши сервисы",
+        "nothing": "Вам пока не открыт ни один сервис. Обратитесь к владельцу сервера.",
+        "loop": "Сервис не принял ваш вход. Откройте его ещё раз или выйдите и войдите заново.",
+        "status": "Состояние сервисов", "all_good": "Всё работает", "some_bad": "Работает не всё",
+        "ok": "работает", "bad": "не работает", "paused": "закрыт на обслуживание", "unknown": "ещё не проверялся",
+        "days": "{n} дней назад", "today": "сегодня", "no_data": "нет данных",
+        "empty": "Здесь пока нет ни одного сервиса.", "updated": "Обновлено в {time}",
+    },
+}
+
+
+def _texts(request: Request) -> tuple[str, dict]:
+    preferred = request.headers.get("accept-language", "").lower()
+    language = "ru" if preferred.startswith(("ru", "be", "uk", "kk")) else "en"
+    return language, TEXT[language]
+
+
+def _page(language: str, title: str, body: str, status: int = 200, head: str = "") -> HTMLResponse:
+    page = (
+        f'<!doctype html><html lang="{language}"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">'
+        f'<title>{html.escape(title)}</title><link rel="stylesheet" href="/_portal/portal.css">{head}'
+        f"</head><body>{body}</body></html>"
+    )
+    return HTMLResponse(page, status, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; form-action 'self' https:; base-uri 'none'; frame-ancestors 'none'",
+    })
+
+
+def load_portal(db) -> protection.Portal | None:
+    values = {row.key: row.value for row in db.query(models.GlobalConfig)}
+    return protection.portal_settings(values)
+
+
+def _target(portal: protection.Portal, value: str) -> str:
+    """Only addresses inside the protected domain; anything else is dropped."""
+    try:
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower()
+        _ = parts.port
+    except ValueError:
+        return ""
+    inside = host == portal.domain or host.endswith(f".{portal.domain}")
+    odd = any(ord(char) <= 32 or char in "\\\"<>" for char in value) or "@" in parts.netloc
+    return value if parts.scheme == "https" and inside and not odd and host != portal.host else ""
+
+
+def _session(db, cookie: str | None) -> models.PortalSession | None:
+    """The random session id inside the pass is what proves the session here."""
+    try:
+        claims = (cookie or "").split(".")[1]
+        session_id = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sid"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    row = db.get(models.PortalSession, session_id) if isinstance(session_id, str) else None
+    if row is None or row.expires_at <= auth.utcnow() or not row.user.is_active:
+        return None
+    return row
+
+
+def allowed_services(db, user: models.PortalUser) -> list[dict]:
+    colours = line_numbers(db)
+    services = []
+    for backend in db.query(models.Backend).filter_by(enabled=True, sso=True, mode="http"):
+        if backend.sso_users and user.username not in backend.sso_users.split():
+            continue
+        rule = db.query(models.RoutingRule).join(models.Frontend).filter(
+            models.RoutingRule.backend_id == backend.id, models.Frontend.enabled.is_(True),
+            models.Frontend.ssl_enabled.is_(True),
+        ).order_by(models.RoutingRule.priority).first()
+        if not rule:
+            continue
+        path = "" if rule.rule_type == "host" else rule.match_value
+        host = rule.match_value if rule.rule_type == "host" else rule.match_host
+        if host:
+            port = "" if rule.frontend.bind_port == 443 else f":{rule.frontend.bind_port}"
+            services.append({
+                "name": backend.title or backend.name, "host": f"{host}{path}",
+                "url": f"https://{host}{port}{path or '/'}", "line": colours.get(backend.id, 0),
+                "open": not backend.maintenance,
+            })
+    return sorted(services, key=lambda item: item["name"].lower())
+
+
+def line_numbers(db) -> dict[int, int]:
+    """The same colour for a service here and on the map of the manager."""
+    taken: dict[int, int] = {}
+    used: set[int] = set()
+    for (backend_id,) in db.query(models.Backend.id).order_by(models.Backend.id):
+        number = backend_id % LINES
+        if len(used) < LINES:
+            while number in used:
+                number = (number + 1) % LINES
+            used.add(number)
+        taken[backend_id] = number
+    return taken
+
+
+def _client(request: Request) -> str:
+    return request.headers.get("x-real-ip", "")[:64]
+
+
+def _login_page(request: Request, portal, target: str, error: str = "", username: str = "", status: int = 200):
+    language, text = _texts(request)
+    host = urlsplit(target).hostname if target else ""
+    note = f"<p>{html.escape(text['to'].format(host=host))}</p>" if host else ""
+    problem = f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    return _page(language, text["sign_in"], (
+        f'<main class="gate"><form method="post" action="/login"><h1>{text["sign_in"]}</h1>{note}'
+        f'<input type="hidden" name="to" value="{html.escape(target)}">'
+        f'<label>{text["user"]}<input name="username" autocomplete="username" autocapitalize="none" '
+        f'value="{html.escape(username)}" required {"" if username else "autofocus"}></label>'
+        f'<label>{text["password"]}<input name="password" type="password" autocomplete="current-password" '
+        f'required {"autofocus" if username else ""}></label>'
+        f'{problem}<button>{text["sign_in"]}</button></form></main>'
+    ), status)
+
+
+def _send_pass(response: Response, portal: protection.Portal, session: models.PortalSession) -> None:
+    seconds = int((session.expires_at - auth.utcnow()).total_seconds())
+    response.set_cookie(
+        passes.COOKIE, passes.issue(session.user.username, session.id, seconds), max_age=seconds,
+        domain=portal.domain, secure=True, httponly=True, samesite="lax", path="/",
+    )
+
+
+def _home(request: Request) -> Response:
+    language, text = _texts(request)
+    with SessionLocal() as db:
+        portal = load_portal(db)
+        host = request.headers.get("host", "").partition(":")[0].lower()
+        if portal and host == portal.status_host:
+            return _status_page(db, language, text)
+        if not portal or host != portal.host:
+            return PlainTextResponse("Not found", 404)
+        target = _target(portal, request.query_params.get("to", ""))
+        session = _session(db, request.cookies.get(passes.COOKIE))
+        if session is None:
+            return _login_page(request, portal, target)
+        tries = int(request.cookies.get("hpm_tries", "0")) if request.cookies.get("hpm_tries", "0").isdigit() else 0
+        if target and tries < 2:
+            response = RedirectResponse(target, 303)
+            _send_pass(response, portal, session)
+            response.set_cookie("hpm_tries", str(tries + 1), max_age=20, secure=True, httponly=True, samesite="lax")
+            return response
+        services = allowed_services(db, session.user)
+        rows = "".join(
+            f'<li style="--line: var(--line-{item["line"]})"><a href="{html.escape(item["url"])}">'
+            f'<b>{html.escape(item["name"])}</b><span>{html.escape(item["host"])}</span></a></li>'
+            for item in services
+        )
+        problem = f'<p class="error">{text["loop"]}</p>' if target else ""
+        listing = f'<ul class="stops">{rows}</ul>' if rows else f'<p>{text["nothing"]}</p>'
+        return _page(language, text["services"], (
+            f'<main class="home"><header><h1>{html.escape(text["hello"].format(name=session.user.display_name))}</h1>'
+            f'<form method="post" action="/logout"><button class="quiet">{text["sign_out"]}</button></form></header>'
+            f"{problem}{listing}</main>"
+        ))
+
+
+def _same_origin(request: Request, portal: protection.Portal) -> bool:
+    origin = request.headers.get("origin")
+    return origin is None or urlsplit(origin).hostname == portal.host
+
+
+def _login(request: Request, form: dict[str, str]) -> Response:
+    _language, text = _texts(request)
+    with SessionLocal() as db:
+        portal = load_portal(db)
+        host = request.headers.get("host", "").partition(":")[0].lower()
+        if not portal or host != portal.host or not _same_origin(request, portal):
+            return PlainTextResponse("Forbidden", 403)
+        target = _target(portal, form.get("to", ""))
+        username, address = form.get("username", "").strip().lower()[:64], _client(request)
+        agent = request.headers.get("user-agent", "")
+        user = auth.authenticate_portal_user(db, username, form.get("password", "")[:128], address, agent)
+        if user is None:
+            until = auth.active_lock_until(db, address, "portal ")
+            if until:
+                minutes = max(1, int((until - auth.utcnow()).total_seconds() + 59) // 60)
+                return _login_page(request, portal, target, text["locked"].format(minutes=minutes), username, 429)
+            return _login_page(request, portal, target, text["wrong"], username, 401)
+        now = auth.utcnow()
+        session = models.PortalSession(
+            id=secrets.token_urlsafe(24), user=user, created_at=now, expires_at=now + LIFETIME,
+            ip_address=address, user_agent=agent[:512],
+        )
+        db.add(session)
+        db.commit()
+        response = RedirectResponse(target or "/", 303)
+        _send_pass(response, portal, session)
+        response.delete_cookie("hpm_tries")
+        return response
+
+
+def end_sessions(db, sessions: list[models.PortalSession]) -> int:
+    """Forget sessions and make HAProxy refuse their passes at once."""
+    identifiers = [session.id for session in sessions]
+    for session in sessions:
+        db.merge(models.RevokedPortalSession(id=session.id, expires_at=session.expires_at))
+        db.delete(session)
+    db.commit()
+    if identifiers:
+        runtime.update(protection.REVOKED_TABLE, add=identifiers)
+    return len(identifiers)
+
+
+def _logout(request: Request) -> Response:
+    with SessionLocal() as db:
+        portal = load_portal(db)
+        if not portal or not _same_origin(request, portal):
+            return PlainTextResponse("Forbidden", 403)
+        session = _session(db, request.cookies.get(passes.COOKIE))
+        if session:
+            end_sessions(db, [session])
+        response = RedirectResponse("/", 303)
+        response.delete_cookie(passes.COOKIE, domain=portal.domain, path="/")
+        return response
+
+
+_status_cache: dict = {"until": 0.0, "rows": []}
+
+
+def status_rows(db) -> list[dict]:
+    if _status_cache["until"] > time.time():
+        return _status_cache["rows"]
+    days = journal.availability(60)
+    colours = line_numbers(db)
+    rows = []
+    for backend in db.query(models.Backend).filter_by(enabled=True, status_page=True):
+        sites = [site for site in site_watch.sites.values() if site["backend"] == backend.name]
+        if backend.maintenance:
+            state = "paused"
+        elif not sites:
+            state = "unknown"
+        else:
+            state = "ok" if all(site["failures"] < 2 for site in sites) else "bad"
+        history = next((days[f"site:{site['host']}"] for site in sites if f"site:{site['host']}" in days), [None] * 60)
+        rows.append({
+            "name": backend.title or backend.name, "state": state, "days": history,
+            "line": colours.get(backend.id, 0),
+        })
+    rows.sort(key=lambda item: item["name"].lower())
+    _status_cache.update(until=time.time() + 20, rows=rows)
+    return rows
+
+
+def _status_page(db, language: str, text: dict) -> Response:
+    rows = status_rows(db)
+    bad = any(row["state"] == "bad" for row in rows)
+    items = ""
+    for row in rows:
+        known = [value for value in row["days"] if value is not None]
+        share = f"{sum(known) / len(known) * 100:.2f}".rstrip("0").rstrip(".") + "%" if known else "–"
+        bars = "".join(
+            f'<i class="{"none" if value is None else "ok" if value >= 0.995 else "warn" if value >= 0.95 else "bad"}"'
+            f' title="{text["no_data"] if value is None else f"{value * 100:.1f}%"}"></i>'
+            for value in row["days"]
+        )
+        items += (
+            f'<li class="{row["state"]}"><h2>{html.escape(row["name"])}</h2><strong>{text[row["state"]]}</strong>'
+            f'<div class="bars">{bars}</div><small><span>{text["days"].format(n=len(row["days"]))}</span>'
+            f'<span>{share}</span><span>{text["today"]}</span></small></li>'
+        )
+    title = text["some_bad" if bad else "all_good"] if rows else text["status"]
+    body = f'<ul class="states">{items}</ul>' if rows else f'<p>{text["empty"]}</p>'
+    stamp = time.strftime("%H:%M")
+    return _page(language, text["status"], (
+        f'<main class="status {"bad" if bad else "ok"}"><h1>{title}</h1>{body}'
+        f'<footer>{text["updated"].format(time=stamp)}</footer></main>'
+    ), head='<meta http-equiv="refresh" content="60">')
+
+
+async def home(request: Request) -> Response:
+    return await run_in_threadpool(_home, request)
+
+
+async def login(request: Request) -> Response:
+    if request.headers.get("content-type", "").partition(";")[0] != "application/x-www-form-urlencoded":
+        return PlainTextResponse("Unsupported", 415)
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > 10_000:
+            return PlainTextResponse("Too large", 413)
+    form = {key: values[0] for key, values in parse_qs(body.decode("utf-8", "replace")).items()}
+    return await run_in_threadpool(_login, request, form)
+
+
+async def login_again(_request: Request) -> Response:
+    return RedirectResponse("/", 303)
+
+
+async def logout(request: Request) -> Response:
+    return await run_in_threadpool(_logout, request)
+
+
+async def asset(request: Request) -> Response:
+    found = FILES.get(request.path_params["name"])
+    if not found:
+        return PlainTextResponse("Not found", 404)
+    return FileResponse(found[0], media_type=found[1], headers={"Cache-Control": "max-age=3600"})
+
+
+app = Starlette(routes=[
+    Route("/", home), Route("/login", login, methods=["POST"]), Route("/login", login_again),
+    Route("/logout", logout, methods=["POST"]), Route("/_portal/{name}", asset),
+])
+
+
+def start() -> None:
+    host, port = protection.PORTAL_ADDRESS
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=host, port=port, log_level="warning", proxy_headers=False, server_header=False,
+    ))
+
+    def run() -> None:
+        try:
+            server.run()
+        except SystemExit:
+            print(f"The sign-in page could not listen on {host}:{port}", flush=True)
+
+    threading.Thread(target=run, name="portal", daemon=True).start()

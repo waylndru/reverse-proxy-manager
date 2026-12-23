@@ -89,6 +89,11 @@ class Backend(Base):
     rate_limit = Column(Integer, nullable=False, default=0, server_default="0")
     allow_networks = Column(Text, nullable=False, default="", server_default="")
     auth_users_json = Column("auth_users", Text, nullable=False, default="[]", server_default="[]")
+    title = Column(String(80), nullable=False, default="", server_default="")
+    sso = Column(Boolean, nullable=False, default=False, server_default="0")
+    sso_users = Column(Text, nullable=False, default="", server_default="")
+    sso_open_paths = Column(Text, nullable=False, default="", server_default="")
+    status_page = Column(Boolean, nullable=False, default=False, server_default="0")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     @property
@@ -326,6 +331,9 @@ DEFAULT_SETTINGS = {
     "stats_pass": "admin",
     "global_extra": "",
     "defaults_extra": "",
+    "portal_host": "",
+    "portal_domain": "",
+    "status_host": "",
 }
 
 
@@ -352,6 +360,13 @@ class User(Base):
     updated_at = Column(DateTime, nullable=False)
     last_login_at = Column(DateTime, nullable=True)
     password_changed_at = Column(DateTime, nullable=False)
+    totp_secret = Column(String(64), nullable=False, default="", server_default="")
+    totp_last_step = Column(Integer, nullable=False, default=0, server_default="0")
+    recovery_codes = Column(Text, nullable=False, default="[]", server_default="[]")
+
+    @property
+    def second_factor(self) -> bool:
+        return bool(self.totp_secret)
 
     sessions = relationship(
         "UserSession",
@@ -395,6 +410,58 @@ class AppSetting(Base):
 
     key = Column(String(100), primary_key=True)
     value = Column(Text, nullable=False, default="")
+
+
+class BlockedClient(Base):
+    """A client turned away by HAProxy; kept after expiry to lengthen repeats."""
+
+    __tablename__ = "blocked_clients"
+
+    address = Column(String(64), primary_key=True)
+    reason = Column(String(40), nullable=False)
+    detail = Column(Text, nullable=False, default="")
+    automatic = Column(Boolean, nullable=False, default=True)
+    times = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime, nullable=False)
+    until = Column(DateTime, nullable=True)  # empty: until somebody unblocks it
+
+
+class PortalUser(Base):
+    """Somebody who signs in to published services, not to this manager."""
+
+    __tablename__ = "portal_users"
+
+    id = Column(Integer, primary_key=True)
+    username = Column(String(64), unique=True, nullable=False)
+    display_name = Column(String(100), nullable=False)
+    password_hash = Column(String(512), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
+
+    sessions = relationship("PortalSession", back_populates="user", cascade="all, delete-orphan")
+
+
+class PortalSession(Base):
+    __tablename__ = "portal_sessions"
+
+    id = Column(String(40), primary_key=True)
+    user_id = Column(Integer, ForeignKey("portal_users.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    ip_address = Column(String(64), nullable=False, default="")
+    user_agent = Column(String(512), nullable=False, default="")
+
+    user = relationship("PortalUser", back_populates="sessions")
+
+
+class RevokedPortalSession(Base):
+    """Passes that HAProxy must refuse although their signature is still valid."""
+
+    __tablename__ = "revoked_portal_sessions"
+
+    id = Column(String(40), primary_key=True)
+    expires_at = Column(DateTime, nullable=False)
 
 
 class SecurityEvent(Base):

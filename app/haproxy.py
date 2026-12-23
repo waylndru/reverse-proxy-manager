@@ -22,6 +22,8 @@ MONITOR_SOCKET = "/run/haproxy/haproxy-manager.sock"
 ACCESS_LOG_ADDRESS = "127.0.0.1:8403"
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
+# Browsers append the port to the name on every port except 80 and 443.
+HOST_FETCH = "hdr(host),host_only"
 BACKUP_DIR = DATA_DIR / "backups"
 TMP_DIR = DATA_DIR / "tmp"
 SYSTEM_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
@@ -339,6 +341,8 @@ def generate_config(db: Session) -> str:
             acme_routes_by_frontend.setdefault(frontend.id, []).append(route)
 
     needs_acme_backend = False
+    portal = protection.portal_settings(gc)
+    portal_hosts = portal.hosts if portal else []
     termination_backends: list[tuple[models.Frontend, int]] = []
 
     for fe in frontends:
@@ -361,6 +365,7 @@ def generate_config(db: Session) -> str:
             if fe.maxconn:
                 config_lines.append(f"    maxconn {fe.maxconn}")
             config_lines.append("    option tcplog")
+            config_lines.append(f"    {protection.BLOCKED_CONNECTION}")
             config_lines.append("    tcp-request inspect-delay 5s")
             config_lines.append("    tcp-request content accept if { req_ssl_hello_type 1 }")
             for route in sorted(routes, key=lambda item: item.id):
@@ -411,6 +416,8 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    mode {fe.mode}")
         if fe.maxconn:
             config_lines.append(f"    maxconn {fe.maxconn}")
+        if not routes:
+            config_lines.append(f"    {protection.BLOCKED_CONNECTION}")
 
         if fe.mode == "tcp":
             config_lines.append(f"    option tcplog")
@@ -423,6 +430,8 @@ def generate_config(db: Session) -> str:
             # Both appear in the standard HTTP log line as {host|user agent}.
             config_lines.append("    capture request header Host len 100")
             config_lines.append("    capture request header User-Agent len 160")
+            # Also ends connections that were open when the client got blocked.
+            config_lines.append(f"    {protection.BLOCKED_REQUEST}")
             has_acme = fe.bind_port in (80, 443)
             if has_acme:
                 config_lines.append(f"    acl is_acme path_beg /.well-known/acme-challenge/")
@@ -436,12 +445,16 @@ def generate_config(db: Session) -> str:
                     acl_name = f"hpm_pt_acme_host_{route.id}"
                     domains = " ".join(route.domains)
                     config_lines.append(
-                        f"    acl {acl_name} hdr(host) -i {domains}"
+                        f"    acl {acl_name} {HOST_FETCH} -i {domains}"
                     )
                     config_lines.append(
                         f"    use_backend hpm_pt_acme_{route.id} if is_acme {acl_name}"
                     )
                 config_lines.append(f"    use_backend acme_challenge if is_acme")
+            if portal_hosts and fe.ssl_enabled:
+                config_lines.append(
+                    f"    use_backend {protection.PORTAL_BACKEND} if {{ {HOST_FETCH} -i {' '.join(portal_hosts)} }}"
+                )
 
         acl_names = set(re.findall(r"^\s*acl\s+(\S+)", fe.extra_config or "", re.MULTILINE))
         for rule in sorted(fe.routing_rules, key=lambda r: (r.priority, r.id)):
@@ -451,7 +464,7 @@ def generate_config(db: Session) -> str:
 
             prefix, fetch = {
                 "sni": ("sni", "ssl_fc_sni" if fe.ssl_enabled else "req.ssl_sni"),
-                "host": ("host", "hdr(host)"),
+                "host": ("host", HOST_FETCH),
                 "path": ("path", "path"),
                 "path_prefix": ("pathpfx", "path_beg"),
             }[rule.rule_type]
@@ -460,7 +473,7 @@ def generate_config(db: Session) -> str:
             config_lines.append(f"    acl {acl_name} {fetch} -i {rule.match_value}")
             if rule.match_host:
                 host_acl = _unique_acl_name(f"host_{backend.name}", acl_names)
-                config_lines.append(f"    acl {host_acl} hdr(host) -i {rule.match_host}")
+                config_lines.append(f"    acl {host_acl} {HOST_FETCH} -i {rule.match_host}")
                 condition = f"{host_acl} {acl_name}"
             config_lines.append(f"    use_backend {backend.name} if {condition}")
 
@@ -513,7 +526,7 @@ def generate_config(db: Session) -> str:
         if be.sticky_sessions and be.mode == "http":
             config_lines.append(f"    cookie SERVERID insert indirect nocache")
 
-        config_lines.extend(protection.rule_lines(be))
+        config_lines.extend(protection.rule_lines(be, portal))
 
         if be.extra_config:
             for line in be.extra_config.strip().split("\n"):
@@ -542,8 +555,8 @@ def generate_config(db: Session) -> str:
 
         config_lines.append("")
 
+    config_lines.extend(protection.shared_lines(portal))
     if needs_acme_backend:
-        acme_webroot = "/var/www/acme"
         config_lines.append("backend acme_challenge")
         config_lines.append("    mode http")
         config_lines.append(f"    server acme 127.0.0.1:8402")

@@ -174,6 +174,36 @@ def history(proxy: str, seconds: int, points: int = 180) -> dict:
     }
 
 
+def response_times(window: int) -> dict[str, tuple[float, int, list[float]]]:
+    """Current response time, its request count and the quarters of last week."""
+    now = int(time.time())
+    connection = _connect()
+    try:
+        current = connection.execute(
+            "SELECT proxy, sum(ms * req) / sum(req) AS ms, sum(req) AS req FROM minute "
+            "WHERE ts >= ? AND req > 0 GROUP BY proxy", (now - window,),
+        ).fetchall()
+        usual: dict[str, list[float]] = {}
+        for row in connection.execute(
+            "SELECT proxy, ms FROM quarter WHERE ts >= ? AND ts < ? AND req > 0",
+            (now - 7 * 86400, now - 2 * window),
+        ):
+            usual.setdefault(row["proxy"], []).append(row["ms"])
+    finally:
+        connection.close()
+    return {row["proxy"]: (row["ms"], row["req"], usual.get(row["proxy"], [])) for row in current}
+
+
+def count_events(since: float) -> dict[str, int]:
+    connection = _connect()
+    try:
+        return dict(connection.execute(
+            "SELECT kind, count(*) FROM events WHERE ts >= ? GROUP BY kind", (since,)
+        ).fetchall())
+    finally:
+        connection.close()
+
+
 def availability(days: int = 30) -> dict[str, list[float | None]]:
     """Share of time each proxy was available, one value per day, oldest first."""
     today = int(time.time()) // 86400

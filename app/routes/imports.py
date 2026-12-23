@@ -57,7 +57,7 @@ def _imported_settings(db: Session, parsed: dict) -> dict[str, str]:
     candidate = schemas.SettingsUpdate(**{
         key: imported.get(key, current.get(key, default))
         for key, default in models.DEFAULT_SETTINGS.items()
-        if key != "stats_pass" or key in imported
+        if key in schemas.SettingsUpdate.model_fields and (key != "stats_pass" or key in imported)
     })
     return {key: str(getattr(candidate, key)) for key in imported}
 

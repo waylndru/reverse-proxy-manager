@@ -225,6 +225,10 @@ MONITOR_SOCKET = [
     "socket", "/run/haproxy/haproxy-manager.sock", "mode", "660",
     "group", APP_GROUP, "level", "user",
 ]
+RUNTIME_TABLES = {
+    "hpm_blocked": re.compile(r"[0-9a-f:.]{3,45}"),
+    "hpm_revoked": re.compile(r"[A-Za-z0-9_-]{8,40}"),
+}
 OBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfiles"}
 MAP_RE = re.compile(r"\bmap[a-z_]*\(([^,)]+)")
@@ -478,6 +482,36 @@ def set_server_state() -> None:
     if answer:
         raise HelperError(answer)
     print(f"{backend}/{server}: {state}")
+
+
+def update_runtime_table() -> None:
+    """Fill the tables of blocked clients and revoked passes without a reload."""
+    request = read_json()
+    table = request.get("table")
+    pattern = RUNTIME_TABLES.get(table) if isinstance(table, str) else None
+    if pattern is None:
+        raise HelperError("Unknown runtime table")
+    commands = [f"clear table {table}"] if request.get("reset") else []
+    for field, command in (("clear", "clear table {} key {}"), ("set", "set table {} key {} data.gpc0 1")):
+        entries = request.get(field) or []
+        if not isinstance(entries, list) or len(entries) > 100_000:
+            raise HelperError("Invalid list of entries")
+        for entry in entries:
+            if not isinstance(entry, str) or not pattern.fullmatch(entry):
+                raise HelperError("Invalid table entry")
+            commands.append(command.format(table, entry))
+    # HAProxy accepts several commands per connection up to its buffer size.
+    for start in range(0, len(commands), 100):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(STATS_SOCKET[1])
+            client.sendall(("; ".join(commands[start:start + 100]) + "\n").encode("ascii"))
+            answer = b""
+            while chunk := client.recv(4096):
+                answer += chunk
+        if answer.strip():
+            raise HelperError(answer.decode("utf-8", "replace").strip()[:300])
+    print(f"{table}: {len(commands)}")
 
 
 def validate_domain(value: object) -> str:
@@ -953,6 +987,8 @@ def main() -> None:
         control_haproxy(command)
     elif command == "server-state":
         set_server_state()
+    elif command == "runtime-table":
+        update_runtime_table()
     elif command == "certbot-issue":
         issue_certificate()
     elif command == "certbot-renew":

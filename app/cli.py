@@ -129,6 +129,19 @@ def unlock_user(args) -> int:
         return 0
 
 
+def disable_second_factor(args) -> int:
+    with SessionLocal() as db:
+        user = _get_user(db, args.username)
+        if not user:
+            print("User not found.", file=sys.stderr)
+            return 1
+        user.totp_secret, user.recovery_codes = "", "[]"
+        auth.add_security_event(db, "second_factor_disabled_cli", user=user)
+        db.commit()
+        print(f"'{user.username}' signs in with the password alone now.")
+        return 0
+
+
 def list_user_sessions(args) -> int:
     with SessionLocal() as db:
         user = _get_user(db, args.username)
@@ -171,6 +184,22 @@ def revoke_user_sessions(args) -> int:
         db.commit()
         print(f"Sessions revoked: {count}.")
         return 0
+
+
+def restore_copy(_args) -> int:
+    """Reads the copy from standard input: this process cannot open root's files."""
+    from . import offsite
+
+    content = sys.stdin.buffer.read()
+    try:
+        with open("/dev/tty", "w") as terminal:
+            passphrase = getpass.getpass("Passphrase of the copy: ", stream=terminal)
+        written = offsite.restore_files(offsite.unpack(content, passphrase))
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Files restored: {len(written)}. Sign in and apply the configuration.")
+    return 0
 
 
 def _audit_limit(value: str) -> int:
@@ -250,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     groups = parser.add_subparsers(
         dest="group",
         required=True,
-        metavar="{user,sessions,audit}",
+        metavar="{user,sessions,copy,audit}",
     )
 
     user = groups.add_parser(
@@ -311,6 +340,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     unlock.add_argument("username", help="Account username")
     unlock.set_defaults(handler=unlock_user)
+    second_factor = user_actions.add_parser(
+        "disable-second-factor",
+        help="Sign in without one-time codes again, for example after losing the phone",
+    )
+    second_factor.add_argument("username", help="Account username")
+    second_factor.set_defaults(handler=disable_second_factor)
 
     sessions = groups.add_parser(
         "sessions",
@@ -330,6 +365,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     session_revoke.add_argument("username", help="Account username")
     session_revoke.set_defaults(handler=revoke_user_sessions)
+
+    copy = groups.add_parser("copy", help="Bring back an encrypted copy made by the manager")
+    copy_actions = copy.add_subparsers(dest="action", required=True)
+    copy_restore = copy_actions.add_parser(
+        "restore", help="Replace the data of this manager with a copy: copy restore FILE"
+    )
+    copy_restore.set_defaults(handler=restore_copy)
 
     audit = groups.add_parser(
         "audit",
@@ -373,8 +415,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    init_db()
     args = build_parser().parse_args()
+    if args.handler is not restore_copy:
+        init_db()
     return args.handler(args)
 
 

@@ -49,6 +49,7 @@ RULE_FETCHES = {
     "req_ssl_sni": "sni",
     "ssl_fc_sni": "sni",
     "hdr(host)": "host",
+    "hdr(host),host_only": "host",
     "req.hdr(host)": "host",
     "path_beg": "path_prefix",
     "path": "path",

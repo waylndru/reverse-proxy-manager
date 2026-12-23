@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
 
-from . import models
+from . import models, totp
 
 
 SESSION_COOKIE = "hpm_session"
@@ -37,6 +37,10 @@ _DUMMY_HASH = PASSWORD_HASHER.hash("NotARealPassword-4!eQv7")
 
 class PasswordPolicyError(ValueError):
     pass
+
+
+class SecondFactorRequired(Exception):
+    """The password was right; ``args`` is non-empty when the code was wrong."""
 
 
 def utcnow() -> datetime:
@@ -147,20 +151,20 @@ def client_key(ip_address: str) -> str:
     return str(address)
 
 
-def active_lock_until(db: Session, ip_address: str) -> datetime | None:
-    throttle = db.get(models.LoginThrottle, client_key(ip_address))
+def active_lock_until(db: Session, ip_address: str, scope: str = "") -> datetime | None:
+    throttle = db.get(models.LoginThrottle, scope + client_key(ip_address))
     if throttle and throttle.locked_until and throttle.locked_until > utcnow():
         return throttle.locked_until
     return None
 
 
-def _record_failure(db: Session, ip_address: str) -> tuple[int, int]:
+def _record_failure(db: Session, ip_address: str, scope: str = "") -> tuple[int, int]:
     """Count a failed attempt; returns the attempt number and lock minutes."""
     now = utcnow()
     db.query(models.LoginThrottle).filter(
         models.LoginThrottle.updated_at < now - THROTTLE_RESET_AFTER
     ).delete(synchronize_session="fetch")
-    key = client_key(ip_address)
+    key = scope + client_key(ip_address)
     throttle = db.get(models.LoginThrottle, key)
     if throttle is None:
         throttle = models.LoginThrottle(client=key, failures=0)
@@ -179,8 +183,9 @@ def authenticate_password(
     password: str,
     ip_address: str = "",
     user_agent: str = "",
+    code: str = "",
 ) -> models.User | None:
-    """Check credentials.
+    """Check credentials, including the one-time code of accounts that use one.
 
     Failures are counted per client address, not per account: otherwise anyone
     able to reach the login form could keep the owner locked out.
@@ -213,6 +218,18 @@ def authenticate_password(
             db.commit()
             return None
 
+        if user.totp_secret:
+            if not code:
+                raise SecondFactorRequired
+            if totp.verify(user, code) is None:
+                attempt, locked_minutes = _record_failure(db, ip_address)
+                add_security_event(
+                    db, "second_factor_failed", user=user, ip_address=ip_address,
+                    user_agent=user_agent, details={"attempt": attempt, "locked_minutes": locked_minutes},
+                )
+                db.commit()
+                raise SecondFactorRequired(True)
+
         now = utcnow()
         throttle = db.get(models.LoginThrottle, client_key(ip_address))
         if throttle:
@@ -228,6 +245,36 @@ def authenticate_password(
         )
         db.commit()
         db.refresh(user)
+        return user
+
+
+def authenticate_portal_user(
+    db: Session, username: str, password: str, ip_address: str, user_agent: str
+) -> models.PortalUser | None:
+    """Sign-in to published services, throttled apart from the manager."""
+    scope = "portal "
+    with _LOGIN_LOCK:
+        if active_lock_until(db, ip_address, scope):
+            return None
+        user = db.query(models.PortalUser).filter_by(username=username).first()
+        usable = user is not None and user.is_active
+        verified = verify_password(password, user.password_hash if usable else _DUMMY_HASH)
+        if not (usable and verified):
+            attempt, locked_minutes = _record_failure(db, ip_address, scope)
+            add_security_event(
+                db, "portal_login_failed", username=username, ip_address=ip_address,
+                user_agent=user_agent, details={"attempt": attempt, "locked_minutes": locked_minutes},
+            )
+            db.commit()
+            return None
+        throttle = db.get(models.LoginThrottle, scope + client_key(ip_address))
+        if throttle:
+            db.delete(throttle)
+        user.last_login_at = utcnow()
+        add_security_event(
+            db, "portal_login", username=username, ip_address=ip_address, user_agent=user_agent
+        )
+        db.commit()
         return user
 
 

@@ -1,6 +1,7 @@
 """Outgoing notifications about journal events (Telegram and webhook)."""
 
 import json
+import os
 import queue
 import threading
 import urllib.error
@@ -9,10 +10,11 @@ import urllib.request
 from . import journal, models
 from .database import SessionLocal
 
-KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "notify_language")
+KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "notify_language",
+        "bot_enabled", "notify_weekly")
 EVENTS = {
     "server_down", "server_up", "haproxy_down", "haproxy_up",
-    "certificate_expiring", "rolled_back",
+    "certificate_expiring", "rolled_back", "site_down", "site_up", "copy_failed", "applied",
 }
 TEXT = {
     "en": {
@@ -22,6 +24,11 @@ TEXT = {
         "haproxy_up": "🟢 HAProxy responds again.",
         "certificate_expiring": "🟡 The certificate for {subject} expires in {days} days.",
         "rolled_back": "🟡 The new HAProxy configuration was rolled back: {reason}.",
+        "site_down": "🔴 {subject} answers with an error: {status} {error}",
+        "site_up": "🟢 {subject} works again.",
+        "copy_failed": "🟡 The nightly copy failed: {error}.",
+        "applied": "A new configuration is running. Keep it? Otherwise the previous one comes back in {confirm_seconds} s.",
+        "weekly": "{text}",
         "test": "HAProxy Manager can reach this chat.",
     },
     "ru": {
@@ -31,9 +38,15 @@ TEXT = {
         "haproxy_up": "🟢 HAProxy снова отвечает.",
         "certificate_expiring": "🟡 Сертификат {subject} истекает через {days} дн.",
         "rolled_back": "🟡 Новая конфигурация HAProxy отменена: {reason}.",
+        "site_down": "🔴 {subject} отвечает с ошибкой: {status} {error}",
+        "site_up": "🟢 {subject} снова работает.",
+        "copy_failed": "🟡 Ночная копия не удалась: {error}.",
+        "applied": "Работает новая конфигурация. Оставить её? Иначе прежняя вернётся через {confirm_seconds} с.",
+        "weekly": "{text}",
         "test": "HAProxy Manager может писать в этот чат.",
     },
 }
+TELEGRAM_API = os.environ.get("HPM_TELEGRAM_API", "https://api.telegram.org")
 _queue: queue.Queue = queue.Queue(maxsize=500)
 
 
@@ -68,10 +81,14 @@ def deliver(event: dict) -> list[str]:
     text = message(event, settings.get("notify_language", "en"))
     channels = []
     if settings.get("notify_telegram_token") and settings.get("notify_telegram_chat"):
+        payload = {"chat_id": settings["notify_telegram_chat"], "text": text}
+        if event["kind"] == "applied" and settings.get("bot_enabled") == "true":
+            words = {"ru": ("Оставить", "Вернуть")}.get(settings.get("notify_language"), ("Keep it", "Undo"))
+            payload["reply_markup"] = {"inline_keyboard": [[
+                {"text": words[0], "callback_data": "keep"}, {"text": words[1], "callback_data": "undo"},
+            ]]}
         channels.append((
-            "Telegram",
-            f"https://api.telegram.org/bot{settings['notify_telegram_token']}/sendMessage",
-            {"chat_id": settings["notify_telegram_chat"], "text": text},
+            "Telegram", f"{TELEGRAM_API}/bot{settings['notify_telegram_token']}/sendMessage", payload,
         ))
     if settings.get("notify_webhook"):
         channels.append(("Webhook", settings["notify_webhook"], {**event, "text": text}))
@@ -89,6 +106,9 @@ def deliver(event: dict) -> list[str]:
 
 
 def _enqueue(event: dict) -> None:
+    # An applied configuration is only news while it waits for a decision.
+    if event["kind"] == "applied" and not event["data"].get("confirm_seconds"):
+        return
     if event["kind"] in EVENTS:
         try:
             _queue.put_nowait(event)

@@ -10,6 +10,8 @@ import threading
 import time
 from collections import Counter, deque
 
+from . import sitecheck
+
 LISTEN = ("127.0.0.1", 8403)
 CAPACITY = 5000
 
@@ -66,6 +68,10 @@ class AccessLog:
         self.last_id = 0
         self.last_seen = 0.0
         self._lock = threading.Lock()
+        self._listeners: list = []
+
+    def subscribe(self, callback) -> None:
+        self._listeners.append(callback)
 
     def start(self) -> None:
         threading.Thread(target=self._listen, name="access-log", daemon=True).start()
@@ -85,13 +91,15 @@ class AccessLog:
     def feed(self, line: str) -> None:
         self.last_seen = time.time()
         entry = parse_line(line)
-        if entry is None or entry["fe"] == "stats":
+        if entry is None or entry["fe"] == "stats" or entry["ua"] == sitecheck.USER_AGENT:
             return
         with self._lock:
             self.last_id += 1
             entry["id"] = self.last_id
             entry["ts"] = self.last_seen
             self.entries.append(entry)
+        for callback in self._listeners:
+            callback(entry)
 
     def since(self, last_id: int, limit: int = 200) -> list[dict]:
         if last_id >= self.last_id:
@@ -136,6 +144,23 @@ class AccessLog:
                     break
                 counter[f"{entry['be']}|{entry['host'].partition(':')[0]}"] += 1
         return dict(counter)
+
+    def results(self, seconds: int) -> dict[str, dict]:
+        """How many requests each service answered and how many of them failed."""
+        cutoff = time.time() - seconds
+        found: dict[str, dict] = {}
+        with self._lock:
+            for entry in reversed(self.entries):
+                if entry["ts"] < cutoff:
+                    break
+                if entry["type"] != "http" or entry["status"] <= 0 or entry["be"] == entry["fe"]:
+                    continue
+                counts = found.setdefault(entry["be"], {"total": 0, "failed": 0, "status": 0})
+                counts["total"] += 1
+                if entry["status"] >= 500:
+                    counts["failed"] += 1
+                    counts["status"] = counts["status"] or entry["status"]
+        return found
 
     def summary(self, seconds: int = 3600) -> dict:
         cutoff = time.time() - seconds

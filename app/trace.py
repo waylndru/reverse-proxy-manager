@@ -109,6 +109,8 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         if backend.mode == "http":
             if backend.rate_limit:
                 step("rate_limit", "info", limit=backend.rate_limit)
+            if backend.sso:
+                step("sign_in", "info", users=backend.sso_users.split(), open_paths=backend.sso_open_paths.split())
             if backend.auth_credentials:
                 step("password", "info", users=[item["username"] for item in backend.auth_credentials])
             if backend.maintenance:

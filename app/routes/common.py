@@ -55,4 +55,9 @@ def protection_values(
         "rate_limit": data.rate_limit,
         "allow_networks": data.allow_networks,
         "auth_users_json": json.dumps(users),
+        "title": data.title,
+        "sso": data.sso,
+        "sso_users": data.sso_users,
+        "sso_open_paths": data.sso_open_paths,
+        "status_page": data.status_page,
     }

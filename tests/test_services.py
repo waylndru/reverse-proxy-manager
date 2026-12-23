@@ -141,6 +141,7 @@ class ChangeReviewTests(ServiceFixture):
             patch.object(changes.restore, "generate_consistent", return_value=("", {})),
             patch.object(changes.restore, "apply_generated", return_value=(True, "ok")),
             patch.object(changes.journal, "add_event"),
+            patch.object(changes.runtime, "sync"),
             patch.object(changes, "_roll_back", return_value=(True, "")) as roll_back,
         ):
             return changes.apply(self.db), roll_back

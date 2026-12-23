@@ -8,12 +8,16 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import haproxy, journal, models, restore, sitecheck, trace
+from . import haproxy, journal, models, restore, runtime, sitecheck, trace
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
+from .watch import site_watch
 
 PENDING_PATH = haproxy.DATA_DIR / "pending.json"
-IGNORED_FIELDS = {"id", "created_at", "updated_at", "frontend_id", "backend_id", "priority"}
+IGNORED_FIELDS = {
+    "id", "created_at", "updated_at", "frontend_id", "backend_id", "priority",
+    "title", "status_page",
+}
 SECRET_FIELDS = {"stats_pass", "auth_users"}
 SETTLE_SECONDS = 1.5
 
@@ -201,6 +205,8 @@ def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
     except restore.RestoreError:
         state = None
     ok, message = restore.apply_generated(config, state, True)
+    # A reload empties the tables with blocked clients and revoked passes.
+    runtime.sync(force=True)
     journal.add_event(
         "rolled_back" if ok else "rollback_failed", "warning" if ok else "critical",
         "configuration", reason=reason, message="" if ok else message,
@@ -253,6 +259,7 @@ def apply(
         if not ok:
             journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
             raise ValueError(message)
+        runtime.sync(force=True)
         created = sorted(restore._backup_names() - known)
         backup = created[-1] if created else None
 
@@ -271,7 +278,10 @@ def apply(
             if not rolled_back:
                 raise ValueError(f"Sites stopped answering and the rollback failed: {message}")
         else:
-            journal.add_event("applied", "good", "configuration", sites=len(sites), backup=backup or "")
+            journal.add_event(
+                "applied", "good", "configuration", sites=len(sites), backup=backup or "",
+                confirm_seconds=confirm_seconds if backup else 0,
+            )
             if confirm_seconds and backup:
                 restore._atomic_write(PENDING_PATH, json.dumps({
                     "backup": backup, "deadline": time.time() + confirm_seconds,
@@ -279,6 +289,7 @@ def apply(
             if finalize:
                 message += finalize(db, config)
         collector.wake()
+        site_watch.wake()
         return {
             "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
             "sites": sites, "broken": broken, "pending": pending(),

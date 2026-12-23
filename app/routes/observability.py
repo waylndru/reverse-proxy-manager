@@ -10,6 +10,7 @@ from .. import insights, journal, metrics, models, notify, schemas, trace
 from ..accesslog import access_log
 from ..database import get_db
 from ..metrics import collector
+from ..watch import site_watch
 
 router = APIRouter()
 # Longer streams would outlive a revoked session.
@@ -21,6 +22,8 @@ def _live_payload() -> dict:
         **collector.snapshot,
         "hosts": access_log.hosts(),
         "log": access_log.last_seen > 0,
+        "trouble": site_watch.trouble,
+        "turned_away": collector.turned_away,
     }
 
 
@@ -82,6 +85,11 @@ def metric_availability(days: int = Query(default=30, ge=1, le=90)):
     return journal.availability(days)
 
 
+@router.get("/api/sites")
+def list_sites():
+    return sorted(site_watch.sites.values(), key=lambda site: (site["ok"], site["host"]))
+
+
 @router.get("/api/requests")
 def list_requests(
     q: str = Query(default="", max_length=200),
@@ -127,6 +135,8 @@ def notification_settings():
         "telegram_chat": values.get("notify_telegram_chat", ""),
         "webhook": values.get("notify_webhook", ""),
         "language": values.get("notify_language", "en"),
+        "bot": values.get("bot_enabled") == "true",
+        "weekly": values.get("notify_weekly") == "true",
     }
 
 
@@ -136,6 +146,8 @@ def update_notifications(body: schemas.NotificationSettings, db: Session = Depen
         "notify_telegram_chat": body.telegram_chat,
         "notify_webhook": body.webhook,
         "notify_language": body.language,
+        "bot_enabled": str(body.bot).lower(),
+        "notify_weekly": str(body.weekly).lower(),
     }
     if body.telegram_token is not None:
         values["notify_telegram_token"] = body.telegram_token

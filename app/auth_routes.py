@@ -3,7 +3,7 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
-from . import auth, models, schemas
+from . import auth, models, qr, schemas, totp
 from .database import get_db
 
 
@@ -79,13 +79,15 @@ def login(
     db: Session = Depends(get_db),
 ):
     ip_address, user_agent = _request_meta(request)
-    user = auth.authenticate_password(
-        db,
-        data.username,
-        data.password,
-        ip_address,
-        user_agent,
-    )
+    try:
+        user = auth.authenticate_password(
+            db, data.username, data.password, ip_address, user_agent, data.code
+        )
+    except auth.SecondFactorRequired as exc:
+        raise HTTPException(401, {
+            "code": "second_factor",
+            "message": "This code does not fit" if exc.args else "Enter the code from your app",
+        }) from exc
     if not user:
         locked_until = auth.active_lock_until(db, ip_address)
         if locked_until:
@@ -222,6 +224,65 @@ def change_password(
     set_auth_cookies(response, request, session_token, csrf_token)
     db.refresh(user)
     return {"user": user}
+
+
+def _check_own_password(db: Session, user: models.User, password: str, request: Request) -> None:
+    if auth.verify_password(password, user.password_hash):
+        return
+    ip_address, user_agent = _request_meta(request)
+    auth.add_security_event(
+        db, "second_factor_change_failed", user=user, ip_address=ip_address, user_agent=user_agent
+    )
+    db.commit()
+    raise HTTPException(400, "Current password is incorrect")
+
+
+@router.post("/api/account/second-factor/prepare")
+def prepare_second_factor(user: models.User = Depends(current_user)):
+    """Nothing is stored until a code proves that the app has the secret."""
+    secret = totp.new_secret()
+    size, path = qr.svg_path(totp.address(secret, user.username))
+    return {"secret": secret, "size": size, "path": path}
+
+
+@router.post("/api/account/second-factor")
+def enable_second_factor(
+    data: schemas.SecondFactorConfirm,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(current_user),
+):
+    _check_own_password(db, user, data.password, request)
+    step = totp.matching_step(data.secret, "".join(data.code.split()))
+    if step is None:
+        raise HTTPException(400, "This code does not fit. Check the clock of your phone.")
+    codes, stored = totp.new_recovery_codes()
+    user.totp_secret, user.totp_last_step, user.recovery_codes = data.secret, step, stored
+    ip_address, user_agent = _request_meta(request)
+    auth.revoke_sessions(db, user.id, except_session_id=request.state.session_id)
+    auth.add_security_event(
+        db, "second_factor_enabled", user=user, ip_address=ip_address, user_agent=user_agent
+    )
+    db.commit()
+    return {"recovery_codes": codes}
+
+
+@router.post("/api/account/second-factor/disable", response_model=schemas.UserOut)
+def disable_second_factor(
+    data: schemas.PasswordConfirm,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(current_user),
+):
+    _check_own_password(db, user, data.password, request)
+    user.totp_secret, user.recovery_codes = "", "[]"
+    ip_address, user_agent = _request_meta(request)
+    auth.add_security_event(
+        db, "second_factor_disabled", user=user, ip_address=ip_address, user_agent=user_agent
+    )
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 @router.get("/api/account/sessions", response_model=list[schemas.UserSessionOut])

@@ -7,5 +7,14 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 cd /opt/haproxy-manager
+if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" != "-" ]]; then
+    [[ -r "$3" && -f "$3" ]] || { echo "ERROR: cannot read $3" >&2; exit 1; }
+    systemctl stop haproxy-manager
+    status=0
+    /usr/sbin/runuser -u haproxy-manager -- \
+        /opt/haproxy-manager/venv/bin/python -m app.cli copy restore < "$3" || status=$?
+    systemctl start haproxy-manager
+    exit "$status"
+fi
 exec /usr/sbin/runuser -u haproxy-manager -- \
     /opt/haproxy-manager/venv/bin/python -m app.cli "$@"

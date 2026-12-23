@@ -153,6 +153,34 @@ class ProtectionFields(StrictModel):
     rate_limit: int = Field(default=0, ge=0, le=1_000_000)
     allow_networks: str = Field(default="", max_length=1200)
     auth_users: list[ServiceUser] = Field(default_factory=list, max_length=50)
+    title: str = Field(default="", max_length=80)
+    sso: bool = False
+    sso_users: str = Field(default="", max_length=2000)
+    sso_open_paths: str = Field(default="", max_length=1000)
+    status_page: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        return _single_line(value, "title", 80) if value.strip() else ""
+
+    @field_validator("sso_users")
+    @classmethod
+    def validate_sso_users(cls, value: str) -> str:
+        names = value.lower().replace(",", " ").split()
+        for name in names:
+            if not re.fullmatch(r"[a-z0-9_.-]{1,64}", name):
+                raise ValueError(f"'{name}' is not a valid user name")
+        return " ".join(dict.fromkeys(names))
+
+    @field_validator("sso_open_paths")
+    @classmethod
+    def validate_open_paths(cls, value: str) -> str:
+        paths = value.split()
+        for path in paths:
+            if not re.fullmatch(r"/[A-Za-z0-9._~!&+=:@/-]+", path) or ".." in path or "//" in path:
+                raise ValueError(f"'{path}' is not a path such as /api/")
+        return " ".join(dict.fromkeys(paths))
 
     @field_validator("maintenance_message")
     @classmethod
@@ -164,15 +192,7 @@ class ProtectionFields(StrictModel):
     @field_validator("allow_networks")
     @classmethod
     def validate_networks(cls, value: str) -> str:
-        networks = []
-        for item in re.split(r"[\s,;]+", value.strip()):
-            if not item:
-                continue
-            try:
-                networks.append(str(ipaddress.ip_network(item, strict=False)))
-            except ValueError as exc:
-                raise ValueError(f"'{item}' is not an IP address or network") from exc
-        return " ".join(dict.fromkeys(networks))
+        return _networks(value)
 
     @field_validator("auth_users")
     @classmethod
@@ -258,6 +278,11 @@ class BackendOut(BaseModel):
     rate_limit: int
     allow_networks: str
     auth_users: list[dict] = Field(default_factory=list)
+    title: str = ""
+    sso: bool = False
+    sso_users: str = ""
+    sso_open_paths: str = ""
+    status_page: bool = False
     servers: list[ServerOut] = Field(default_factory=list)
     created_at: Optional[datetime] = None
 
@@ -791,6 +816,17 @@ class AuthModel(BaseModel):
 class LoginRequest(AuthModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
+    code: str = Field(default="", max_length=20)
+
+
+class SecondFactorConfirm(AuthModel):
+    secret: str = Field(pattern=r"^[A-Z2-7]{32}$")
+    code: str = Field(pattern=r"^\s*\d{3}\s?\d{3}\s*$")
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PasswordConfirm(AuthModel):
+    password: str = Field(min_length=1, max_length=128)
 
 
 class AuthState(BaseModel):
@@ -804,6 +840,7 @@ class UserOut(BaseModel):
     role: str
     last_login_at: Optional[datetime] = None
     password_changed_at: datetime
+    second_factor: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -887,11 +924,119 @@ class ServerStateRequest(StrictModel):
     _validate_names = field_validator("backend", "server")(_haproxy_name)
 
 
+def _host_or_empty(value: str) -> str:
+    value = value.strip().lower().rstrip(".")
+    if value and not SERVER_NAME_RE.fullmatch(value):
+        raise ValueError("enter a host name such as login.example.com")
+    return value
+
+
+class PortalSettings(StrictModel):
+    host: str = Field(default="", max_length=253)
+    domain: str = Field(default="", max_length=253)
+    status_host: str = Field(default="", max_length=253)
+
+    _validate_hosts = field_validator("host", "domain", "status_host")(_host_or_empty)
+
+    @model_validator(mode="after")
+    def validate_domain(self):
+        if self.host:
+            self.domain = self.domain or self.host.partition(".")[2]
+            if "." not in self.domain:
+                raise ValueError("the sign-in page needs a domain such as example.com")
+            if not self.host.endswith(f".{self.domain}"):
+                raise ValueError(f"the sign-in page must be inside {self.domain}")
+        else:
+            self.domain = ""
+        if self.host and self.host == self.status_host:
+            raise ValueError("the status page needs its own address")
+        return self
+
+
+class PortalUserCreate(StrictModel):
+    username: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(default="", max_length=100)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_.-]{1,64}", value):
+            raise ValueError("user names contain only letters, digits, '.', '_' and '-'")
+        return value
+
+
+class PortalUserUpdate(StrictModel):
+    display_name: str = Field(default="", max_length=100)
+    password: str = Field(default="", max_length=128)
+    is_active: bool = True
+
+
+def _networks(value: str) -> str:
+    networks = []
+    for item in re.split(r"[\s,;]+", value.strip()):
+        if item:
+            try:
+                networks.append(str(ipaddress.ip_network(item, strict=False)))
+            except ValueError as exc:
+                raise ValueError(f"'{item}' is not an IP address or network") from exc
+    return " ".join(dict.fromkeys(networks))
+
+
+class GuardSettings(StrictModel):
+    enabled: bool = True
+    allow: str = Field(default="", max_length=4000)
+
+    _validate_allow = field_validator("allow")(_networks)
+
+
+class BlockRequest(StrictModel):
+    address: str = Field(min_length=2, max_length=64)
+    note: str = Field(default="", max_length=300)
+    seconds: int = Field(default=0, ge=0, le=365 * 86400)
+
+
+class DiscoveryRequest(StrictModel):
+    network: str = Field(min_length=7, max_length=40)
+
+
+class PassphraseRequest(StrictModel):
+    passphrase: str = Field(min_length=10, max_length=200)
+
+
+class OffsiteSettings(StrictModel):
+    kind: Literal["", "webdav", "sftp"] = ""
+    url: str = Field(default="", max_length=1000)
+    user: str = Field(default="", max_length=100)
+    password: Optional[str] = Field(default=None, max_length=300)
+    passphrase: str = Field(default="", max_length=200)
+    keep: int = Field(default=14, ge=1, le=365)
+    hour: int = Field(default=3, ge=0, le=23)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        value = value.strip()
+        if any(ord(char) <= 32 for char in value):
+            raise ValueError("the address must not contain spaces")
+        return value
+
+    @field_validator("passphrase")
+    @classmethod
+    def validate_passphrase(cls, value: str) -> str:
+        if value and (len(value) < 10 or any(ord(char) < 32 for char in value)):
+            raise ValueError("the passphrase needs at least 10 characters")
+        return value
+
+
 class NotificationSettings(StrictModel):
     telegram_token: Optional[str] = Field(default=None, max_length=200)
     telegram_chat: str = Field(default="", max_length=100)
     webhook: str = Field(default="", max_length=1000)
     language: Literal["en", "ru"] = "en"
+    bot: bool = False
+    weekly: bool = False
 
     @field_validator("telegram_token")
     @classmethod

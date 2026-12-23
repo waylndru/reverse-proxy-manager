@@ -5,11 +5,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import acme_server, auth, auth_routes, changes, models, notify, restore
+from . import acme_server, auth, auth_routes, changes, models, notify, offsite, portal, restore
 from .accesslog import access_log
+from .bot import bot
 from .database import SessionLocal, get_db, init_db
+from .guard import guard
 from .metrics import collector
 from .routes import (
+    access,
     backends,
     bulk_delete,
     certificate_sets,
@@ -24,13 +27,16 @@ from .routes import (
     review,
     services,
     settings,
+    tools,
 )
+from .watch import site_watch
 
-app = FastAPI(title="HAProxy Manager", version="2.0.0")
+app = FastAPI(title="HAProxy Manager", version="2.1.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
 for module in (
+    access,
     backends,
     bulk_delete,
     certificate_sets,
@@ -45,6 +51,7 @@ for module in (
     review,
     services,
     settings,
+    tools,
 ):
     app.include_router(module.router)
 
@@ -129,8 +136,13 @@ def startup():
     changes.start_guard()
     if os.environ.get("HPM_DISABLE_COLLECTORS", "").lower() not in {"1", "true", "yes"}:
         notify.start()
+        guard.start()
         access_log.start()
         collector.start()
+        site_watch.start()
+        portal.start()
+        offsite.start()
+        bot.start()
 
 
 @app.get("/")

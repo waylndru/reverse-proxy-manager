@@ -374,7 +374,7 @@ class CliPasswordResetTests(unittest.TestCase):
 
     def test_cli_help_describes_all_public_groups(self):
         help_text = cli.build_parser().format_help()
-        self.assertIn("{user,sessions,audit}", help_text)
+        self.assertIn("{user,sessions,copy,audit}", help_text)
         self.assertIn("security events", help_text)
 
 
