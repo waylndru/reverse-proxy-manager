@@ -146,6 +146,8 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
     """A computer for Remote Desktop, chosen by name behind a port shared by all of them."""
     with FRONTEND_WRITE_LOCK:
         entry = db.query(models.Frontend).filter_by(rdp=True, bind_port=body.port, enabled=True).first()
+        if not entry and body.convert:
+            entry = db.query(models.Frontend).filter_by(mode="tcp", bind_port=body.port, enabled=True).first()
         for rule in entry.routing_rules if entry else ():
             if rule.match_value.lower() == body.hostname:
                 raise HTTPException(409, f"'{body.hostname}' already leads to '{rule.backend.name}'")
@@ -166,6 +168,11 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
             _raise_bind_conflict(db, "*", body.port)
             entry = models.Frontend(name=free("front-rdp"), bind_address="*", bind_port=body.port, mode="tcp", rdp=True)
             db.add(entry)
+        elif not entry.rdp:
+            # Whoever gives no name still gets to the service it had before.
+            entry.rdp, entry.ssl_enabled, entry.ssl_crt_list, entry.ssl_strict_sni = True, False, False, False
+            entry.ssl_cert_id = entry.certificate_set_id = None
+            entry.certificate_links.clear()
         backend = models.Backend(
             **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
             **protection_values(data, None),

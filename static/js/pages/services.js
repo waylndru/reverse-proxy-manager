@@ -125,8 +125,7 @@ function Addresses({ backend }) {
       const site = rule && sites?.find(item => item.host === (rule.match_host || rule.match_value) && item.backend === backend.name && item.port === frontend.bind_port);
       return html`<li key=${rule?.id || `d${frontend.id}`} class=${site && !site.ok ? 'bad' : ''}><div>${url ? html`<a class="stop-title" href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)}</a>` : html`<b class="stop-title">${rule ? ruleLabel(rule) : t('everything else')}</b>`}
           <small>${t('through')} <a href="#/entries/${frontend.id}">${frontend.name}, ${kindOf(frontend)} ${frontend.bind_port}</a></small></div>
-        <span class="stop-state">${site ? (site.ok ? t('opens in {time}', { time: milliseconds(site.ms) }) : html`<b class="bad-text">${site.status > 0 ? t('error {code}', { code: site.status }) : t('does not open')}</b>`) : ''}</span>
-        ${rule && frontend.rdp && html`<button type="button" class="link" onClick=${() => saveConnection(rule.match_value, frontend.bind_port)} title=${t('Opens the connection in the Remote Desktop program')}>${t('Download {name}', { name: '.rdp' })}</button>`}
+        <span class="stop-state">${site ? (site.ok ? t('opens in {time}', { time: milliseconds(site.ms) }) : html`<b class="bad-text">${site.status > 0 ? t('error {code}', { code: site.status }) : t('does not open')}</b>`) : rule && frontend.rdp ? html`<button type="button" class="link" onClick=${() => saveConnection(rule.match_value, frontend.bind_port)} title=${t('Opens the connection in the Remote Desktop program')}>${t('Download {name}', { name: '.rdp' })}</button>` : ''}</span>
         ${rule ? html`<button type="button" class="icon-button" aria-label=${t('Remove address {name}', { name: ruleLabel(rule) })} onClick=${() => remove(rule)}><${Icon} name="close" /></button>` : html`<span></span>`}</li>`; })}</ul>` : html`<p class="muted">${t('Nothing leads to this service yet.')}</p>`}
     ${entries.length > 0 && html`<form class="address-form" onSubmit=${event => { event.preventDefault(); add(); }}>
       <${Text} class="mono" aria-label=${t('Host name')} placeholder=${find(entries, form.frontend_id)?.rdp ? 'pc.example.com' : 'app.example.com'} value=${form.host} onInput=${host => setForm({ ...form, host })} required />
@@ -144,7 +143,7 @@ function Servers({ backend }) {
       const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready';
       const tone = mode === 'maint' || mode === 'drain' ? 'warn' : state?.up === false ? 'bad' : '';
       return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${server.address}:${server.port}</b><small>${server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(backend.mode === 'udp' && state.check_code === 'L4OK' ? t('The port is not closed') : CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
-        <span class="stop-state">${state && mode === 'ready' && state.up !== false ? html`${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}<small>${milliseconds(state.latency)}</small>` : ''}</span>
+        <span class="stop-state">${state && mode === 'ready' && state.up !== false ? html`${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}${backend.mode === 'http' && html`<small>${milliseconds(state.latency)}</small>`}` : ''}</span>
         <span class="actions">${state && (mode === 'ready' ? html`<${Action} onClick=${() => setState(server.name, 'drain')} title=${t('No new visitors, current ones finish')}>${t('Drain')}<//><${Action} onClick=${() => setState(server.name, 'maint')}>${t('Stop')}<//>`
         : html`<${Action} onClick=${() => setState(server.name, 'ready')}>${t('Return to work')}<//>`)}</span></li>`; })}</ul>
     </section>`;
@@ -184,7 +183,7 @@ function Detail({ backend, availability }) {
       <div class="actions">${backend.mode === 'http' && html`<${Action} onClick=${() => quick({ maintenance: !backend.maintenance })}>${backend.maintenance ? t('Open for visitors') : t('Close for maintenance')}<//>`}
         <${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div></div>
     ${tab === 'state' ? html`<div class="columns even"><div class="plate track"><${Addresses} backend=${backend} /><${Servers} backend=${backend} /></div>
-      <div class="stack">${stats && html`<dl class="facts plate"><div><dt>${t('Now')}</dt><dd>${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}</dd></div><div><dt>${t('To visitors')}</dt><dd>${speed(stats.out)}</dd></div><div><dt>${t('Response')}</dt><dd>${milliseconds(stats.latency)}</dd></div><div><dt>${t('Connections')}</dt><dd>${number(stats.sessions)}</dd></div></dl>`}
+      <div class="stack">${stats && html`<dl class="facts plate"><div><dt>${t('Now')}</dt><dd>${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}</dd></div><div><dt>${t('To visitors')}</dt><dd>${speed(stats.out)}</dd></div><div><dt>${backend.mode === 'http' ? t('Response') : t('Average session')}</dt><dd>${milliseconds(stats.latency)}</dd></div><div><dt>${t('Connections')}</dt><dd>${number(stats.sessions)}</dd></div></dl>`}
         <${History} proxy=${backend.name} />
         ${availability && html`<section class="plate"><h2>${t('Availability, 30 days')}</h2><${AvailabilityBars} days=${availability} /></section>`}
         ${backend.mode === 'http' && html`<p><a href="#/requests?backend=${encodeURIComponent(backend.name)}">${t('Requests to this service')}</a></p>`}</div></div>`
@@ -277,8 +276,10 @@ function RemoteDesktop() {
   const [form, setForm] = useState({ hostname: '', address: '', target_port: 3389, port: entry?.bind_port || 3389, allow_networks: '' });
   const change = patch => setForm(value => ({ ...value, ...patch }));
   const computers = entry ? byPriority(entry.routing_rules) : [];
+  const ordinary = !entry && store.frontends.find(item => item.enabled && item.mode === 'tcp' && item.bind_port === Number(form.port));
+  const before = ordinary && find(store.backends, ordinary.default_backend_id);
   const create = async () => {
-    const result = await attempt(() => api('/services/rdp', 'POST', form), t('Saved. Apply the changes to put them to work.'));
+    const result = await attempt(() => api('/services/rdp', 'POST', { ...form, convert: Boolean(ordinary) }), t('Saved. Apply the changes to put them to work.'));
     if (result) { await refresh(); location.hash = `#/services/${result.id}`; }
   };
   return html`<header class="page-head"><h1>${t('Remote desktop')}</h1><p>${t('Any number of Windows computers behind one port. The name you enter in the Remote Desktop program decides which one opens.')}</p></header>
@@ -286,9 +287,10 @@ function RemoteDesktop() {
       ${computers.length > 0 && html`<p class="muted">${t('Already behind port {port}:', { port: entry.bind_port })} ${computers.map((rule, index) => html`${index ? ', ' : ''}<a class="mono" href="#/services/${rule.backend_id}">${rule.match_value}</a>`)}</p>`}
       <${Field} label=${t('Name for connecting')} hint=${t('It has to lead to this server in DNS')}><${Text} class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="pc.example.com" autofocus required /><//>
       <div class="form-grid"><${Field} label=${t('Address of the computer')} hint=${t('On your network')}><${Text} class="mono" value=${form.address} onInput=${address => change({ address })} placeholder="192.168.1.20" required /><//>
-        <${Field} label=${t('Its port')}><${Num} min="1" max="65535" value=${form.target_port} onInput=${target_port => change({ target_port })} required /><//></div>
+        <${Field} label=${t('Port of the computer')}><${Num} min="1" max="65535" value=${form.target_port} onInput=${target_port => change({ target_port })} required /><//></div>
       <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Passwords of open remote desktops are guessed day and night, so it is wise to name your networks.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}><${Text} class="mono" value=${form.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
       ${!entry && html`<${Field} label=${t('Port for visitors')} hint=${t('Another one than 3389 is added to the name when connecting: pc.example.com:3390')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} required /><//>`}
+      ${ordinary && html`<${Note}>${t('Port {port} is already in use by {name}. It will start to choose by name.', { port: ordinary.bind_port, name: ordinary.name })} ${before && t('Whoever connects without a name gets to {name} as before.', { name: titleOf(before) })}<//>`}
       <p class="field-hint">${t('The connection is passed on without decrypting: signing in (NLA), the certificate and the password stay between the visitor and the computer.')}</p>
       <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Add')}</button></footer></form>`;
 }

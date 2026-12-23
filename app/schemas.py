@@ -963,6 +963,7 @@ class ComputerPublish(StrictModel):
     address: str
     target_port: int = Field(default=3389, ge=1, le=65535)
     port: int = Field(default=3389, ge=1, le=65535)
+    convert: bool = False  # an ordinary TCP entry on this port starts to choose by name
     allow_networks: str = Field(default="", max_length=1200)
 
     @field_validator("hostname")

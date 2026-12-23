@@ -135,6 +135,8 @@ def slower_than_usual() -> dict[str, dict]:
     for name, (current, requests, usual) in journal.response_times(WINDOW_SECONDS).items():
         if name.startswith(("*", "in:", "hpm_", "site:")) or requests < 20 or len(usual) < 24:
             continue
+        if collector.snapshot["proxies"].get(name, {}).get("backend", {}).get("mode", "http") != "http":
+            continue  # there it is the length of a session, and long ones are nothing bad
         typical = statistics.median(usual)
         if current > 300 and current > 3 * max(typical, 50):
             result[name] = {"ms": round(current), "usual": round(typical)}

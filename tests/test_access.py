@@ -230,10 +230,10 @@ class WatchTests(DatabaseFixture):
         site_watch = watch.SiteWatch()
         with (
             patch.object(watch, "SessionLocal", lambda: Session(self.engine)),
-            patch.object(watch.collector, "snapshot", {"ok": True, "proxies": {}}),
+            patch.object(watch.collector, "snapshot", {"ok": True, "proxies": {"desk": {"backend": {"mode": "tcp"}, "servers": {}}}}),
             patch.object(watch.sitecheck, "targets", return_value=[item]),
             patch.object(watch.journal, "store_minute"),
-            patch.object(watch.journal, "response_times", return_value={"slow": (900, 50, [100.0] * 30), "calm": (120, 50, [100.0] * 30)}),
+            patch.object(watch.journal, "response_times", return_value={"slow": (900, 50, [100.0] * 30), "desk": (9000, 50, [100.0] * 30), "calm": (120, 50, [100.0] * 30)}),
             patch.object(watch.journal, "add_event", side_effect=lambda kind, *_a, **_k: events.append(kind)),
         ):
             for status in results:
@@ -250,6 +250,7 @@ class WatchTests(DatabaseFixture):
         self.assertEqual(site_watch.trouble["a"]["status"], 502)
         self.assertEqual(site_watch.trouble["slow"], {"kind": "slow", "ms": 900, "usual": 100})
         self.assertNotIn("calm", site_watch.trouble)
+        self.assertNotIn("desk", site_watch.trouble)
         self.assertEqual(self.run_checks([502, 502, 200])[1], ["site_down", "site_up"])
 
 

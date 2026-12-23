@@ -242,6 +242,21 @@ class EntryTests(DatagramFixture):
         with self.assertRaises(ValidationError):
             schemas.ComputerPublish(hostname="", address="10.0.0.1")
 
+    def test_an_ordinary_entry_learns_names(self):
+        desk = self.backend("desk")
+        desk.mode = "tcp"
+        entry = models.Frontend(
+            name="desk-in", bind_address="*", bind_port=3389, mode="tcp", ssl_enabled=True, default_backend_id=desk.id,
+        )
+        self.db.add(entry)
+        self.db.commit()
+        with self.assertRaises(HTTPException):
+            self.publish()
+        self.assertEqual(self.publish(convert=True)["frontend_id"], entry.id)
+        self.db.refresh(entry)
+        self.assertEqual((entry.rdp, entry.ssl_enabled, entry.default_backend_id), (True, False, desk.id))
+        self.assertIn("name pc.example.com", haproxy.generate_config(self.db))
+
     def test_all_servers_get_the_same_ways(self):
         self.publish()
         self.publish("server.example.com", "10.0.0.30", allow_networks="192.168.0.0/16")

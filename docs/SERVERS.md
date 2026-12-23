@@ -120,7 +120,9 @@ Good to know:
 
 Several Windows computers share one port, and the name entered in the Remote Desktop
 program decides which one opens. **Services, Open a port, Remote desktop** adds a
-computer in one step; all of its names have to lead to the proxy in DNS.
+computer in one step; all of its names have to lead to the proxy in DNS. When an ordinary TCP entry already
+holds the port, it starts to choose by name, and visitors without a name still get to the
+service it had. A button on the page of the service saves a ready `.rdp` file.
 
 Ordinary routing by SNI cannot do this. An RDP client first sends an unencrypted packet
 and waits for the answer of the computer; only then does it start TLS, which
