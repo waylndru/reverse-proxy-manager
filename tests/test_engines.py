@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import changes, engines, models, restore, runtime
 from app.engines import health, logs, packages, stats
@@ -264,6 +264,34 @@ class LifecycleTests(unittest.TestCase):
             patch.object(helper, "release", return_value={"ID": "debian", "VERSION_CODENAME": "trixie"}),
         ):
             self.assertIn(" trixie-backports-3.4 main", helper.package_source("haproxy", "3.4"))
+
+    def test_a_failed_change_of_branch_goes_back(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "reverse-proxy-manager-haproxy.list"
+            source.write_text("deb https://haproxy.debian.net trixie-backports-3.2 main\n")
+
+            def apt(*arguments, **_options):
+                calls.append((source.read_text().split()[-2], *arguments))
+                return Mock(returncode=0)
+
+            with (
+                patch.object(helper, "SOURCES", Path(directory)), patch.object(helper, "KEYS", Path("deploy/keys")),
+                patch.object(helper, "release", return_value={"ID": "debian", "VERSION_CODENAME": "trixie"}),
+                patch.object(helper, "write_root_file", side_effect=lambda path, data, *_a: path.write_bytes(data)),
+                patch.object(helper, "installed_version", side_effect=["3.2.30-1", "3.4.11-1"]),
+                patch.object(helper, "live_engine", return_value="haproxy"),
+                patch.object(helper, "is_enabled", return_value=True),
+                patch.object(helper, "is_active", side_effect=[True, True, False, False]),
+                patch.object(helper, "start_problem", return_value="unknown keyword"),
+                patch.object(helper, "run", return_value=Mock(returncode=0)), patch.object(helper, "apt", side_effect=apt),
+                self.assertRaisesRegex(helper.HelperError, "version 3.2.30-1 is back: unknown keyword"),
+            ):
+                helper.install_packages("haproxy", "project", "3.4")
+        old, new = "trixie-backports-3.2", "trixie-backports-3.4"
+        self.assertEqual([call[:2] for call in calls], [(new, "update"), (new, "install"), (old, "update"), (old, "install")])
+        self.assertIn(new, calls[1])
+        self.assertEqual(calls[3][-1], "haproxy=3.2.30-1")
 
     def test_a_backup_belongs_to_its_server(self):
         self.assertEqual(engines.of_backup("caddy_20260101_000000_000000.json"), "caddy")
