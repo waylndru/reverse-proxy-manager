@@ -237,7 +237,7 @@ class HAProxyConfigTests(unittest.TestCase):
             f"bind 127.0.0.1:{18000 + https.id} accept-proxy ssl crt {test_certificate}",
             inner,
         )
-        self.assertIn(f"server local_tls 127.0.0.1:{18000 + https.id} send-proxy-v2 check", config)
+        self.assertIn(f"server local_tls 127.0.0.1:{18000 + https.id} send-proxy-v2", config)
         self.assertIn("acl host_app hdr(host) -i app.example.com", inner)
         self.assertIn(f"backend hpm_pt_tls_{route.id}", config)
         self.assertIn("server passthrough_target 10.0.0.25:443 check", config)

@@ -477,7 +477,7 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"backend hpm_tls_terminate_{frontend.id}")
         config_lines.append("    mode tcp")
         config_lines.append(
-            f"    server local_tls 127.0.0.1:{internal_port} send-proxy-v2 check"
+            f"    server local_tls 127.0.0.1:{internal_port} send-proxy-v2"
         )
         config_lines.append("")
 

@@ -205,7 +205,7 @@ frontend hpm_terminated_2
     default_backend app
 backend hpm_tls_terminate_2
     mode tcp
-    server local_tls 127.0.0.1:18002 send-proxy-v2 check
+    server local_tls 127.0.0.1:18002 send-proxy-v2
 backend hpm_pt_tls_1
     mode tcp
     server passthrough_target 10.0.0.2:443
