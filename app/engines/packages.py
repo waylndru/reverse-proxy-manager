@@ -57,8 +57,13 @@ def _download(url: str) -> bytes:
 def _from_project(name: str) -> str:
     """The newest version its own project publishes for this system."""
     if name == "caddy":
-        value = json.loads(_download("https://api.github.com/repos/caddyserver/caddy/releases/latest"))
-        return _short(value["tag_name"])
+        # The page redirects to the newest release; the API would limit anonymous requests.
+        request = urllib.request.Request(
+            "https://github.com/caddyserver/caddy/releases/latest", method="HEAD",
+            headers={"User-Agent": "reverse-proxy-manager"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return _short(response.url.rpartition("/")[2])
     distribution, codename, machine = _release()
     if distribution not in {"ubuntu", "debian"}:
         return ""
@@ -135,6 +140,7 @@ def install(name: str, channel: str) -> bool:
 
 
 def overview() -> dict:
+    job = dict(_job)  # first: a finished job promises that the rest is up to date
     try:
         cache = json.loads(CACHE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -158,5 +164,5 @@ def overview() -> dict:
             "name": name, "label": LABELS[name], "version": installed, "installed": bool(installed),
             "source": source, "channels": channels, "live": name == live(),
         })
-    return {"servers": servers, "job": dict(_job), "checked": cache["checked"],
+    return {"servers": servers, "job": job, "checked": cache["checked"],
             "stale": time.time() - cache["checked"] > MAX_AGE}
