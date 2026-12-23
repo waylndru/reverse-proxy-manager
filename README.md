@@ -90,6 +90,7 @@ a phone.
 ![The map at a past moment](docs/images/look-back.png)
 ![Dark theme](docs/images/overview-dark.png)
 ![Services](docs/images/services.png)
+![Opening a port for a VPN, a game or DNS](docs/images/port.png)
 ![Requests](docs/images/requests.png)
 ![People and what they may open](docs/images/people.png)
 ![Route check](docs/images/route.png)
