@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPOSITORY="${HPM_REPO:-waylndru/haproxy-manager-ui}"
+REPOSITORY="${HPM_REPO:-waylndru/reverse-proxy-manager}"
 REF="${HPM_REF:-}"
 TEMP_DIR=""
 
 usage() {
     cat <<'EOF'
-HAProxy Manager bootstrap installer
+Reverse Proxy Manager bootstrap installer
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh | sudo bash
 
 Installer options may be appended after "bash -s --", for example:
   curl -fsSL URL/bootstrap.sh | sudo bash -s -- --non-interactive --yes --port 8888
@@ -19,7 +19,7 @@ A certain version instead of the latest release:
   curl -fsSL URL/bootstrap.sh | sudo HPM_REF=v2.2.0 bash
 
 Environment:
-  HPM_REPO   GitHub owner/repository (default: waylndru/haproxy-manager-ui)
+  HPM_REPO   GitHub owner/repository (default: waylndru/reverse-proxy-manager)
   HPM_REF    branch, tag or commit (default: the latest release)
   GH_TOKEN   optional GitHub token for a private repository
 EOF

@@ -7,7 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from . import journal, models
+from . import engines, journal, models
 from .database import SessionLocal
 
 KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "notify_language",
@@ -20,30 +20,30 @@ TEXT = {
     "en": {
         "server_down": "🔴 {subject} is down. {check}",
         "server_up": "🟢 {subject} is back.",
-        "haproxy_down": "🔴 HAProxy does not respond.",
-        "haproxy_up": "🟢 HAProxy responds again.",
+        "haproxy_down": "🔴 {engine} does not respond.",
+        "haproxy_up": "🟢 {engine} responds again.",
         "certificate_expiring": "🟡 The certificate for {subject} expires in {days} days.",
-        "rolled_back": "🟡 The new HAProxy configuration was rolled back: {reason}.",
+        "rolled_back": "🟡 The new {engine} configuration was rolled back: {reason}.",
         "site_down": "🔴 {subject} answers with an error: {status} {error}",
         "site_up": "🟢 {subject} works again.",
         "copy_failed": "🟡 The nightly copy failed: {error}.",
         "applied": "A new configuration is running. Keep it? Otherwise the previous one comes back in {confirm_seconds} s.",
         "weekly": "{text}",
-        "test": "HAProxy Manager can reach this chat.",
+        "test": "Reverse Proxy Manager can reach this chat.",
     },
     "ru": {
         "server_down": "🔴 {subject} не отвечает. {check}",
         "server_up": "🟢 {subject} снова работает.",
-        "haproxy_down": "🔴 HAProxy не отвечает.",
-        "haproxy_up": "🟢 HAProxy снова отвечает.",
+        "haproxy_down": "🔴 {engine} не отвечает.",
+        "haproxy_up": "🟢 {engine} снова отвечает.",
         "certificate_expiring": "🟡 Сертификат {subject} истекает через {days} дн.",
-        "rolled_back": "🟡 Новая конфигурация HAProxy отменена: {reason}.",
+        "rolled_back": "🟡 Новая конфигурация {engine} отменена: {reason}.",
         "site_down": "🔴 {subject} отвечает с ошибкой: {status} {error}",
         "site_up": "🟢 {subject} снова работает.",
         "copy_failed": "🟡 Ночная копия не удалась: {error}.",
         "applied": "Работает новая конфигурация. Оставить её? Иначе прежняя вернётся через {confirm_seconds} с.",
         "weekly": "{text}",
-        "test": "HAProxy Manager может писать в этот чат.",
+        "test": "Reverse Proxy Manager может писать в этот чат.",
     },
 }
 REASONS_RU = {
@@ -73,7 +73,7 @@ def message(event: dict, language: str) -> str:
     if language == "ru" and event["kind"] == "rolled_back":
         for english, russian in REASONS_RU.items():
             data["reason"] = str(data.get("reason", "")).replace(english, russian)
-    return template.format_map(_Values(data, subject=event["subject"])).strip()
+    return template.format_map(_Values(data, subject=event["subject"], engine=engines.LABELS[engines.live()])).strip()
 
 
 def _post(url: str, payload: dict) -> None:

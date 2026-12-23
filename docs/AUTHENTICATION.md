@@ -1,6 +1,6 @@
 # Authentication and account recovery
 
-HAProxy Manager requires a server-side owner account before the Web UI can be
+Reverse Proxy Manager requires a server-side owner account before the Web UI can be
 used. Account creation and emergency recovery are deliberately available only
 from the server console; the login page does not advertise a recovery path.
 

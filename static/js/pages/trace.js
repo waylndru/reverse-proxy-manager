@@ -38,7 +38,7 @@ export function Trace({ query }) {
   const examples = store.frontends.filter(item => item.enabled && item.mode === 'http' && item.ssl_enabled).flatMap(item => item.routing_rules.filter(rule => rule.rule_type === 'host').map(rule => `https://${ruleLabel(rule)}${item.bind_port === 443 ? '' : `:${item.bind_port}`}/`)).slice(0, 4);
   const skipped = result?.steps.filter(step => step.state === 'skip').length || 0;
   const live = result?.live;
-  return html`<header class="page-head"><h1>${t('Route check')}</h1><p>${t('See which way a request goes and where it stops. Uses the saved configuration, then asks HAProxy itself.')}</p></header>
+  return html`<header class="page-head"><h1>${t('Route check')}</h1><p>${t('See which way a request goes and where it stops. Uses the saved configuration, then asks {engine} itself.')}</p></header>
     <form class="trace-form" onSubmit=${event => { event.preventDefault(); run(); }}><${Field} label=${t('Address')} error=${error}><${Text} class="mono" value=${url} onInput=${setUrl} placeholder="https://app.example.com/path" autofocus required /><//>
       <${Field} label=${t('Visitor IP, if it matters')}><${Text} class="mono" value=${source} onInput=${setSource} placeholder="203.0.113.7" /><//><button class="button primary" type="submit" disabled=${busy}>${busy ? t('Checking…') : t('Check the route')}</button></form>
     ${!result && examples.length > 0 && html`<p class="examples">${examples.map(item => html`<button type="button" class="link mono" onClick=${() => { setUrl(item); run(item); }}>${item}</button>`)}</p>`}
@@ -48,7 +48,7 @@ export function Trace({ query }) {
           ${step.code.startsWith('extra_') && html`<small class="mono">${step.lines.join('\n')}</small>`}${step.code === 'sign_in' && html`<small>${step.users.length ? t('Only {names} may enter', { names: step.users.join(', ') }) : t('Everyone who has signed in may enter')}${step.open_paths.length > 0 && html`<br />${t('Open without signing in')}: ${step.open_paths.join(' ')}`}</small>`}${step.code === 'server' && step.status && html`<small>${step.status}</small>`}</div></li>`)}</ol>
         ${skipped > 0 && html`<p class="muted">${t('Rules checked before that and skipped: {n}', { n: skipped })}</p>`}
         ${result.backend && html`<a href="#/services/${result.backend.id}">${t('Open service {name}', { name: nameOf(result.backend.name) })}</a>`}</section>
-      ${live && html`<section class="plate"><h2>${t('What HAProxy answers now')}</h2>${live.error ? html`<p><${Lamp} state="bad" /> ${t('No answer: {error}', { error: live.error })}</p>` : html`<p class="big-code ${live.status >= 500 ? 'bad' : ''}">${live.status}</p>`}
+      ${live && html`<section class="plate"><h2>${t('What {engine} answers now')}</h2>${live.error ? html`<p><${Lamp} state="bad" /> ${t('No answer: {error}', { error: live.error })}</p>` : html`<p class="big-code ${live.status >= 500 ? 'bad' : ''}">${live.status}</p>`}
         <dl class="pairs"><dt>${t('Time taken')}</dt><dd>${milliseconds(live.ms)}</dd>${live.location && html`<dt>${t('Sent to')}</dt><dd class="mono">${live.location}</dd>`}${live.server && html`<dt>${t('Server')}</dt><dd>${live.server}</dd>`}
           ${live.certificate && html`<dt>${t('Certificate')}</dt><dd>${live.certificate.names.join(', ') || live.certificate.subject}</dd><dt>${t('Issued by')}</dt><dd>${live.certificate.issuer}</dd><dt>${t('Expires')}</dt><dd>${dateOnly(new Date(live.certificate.expires).toISOString())}</dd>`}</dl></section>`}</div>`}`;
 }

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from .. import insights, journal, metrics, models, notify, schemas, trace
+from .. import engines, insights, journal, metrics, models, notify, schemas, trace
 from ..accesslog import access_log
 from ..database import get_db
 from ..metrics import collector
@@ -23,6 +23,7 @@ closing = threading.Event()
 def _live_payload() -> dict:
     return {
         **collector.snapshot,
+        "engine": engines.live(),
         "hosts": access_log.hosts(),
         "log": access_log.last_seen > 0,
         "trouble": site_watch.trouble,

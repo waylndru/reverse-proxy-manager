@@ -1,4 +1,4 @@
-"""Restore points: snapshot and restore of the HAProxy Manager desired state.
+"""Restore points: snapshot and restore of the Reverse Proxy Manager desired state.
 
 The database holds the *desired* state, which is normally ahead of the live
 configuration: by the time a user presses Apply, the edits being applied are
@@ -9,7 +9,7 @@ paired with the current database, but with the state that generated it.
 certificates taken when the live configuration was generated, together with the
 SHA-256 of that configuration. When the next Apply replaces the live file, the
 snapshot is attached to the backup of exactly that file as
-``haproxy_<ts>.state.json`` and ``haproxy_<ts>.certs``. If the live file was
+``<engine>_<ts>.state.json`` and ``<engine>_<ts>.certs``. If the live file was
 changed by anything else, the hashes differ and the backup stays config-only.
 
 Users, sessions and security events are never part of a snapshot.
@@ -28,7 +28,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import haproxy, ssl_manager
+from . import engines, haproxy, ssl_manager
 
 APPLIED_DIR = haproxy.DATA_DIR / "applied"
 MAX_STATE_BYTES = 10_000_000
@@ -79,7 +79,7 @@ def generate_consistent(db: Session) -> tuple[str, dict]:
     for _attempt in range(3):
         db.expire_all()
         before = export_state(db)
-        config = haproxy.generate_config(db)
+        config = engines.generate(db)
         if export_state(db)["tables"] == before["tables"]:
             return config, before
     raise RestoreError("Configuration is being edited right now; try again")
@@ -151,14 +151,15 @@ def attach_applied_state(backup_path: Path) -> bool:
 
 
 def _backup_names() -> set[str]:
-    return {path.name for path in haproxy.BACKUP_DIR.glob("haproxy_*.cfg")}
+    return {path.name for path in haproxy.backup_files()}
 
 
-def apply_generated(config: str, state: dict | None, reload_service: bool) -> tuple[bool, str]:
+def apply_generated(
+    config: str, state: dict | None, reload_service: bool, *, engine: str = "", take_over: bool = False,
+) -> tuple[bool, str]:
     """Apply a configuration and keep backups paired with their own state."""
     known = _backup_names()
-    operation = haproxy.apply_and_reload_config if reload_service else haproxy.apply_config
-    ok, message = operation(config)
+    ok, message = engines.apply(engine or engines.of_state(state), config, reload_service, take_over)
     for name in _backup_names() - known:
         attach_applied_state(haproxy.BACKUP_DIR / name)
     if ok and state is not None:
@@ -172,7 +173,7 @@ def apply_generated(config: str, state: dict | None, reload_service: bool) -> tu
 def record_live_state_if_unchanged(db: Session) -> None:
     """Adopt an installation whose live configuration matches the database."""
     try:
-        live = Path(haproxy.HAPROXY_CONFIG).read_text(encoding="utf-8")
+        live = engines.config_path(engines.live()).read_text(encoding="utf-8")
         state_file = APPLIED_DIR / "state.json"
         if state_file.is_file():
             if load_state(state_file).get("config_sha256") == _digest(live.encode("utf-8")):
@@ -353,7 +354,7 @@ def _restore_files(before_files: dict[Path, tuple[str | None, int | None]]) -> N
 def apply_restore_point(db: Session, backup_path: Path) -> str:
     """Restore desired state and certificate files from a restore point.
 
-    Returns the regenerated HAProxy configuration that was applied.
+    Returns the regenerated configuration that was applied.
     """
     state = load_state(state_path_for(backup_path))
     writes = _planned_certificate_writes(backup_path, state)
@@ -375,12 +376,12 @@ def apply_restore_point(db: Session, backup_path: Path) -> str:
         apply_state(db, state)
         db.flush()
         db.expire_all()
-        generated = haproxy.generate_config(db)
+        generated = engines.generate(db)
         restored_state = export_state(db)
-        valid, message = haproxy.validate_config(generated)
+        valid, message = engines.validate(engines.selected(db), generated)
         if not valid:
             raise RestoreError(
-                f"Restored state produces an invalid HAProxy configuration: {message}"
+                f"Restored state produces an invalid configuration: {message}"
             )
         db.commit()
     except RestoreError:
@@ -401,7 +402,7 @@ def apply_restore_point(db: Session, backup_path: Path) -> str:
             db.rollback()
         _restore_files(before_files)
         raise RestoreError(
-            "HAProxy did not accept the restored configuration; "
+            "The web server did not accept the restored configuration; "
             f"database and certificate files were rolled back: {message}"
         )
     return generated

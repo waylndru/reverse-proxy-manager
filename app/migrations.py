@@ -275,6 +275,15 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]'",
         ),
     ),
+    (
+        8,
+        (
+            "ALTER TABLE frontends ADD COLUMN extra_nginx TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE frontends ADD COLUMN extra_caddy TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN extra_nginx TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE backends ADD COLUMN extra_caddy TEXT NOT NULL DEFAULT ''",
+        ),
+    ),
 )
 
 

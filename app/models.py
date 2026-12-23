@@ -29,6 +29,9 @@ class Frontend(Base):
     maxconn = Column(Integer, default=10000)
     enabled = Column(Boolean, default=True)
     extra_config = Column(Text, default="")
+    # Own directives for the other servers; they replace the translation of extra_config.
+    extra_nginx = Column(Text, nullable=False, default="", server_default="")
+    extra_caddy = Column(Text, nullable=False, default="", server_default="")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     default_backend = relationship("Backend", foreign_keys=[default_backend_id])
@@ -81,6 +84,9 @@ class Backend(Base):
     sticky_sessions = Column(Boolean, default=False)
     enabled = Column(Boolean, default=True)
     extra_config = Column(Text, default="")
+    # Own directives for the other servers; they replace the translation of extra_config.
+    extra_nginx = Column(Text, nullable=False, default="", server_default="")
+    extra_caddy = Column(Text, nullable=False, default="", server_default="")
     forward_headers = Column(Boolean, nullable=False, default=False, server_default="0")
     security_headers = Column(Boolean, nullable=False, default=False, server_default="0")
     compression = Column(Boolean, nullable=False, default=False, server_default="0")
@@ -320,6 +326,7 @@ class DNSProvider(Base):
 
 
 DEFAULT_SETTINGS = {
+    "engine": "haproxy",
     "global_maxconn": "50000",
     "timeout_connect": "5s",
     "timeout_client": "50s",

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import haproxy, journal, models, restore, runtime, sitecheck, trace
+from . import engines, haproxy, journal, models, restore, runtime, sitecheck, trace
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
 from .watch import site_watch
@@ -23,10 +23,7 @@ SETTLE_SECONDS = 1.5
 
 
 def _read_live() -> str:
-    try:
-        return Path(haproxy.HAPROXY_CONFIG).read_text(encoding="utf-8")
-    except OSError:
-        return ""
+    return engines.read_live()
 
 
 def applied_state(live: str) -> dict | None:
@@ -143,6 +140,11 @@ def review(db: Session) -> dict:
     except ValueError as exc:
         return {**result, "dirty": True, "error": str(exc)}
     result["dirty"] = config != live
+    current, chosen = engines.live(), engines.selected(db)
+    if current != chosen:
+        result["engine"] = {"from": current, "to": chosen, "notes": engines.notes(db, chosen)}
+    if result["dirty"] and (current != chosen or not engines.is_running()):
+        result["conflicts"] = engines.conflicts(chosen, config)
     applied = applied_state(live)
     result["known"] = applied is not None
     if applied is not None:
@@ -150,14 +152,14 @@ def review(db: Session) -> dict:
     if result["dirty"]:
         # Secrets are masked line by line, so a change of one still shows up.
         diff = difflib.unified_diff(
-            live.splitlines(), config.splitlines(), "running", "new", lineterm="", n=3
+            live.splitlines() if current == chosen else [], config.splitlines(), "running", "new", lineterm="", n=3
         )
         result["diff"] = _mask("\n".join(diff))
     return result
 
 
 def discard(db: Session) -> None:
-    """Return the saved configuration to what HAProxy is running."""
+    """Return the saved configuration to what the server is running."""
     applied = applied_state(_read_live())
     if applied is None:
         raise ValueError("The running configuration was not produced from a known saved state")
@@ -204,7 +206,7 @@ def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
         state = restore.load_state(restore.state_path_for(backup))
     except restore.RestoreError:
         state = None
-    ok, message = restore.apply_generated(config, state, True)
+    ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
     # A reload empties the tables with blocked clients and revoked passes.
     runtime.sync(force=True)
     journal.add_event(
@@ -239,6 +241,7 @@ def apply(
     *,
     confirm_seconds: int = 0,
     check_sites: bool = True,
+    take_over: bool = False,
     finalize=None,
 ) -> dict:
     """Apply with a before/after check of every published site.
@@ -254,8 +257,8 @@ def apply(
         items = sitecheck.targets(db) if check_sites else []
         closed = _closed_on_purpose(db, items)
         before = sitecheck.check_all(items)
-        known = restore._backup_names()
-        ok, message = restore.apply_generated(config, state, True)
+        known, server = restore._backup_names(), engines.live()
+        ok, message = restore.apply_generated(config, state, True, take_over=take_over)
         if not ok:
             journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
             raise ValueError(message)
@@ -282,6 +285,8 @@ def apply(
                 "applied", "good", "configuration", sites=len(sites), backup=backup or "",
                 confirm_seconds=confirm_seconds if backup else 0,
             )
+            if engines.live() != server:
+                journal.add_event("server_changed", "good", engines.LABELS[engines.live()], before=engines.LABELS[server])
             if confirm_seconds and backup:
                 restore._atomic_write(PENDING_PATH, json.dumps({
                     "backup": backup, "deadline": time.time() + confirm_seconds,

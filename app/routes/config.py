@@ -1,10 +1,9 @@
-import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models, restore
+from .. import engines, haproxy, models, restore
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 
@@ -52,9 +51,10 @@ def generate_config(db: Session = Depends(get_db)):
 @router.post("/api/config/validate")
 def validate_config(db: Session = Depends(get_db)):
     config, _state = _generate(db)
-    valid, message = haproxy.validate_config(config)
+    name = engines.selected(db)
+    valid, message = engines.validate(name, config)
     if valid:
-        valid, policy_message = haproxy.check_policy(config)
+        valid, policy_message = engines.check_policy(name, config)
         if not valid:
             message = policy_message
     return {"valid": valid, "message": message, "config": config}
@@ -90,7 +90,7 @@ def restore_backup(
     allow_config_only: bool = False,
     db: Session = Depends(get_db),
 ):
-    if filename != Path(filename).name or not re.fullmatch(r"haproxy_\d{8}_\d{6}(?:_\d{6})?\.cfg", filename):
+    if filename != Path(filename).name or not haproxy.BACKUP_RE.fullmatch(filename):
         raise HTTPException(400, "Invalid backup filename")
     backup_dir = haproxy.BACKUP_DIR.resolve()
     backup_path = (backup_dir / filename).resolve()
@@ -117,10 +117,11 @@ def restore_backup(
                     },
                 )
             config = backup_path.read_text(encoding="utf-8")
-            valid, msg = haproxy.validate_config(config)
+            engine = engines.of_backup(filename)
+            valid, msg = engines.validate(engine, config)
             if not valid:
                 raise HTTPException(400, f"Backup config is invalid: {msg}")
-            ok, msg = restore.apply_generated(config, None, True)
+            ok, msg = restore.apply_generated(config, None, True, engine=engine)
             if not ok:
                 raise HTTPException(500, msg)
             return {

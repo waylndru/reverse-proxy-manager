@@ -25,7 +25,8 @@ def create_backend(data: schemas.BackendCreate, db: Session = Depends(get_db)):
         health_check_uri=data.health_check_uri, ssl_to_backend=data.ssl_to_backend,
         ssl_verify=data.ssl_verify, ssl_server_name=data.ssl_server_name,
         sticky_sessions=data.sticky_sessions, enabled=data.enabled,
-        extra_config=data.extra_config, **protection_values(data, None),
+        extra_config=data.extra_config, extra_nginx=data.extra_nginx, extra_caddy=data.extra_caddy,
+        **protection_values(data, None),
     )
     db.add(be)
     db.flush()
@@ -53,7 +54,8 @@ def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = D
 
     for key in ["name", "mode", "balance", "health_check", "health_check_interval",
                 "health_check_uri", "ssl_to_backend", "ssl_verify", "ssl_server_name",
-                "sticky_sessions", "enabled", "extra_config"]:
+                "sticky_sessions", "enabled", "extra_config",
+                "extra_nginx", "extra_caddy"]:
         setattr(be, key, getattr(data, key))
     for key, value in protection_values(data, be).items():
         setattr(be, key, value)
@@ -102,6 +104,7 @@ def clone_backend(backend_id: int, db: Session = Depends(get_db)):
         sticky_sessions=source.sticky_sessions,
         enabled=False,
         extra_config=source.extra_config,
+        extra_nginx=source.extra_nginx, extra_caddy=source.extra_caddy,
         forward_headers=source.forward_headers,
         security_headers=source.security_headers,
         compression=source.compression,

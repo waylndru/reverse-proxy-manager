@@ -7,8 +7,8 @@ import { describeInsight, describeEvent, insightLink, toneOf } from '../insights
 
 function headline() {
   const { live, backends } = store;
-  if (!live) return { state: 'idle', text: t('Reading the state of HAProxy') };
-  if (!live.ok) return { state: 'bad', text: t('HAProxy is not answering') };
+  if (!live) return { state: 'idle', text: t('Reading the state of {engine}') };
+  if (!live.ok) return { state: 'bad', text: t('{engine} is not answering') };
   const used = backends.filter(backend => backend.enabled);
   const down = used.filter(backend => serviceState(backend) === 'down');
   if (down.length === 1) return { state: 'bad', text: t('{name} is not answering', { name: titleOf(down[0]) }) };

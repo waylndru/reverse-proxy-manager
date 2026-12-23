@@ -1,6 +1,6 @@
 # Certificates
 
-HAProxy Manager supports self-signed and uploaded certificates plus Let's
+Reverse Proxy Manager supports self-signed and uploaded certificates plus Let's
 Encrypt issuance through HTTP-01 or Cloudflare DNS-01. Certificate operations
 do not attach a certificate to a frontend and do not apply the generated
 HAProxy configuration. Frontend changes still take effect only through
@@ -36,7 +36,7 @@ Create a least-privilege token:
 4. Select only the zones this manager must use.
 5. Create and copy the token.
 
-In HAProxy Manager open **Certificates**, **DNS accounts**. Add an account,
+In Reverse Proxy Manager open **Certificates**, **DNS accounts**. Add an account,
 enter the exact zone names and paste the token. The manager verifies the token,
 finds each exact active zone, creates a unique harmless verification TXT record
 and removes it immediately.
@@ -91,7 +91,7 @@ set, select its certificates and mark exactly one as **default**. Then select
 that set in one or more frontend editors. A set is reusable: several frontends
 may deliberately reference the same membership and default certificate.
 
-HAProxy Manager writes a content-addressed `crt-list` for each effective set:
+Reverse Proxy Manager writes a content-addressed `crt-list` for each effective set:
 
 ```text
 /opt/haproxy-manager/data/certs/crt-lists/set-<set-id>-<content-hash>.txt

@@ -1,12 +1,17 @@
-# HAProxy Manager
+# Reverse Proxy Manager
 
-A control room for one HAProxy server, drawn as a transit map. Every service is
+A control room for HAProxy, nginx or Caddy, drawn as a transit map. Every service is
 a line, every host name a stop, and the trains are real requests. It publishes
 a service in one form, turns scanners away, signs people in once for all
 services, and puts the previous configuration back by itself when a change
 breaks a site.
 
 ![Map: entry points, addresses, services and servers](docs/images/overview.png)
+
+Set your services up once and run them on the web server you like. Changing it
+later is a change like any other: reviewed, checked on every site, undone by
+itself if something breaks. This project used to be called HAProxy Manager; the
+names of its service, folder and commands stayed.
 
 The interface is in English and Russian, has light and dark themes and works on
 a phone.
@@ -37,7 +42,7 @@ a phone.
 - **Scanners are turned away** at the entrance after a few suspicious requests,
   without a reload. Block or let in any address with one click.
 - **One sign-in for all services.** People sign in once and open what you
-  allowed them. HAProxy checks the pass itself.
+  allowed them.
 - **Per service**: allowed networks, password at the door, request rate limit,
   maintenance page, security headers, compression.
 - **Second factor** for the manager itself, with recovery codes.
@@ -47,7 +52,7 @@ a phone.
 ### Changes things safely
 
 - **Review.** Every edit waits on the **Changes** page, in words and as a diff
-  of `haproxy.cfg`.
+  of the configuration file.
 - **Site check with automatic undo.** All published sites are requested before
   and after applying. If one that worked stops answering, the previous
   configuration returns at once.
@@ -58,8 +63,13 @@ a phone.
 
 ![Reviewing changes before applying them](docs/images/changes.png)
 
-### Manages HAProxy
+### Manages HAProxy, nginx and Caddy
 
+![Choosing, updating and changing the web server](docs/images/server.png)
+
+- **One setup, three servers.** Install, update and change the web server from
+  the browser. Plain TCP, SNI routing and TLS passthrough work on all of them.
+  See [what differs](docs/SERVERS.md).
 - **Publish a service**: enter where it runs and its public address, or let the
   manager **find applications in your network** and pick one.
 - **Servers**: load balancing, health checks, sticky visitors, draining and
@@ -69,7 +79,7 @@ a phone.
 - **Certificates**: Let’s Encrypt over HTTP-01 or Cloudflare DNS-01, wildcards,
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
-  the request, and what HAProxy answers.
+  the request, and what the web server answers.
 - **Telegram bot**: messages about trouble, and buttons to keep or undo a
   change, close a service for maintenance or see who is blocked.
 - **Import** of an existing `haproxy.cfg`. What has no field is kept in extra
@@ -93,14 +103,14 @@ a phone.
 ### One-line install
 
 Ubuntu 24.04, Debian 12 and Debian 13 are tested on every change. Any other
-Debian-based system with `systemd`, HAProxy 2.6 or newer and Python 3.10 or
-newer should work; the installer checks both versions. Ubuntu 22.04 ships
-HAProxy 2.4 and needs a [newer package](https://haproxy.debian.net) first.
+Debian-based system with `systemd` and Python 3.10 or newer should work. HAProxy
+must be 2.6 or newer; on Ubuntu 22.04, which ships 2.4, start with another
+server or a [newer package](https://haproxy.debian.net).
 
 Run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh | sudo bash
 ```
 
 The installer asks for the Web UI port (default `8888`), shows the selected
@@ -112,9 +122,12 @@ to open.
 For unattended installation:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
   | sudo bash -s -- --non-interactive --yes --port 8888
 ```
+
+To start with nginx or Caddy instead of HAProxy, add `--server nginx` or
+`--server caddy`.
 
 An unattended installation never generates or prints an administrator
 password. Web access remains locked until the owner is created on the server:
@@ -126,25 +139,25 @@ sudo haproxy-managerctl user create
 Or install from a clone:
 
 ```bash
-git clone https://github.com/waylndru/haproxy-manager-ui.git
-sudo bash haproxy-manager-ui/install.sh
+git clone https://github.com/waylndru/reverse-proxy-manager.git
+sudo bash reverse-proxy-manager/install.sh
 ```
 
 If you prefer to inspect the downloaded code before running it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh
 less bootstrap.sh
 sudo bash bootstrap.sh
 ```
 
 The installer will:
 1. Download the latest release to a temporary directory
-2. Install the system packages that are missing, among them `haproxy`,
+2. Install the system packages that are missing, among them the web server,
    `python3-venv`, `openssl` and `certbot`
 3. Create the unprivileged `haproxy-manager` service account
 4. Create a Python environment with pinned dependencies
-5. Install a root-owned helper that accepts only HAProxy/Certbot operations
+5. Install a root-owned helper that accepts a fixed list of operations
 6. Create a hardened systemd service with auto-start
 7. Set up the certbot deploy hook for auto-renewal
 8. Create the initial owner account or leave unattended installations locked
@@ -156,7 +169,7 @@ Run the same one-line command again, or `git pull` and `install.sh` in a clone
 kept outside `/opt/haproxy-manager`. The port, HTTPS mode, accounts, services,
 certificates and history stay as they are.
 
-- HAProxy keeps running and keeps its configuration, so published sites are not
+- The web server keeps running and keeps its configuration, so published sites are not
   interrupted. Only the manager stops for a few seconds, and with it the sign-in
   and status pages it serves.
 - The previous version, its database and settings are saved under
@@ -166,14 +179,14 @@ certificates and history stay as they are.
 - An installation that still uses plain HTTP keeps doing so in unattended
   updates; pass `--tls` to switch.
 
-Afterwards open **Changes**. When a new version generates a better HAProxy
+Afterwards open **Changes**. When a new version generates a better
 configuration, the difference is shown there and waits for **Apply**.
 
 To install a certain release, branch or commit, name it in `HPM_REF`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/waylndru/haproxy-manager-ui/main/bootstrap.sh \
-  | sudo HPM_REF=v2.3.0 bash
+curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
+  | sudo HPM_REF=v3.0.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -203,7 +216,7 @@ root. Set `HOST` and `PORT` explicitly when needed.
 1. Open `https://<server-ip>:8888` and sign in.
 2. If HAProxy already has a configuration, open **Settings, Import**, take it
    from the server, look through the warnings and import it.
-3. Edit or publish services. HAProxy does not know about edits yet.
+3. Edit or publish services. The web server does not know about edits yet.
 4. Open **Changes**, review them and press **Apply**.
 
 Live requests and exact rates appear after the first apply, because it adds a
@@ -212,6 +225,7 @@ configuration.
 
 ## Documentation
 
+- [HAProxy, nginx and Caddy: changing, updating, differences](docs/SERVERS.md)
 - [Protection, sign-in page and status page](docs/ACCESS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
 - [Authentication and account recovery](docs/AUTHENTICATION.md)
@@ -225,7 +239,7 @@ configuration.
 Passing a host name through (**Entry points**, open an encrypted entry point,
 **Pass a host name through**) is for applications that must own and renew their own
 certificates, while sharing a public TLS listener with applications terminated by
-HAProxy. Typical targets include Exchange/IIS, a NAS, another reverse proxy, or a
+the web server. Typical targets include Exchange/IIS, a NAS, another reverse proxy, or a
 Kubernetes ingress.
 
 For each route choose an existing HTTP frontend with SSL enabled, enter one or
@@ -234,7 +248,7 @@ more SNI domains, and configure the target address/port. The manager generates:
 ```
 public :443 TCP/SNI dispatcher
   ├─ selected domains → target :443 without TLS decryption
-  └─ all other domains → internal HAProxy TLS termination → existing HTTP rules
+  └─ all other domains → internal TLS termination → existing HTTP rules
 ```
 
 Browsers like to reuse a connection for another name covered by the same
@@ -254,16 +268,16 @@ Safety checks reject duplicate/overlapping exact and wildcard SNI domains,
 wildcard HTTP-01 routes, loopback targets, missing port-80 listeners, reserved
 proxy-name collisions, and deletion of a frontend still used by Passthrough.
 
-Nothing reaches HAProxy until the changes are applied on the **Changes** page.
+Nothing reaches the web server until the changes are applied on the **Changes** page.
 
 ## SSL / Let's Encrypt (without downtime)
 
-The system uses **webroot** method — HAProxy stays running during certificate issuance:
+The system uses **webroot** method — the web server stays running during certificate issuance:
 
 ```
 Certbot --webroot → writes challenge to /var/www/acme/
                                   ↓
-Let's Encrypt → HTTP request → HAProxy (port 80)
+Let's Encrypt → HTTP request → web server (port 80)
                                   ↓ ACL: /.well-known/acme-challenge/
                           backend acme_challenge
                                   ↓
@@ -273,12 +287,12 @@ Let's Encrypt → HTTP request → HAProxy (port 80)
 
 **Prerequisites for Let's Encrypt:**
 - An HTTP frontend on port 80 must exist and be active
-- Config must be applied to HAProxy before requesting a certificate
+- Config must be applied before requesting a certificate
 - Domain must resolve to this server's IP
 
 **Auto-renewal:** certbot's systemd timer runs twice daily. After renewal, a deploy hook:
-1. Rebuilds the combined PEM (cert + key) for HAProxy
-2. Runs `systemctl reload haproxy`
+1. Rebuilds the combined PEM (cert + key)
+2. Reloads the web server in use
 
 ## SNI routing example (mail servers)
 
@@ -291,7 +305,7 @@ For multiple mail servers behind one IP on port 443:
    - Type: **SNI**, Match: `mail2.example.com` -> Backend: `bk_mail2`
 4. Apply the changes
 
-Generated config:
+Generated for HAProxy:
 ```
 frontend ft_mail
     bind *:443
@@ -319,13 +333,15 @@ frontend ft_mail
   `haproxy-manager` user.
 - Application code and the privileged helper are owned by root and are not
   writable by the service account.
-- Changes to `/etc/haproxy`, HAProxy service control and Certbot run through
+- Changes to the configuration, service control, packages and Certbot run through
   `/usr/local/sbin/haproxy-manager-privileged`.
 - The helper accepts a fixed command set and bounded stdin, writes atomically
   and rolls back when reload fails. Before HAProxy parses a configuration, the
   helper refuses everything that could run code or cross the privilege boundary
   (Lua, `program`, external checks, extra stats sockets, other users, files the
-  service account can write). `haproxy -c` itself runs without root.
+  service account can write). `haproxy -c` itself runs without root. For nginx only
+  known directives pass, and Caddy runs as an account of its own that sees
+  nothing but the certificates it serves.
 - Certificate private keys and combined PEM files use mode `0600`.
 - systemd isolates temporary files, home directories, devices, kernel controls
   and read-only system paths.
@@ -390,6 +406,7 @@ copies you set up.
 | Path | Contents |
 | --- | --- |
 | `app/haproxy.py`, `app/protection.py` | Generate `haproxy.cfg` |
+| `app/engines/` | nginx and Caddy: translation, statistics, health checks, updates |
 | `app/changes.py`, `app/sitecheck.py`, `app/restore.py` | Review, apply, check sites, undo |
 | `app/metrics.py`, `app/accesslog.py`, `app/journal.py` | Live figures, requests, history and events |
 | `app/trace.py`, `app/insights.py`, `app/notify.py` | Route check, findings, notifications |
@@ -416,17 +433,20 @@ node tests/check_static_js.mjs
 
 CI also takes clean Ubuntu and Debian systems, installs an older release with the
 one-line command, updates it, breaks an update on purpose and checks that
-nothing was lost (`tests/install.sh`).
+nothing was lost (`tests/install.sh`). There the sites then move from HAProxy to
+nginx, to Caddy and back through the API (`tests/servers.py`), and 161 requests of
+every kind must get the same answers from all three (`tests/engines.py`).
 
 ## Ports used
 
 | Port | Service |
 |------|---------|
-| 8888 | HAProxy Manager web UI (configurable) |
+| 8888 | Web UI (configurable) |
 | 8402 | ACME challenge server (localhost only) |
-| 8403/udp | Copy of the HAProxy access log for the live view (localhost only) |
-| 8405 | Sign-in and status pages, published by HAProxy (localhost only) |
+| 8403/udp | Copy of the access log for the live view (localhost only) |
+| 8405 | Sign-in and status pages, published by the web server (localhost only) |
 | 8404 | HAProxy stats page (configurable in Settings) |
+| 19000 + route ID | One passed-through target, nginx only (localhost only) |
 | 18000 + frontend ID | Generated localhost-only TLS termination listener when Passthrough is active |
 
 ## License

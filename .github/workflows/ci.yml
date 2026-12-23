@@ -34,7 +34,7 @@ jobs:
   install:
     name: install on ${{ matrix.system }}, from ${{ matrix.from }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,5 +52,5 @@ jobs:
           docker run -d --name machine --privileged --cgroupns=host \
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /tmp:exec -v "$PWD:/source:ro" clean
           timeout 60 docker exec machine sh -c 'until systemctl list-units >/dev/null 2>&1; do sleep 1; done'
-      - name: Install, update, break an update
-        run: docker exec -e HPM_DISPOSABLE=yes machine timeout 600 bash /source/tests/install.sh ${{ matrix.from }}
+      - name: Install, update, break an update, change the web server
+        run: docker exec -e HPM_DISPOSABLE=yes machine timeout 1500 bash /source/tests/install.sh ${{ matrix.from }}

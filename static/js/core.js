@@ -5,10 +5,12 @@ import ru from './ru.js';
 export const language = document.documentElement.lang;
 
 /** Translate an English source string and fill in {placeholders}. */
+const ENGINES = { haproxy: 'HAProxy', nginx: 'nginx', caddy: 'Caddy' };
+/** Every text may name the web server in use as {engine}. */
+export const engineName = (name = store.live?.engine) => ENGINES[name] || 'HAProxy';
 export function t(text, values) {
   let result = language === 'ru' ? ru[text] ?? text : text;
-  if (values) result = result.replace(/\{(\w+)\}/g, (match, key) => values[key] ?? match);
-  return result;
+  return result.includes('{') ? result.replace(/\{(\w+)\}/g, (match, key) => values?.[key] ?? (key === 'engine' ? engineName() : match)) : result;
 }
 
 const plural = new Intl.PluralRules(language);
@@ -17,7 +19,7 @@ export function tn(text, count, values) {
   const forms = t(text).split('|');
   const rule = plural.select(count);
   const index = forms.length === 3 ? { one: 0, few: 1 }[rule] ?? 2 : rule === 'one' ? 0 : 1;
-  return forms[index].replace(/\{(\w+)\}/g, (match, key) => ({ n: number(count), ...values })[key] ?? match);
+  return forms[index].replace(/\{(\w+)\}/g, (match, key) => ({ n: number(count), engine: engineName(), ...values })[key] ?? match);
 }
 
 // ---- formatting ----

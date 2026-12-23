@@ -1,0 +1,123 @@
+"""Checks servers for nginx and Caddy the way HAProxy does it by itself."""
+
+import re
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from .. import sitecheck
+from . import applied, live
+
+FALL = 3
+RISE = 2
+TIMEOUT = 5.0
+
+
+def _seconds(value: str) -> float:
+    match = re.fullmatch(r"(\d+)(ms|s|m|h)?", str(value or ""))
+    if not match:
+        return 5.0
+    return max(1.0, int(match[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[match[2] or "ms"])
+
+
+def wanted() -> dict[str, dict]:
+    """Everything the running configuration asks to check, by "service/server"."""
+    tables = applied.tables()
+    backends = {row["id"]: row for row in tables.get("backends", []) if row["enabled"]}
+    result = {}
+    for server in tables.get("servers", []):
+        backend = backends.get(server["backend_id"])
+        if backend and server["enabled"] and server["check"]:
+            result[f"{backend['name']}/{server['name']}"] = {
+                "address": server["address"].strip("[]"), "port": server["port"],
+                "every": _seconds(backend["health_check_interval"]),
+                "tls": bool(server["ssl"] or backend["ssl_to_backend"]),
+                "path": backend["health_check_uri"] if backend["mode"] == "http" and backend["health_check"] else "",
+            }
+    for route in tables.get("passthrough_routes", []):
+        if route["enabled"] and route["health_check"]:
+            result[f"hpm_pt_tls_{route['id']}/passthrough_target"] = {
+                "address": route["target_address"], "port": route["target_port"], "every": 2.0,
+                "tls": False, "path": "",
+            }
+    return result
+
+
+def look(item: dict) -> tuple[bool, str, str]:
+    """Whether the server is fine, a code like the ones of HAProxy, and words."""
+    timeout = min(TIMEOUT, item["every"])
+    if not item["path"]:
+        try:
+            socket.create_connection((item["address"], item["port"]), timeout).close()
+            return True, "L4OK", ""
+        except TimeoutError:
+            return False, "L4TOUT", "timeout"
+        except OSError as exc:
+            return False, "L4CON", exc.strerror or str(exc)
+    result = sitecheck.probe(
+        item["address"], item["port"], tls=item["tls"], host=item["address"], path=item["path"], timeout=timeout,
+    )
+    if result["status"]:
+        fine = 200 <= result["status"] < 400
+        return fine, "L7OK" if fine else "L7STS", str(result["status"])
+    return False, "L7TOUT" if result["error"] == "timeout" else "L4CON", result["error"] or ""
+
+
+class Prober:
+    def __init__(self) -> None:
+        self.states: dict[str, dict] = {}
+        self._wake = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="health", daemon=True).start()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def failed(self) -> set[str]:
+        return {name for name, state in self.states.items() if state["up"] is False}
+
+    def _loop(self) -> None:
+        from .. import runtime
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="health") as pool:
+            while True:
+                try:
+                    if live() == "haproxy":
+                        self.states = {}
+                        self._wake.wait(30)
+                    elif self.round(pool):
+                        runtime.sync()
+                except Exception as exc:  # keep checking after any surprise
+                    print(f"health: {type(exc).__name__}: {exc}", flush=True)
+                self._wake.wait(0.5)
+                self._wake.clear()
+
+    def round(self, pool) -> bool:
+        """Check what is due; returns whether any server changed its state."""
+        items, now = wanted(), time.monotonic()
+        states = {
+            name: self.states.get(name) or {"up": None, "streak": 0, "next": 0.0, "since": time.time(), "code": "", "text": ""}
+            for name in items
+        }
+        due = [name for name in items if states[name]["next"] <= now]
+        changed = states.keys() != self.states.keys()
+        for name, (fine, code, text) in zip(due, pool.map(look, [items[name] for name in due])):
+            state = states[name]
+            state.update(code=code, text=text, next=now + items[name]["every"])
+            if state["up"] is None:
+                state["up"], changed = fine, True
+                continue
+            if fine == state["up"]:
+                state["streak"] = 0
+                continue
+            state["streak"] += 1
+            if state["streak"] >= (RISE if fine else FALL):
+                state.update(up=fine, streak=0, since=time.time())
+                changed = True
+        self.states = states
+        return changed
+
+
+prober = Prober()

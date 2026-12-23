@@ -8,6 +8,11 @@
 | HAProxy statistics page on localhost | The same, with less detail | Until then, if the page is enabled |
 | Access log copy, UDP `127.0.0.1:8403` | Requests page, traffic by host name | After the first apply |
 
+nginx and Caddy have no such socket. For them requests and bytes are counted
+from the access log, open connections come from the system, and the manager
+checks the servers itself: three failures take a server out, two answers bring it
+back.
+
 The socket has the `user` level: it can read statistics and nothing else.
 Draining or stopping a server goes through the privileged helper.
 
@@ -17,7 +22,7 @@ every 10 seconds otherwise.
 ## When a service counts as working
 
 A server that accepts connections may still answer every request with an error.
-So the manager opens every published site through HAProxy once a minute, and
+So the manager opens every published site through the web server once a minute, and
 also counts the answers real visitors get. For a service behind a sign-in or a
 network limit it asks the server directly.
 
@@ -61,7 +66,7 @@ erases the history and nothing else.
 - Webhook: every event is sent as a JSON `POST` with `kind`, `severity`,
   `subject`, `data`, `ts` and a readable `text`.
 
-Messages are sent when a server or HAProxy itself stops or returns, a
+Messages are sent when a server or the web server itself stops or returns, a
 certificate is about to expire, a site starts or stops answering with errors,
 a nightly copy fails, and a configuration is rolled back. A weekly summary can
 be switched on.
@@ -76,7 +81,7 @@ messages itself, no port has to be open.
 
 ## Applying with a safety net
 
-1. Every published host name is requested through HAProxy.
+1. Every published host name is requested through the web server.
 2. The new configuration is validated, installed and loaded.
 3. The same requests are repeated. A site counts as broken when it answered
    before and now gives no answer or a 5xx error. Sites the new configuration

@@ -20,7 +20,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
-from . import haproxy, journal, models
+from . import engines, haproxy, journal, models
 from .database import SessionLocal
 
 SETTINGS = {
@@ -31,6 +31,8 @@ SECRETS = ("offsite_password", "offsite_passphrase")
 NAME_RE = re.compile(r"haproxy-manager-\d{8}-\d{6}\.tar\.gz\.enc")
 CIPHER = ["-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-md", "sha256"]
 FOLDERS = ("certs", "applied", "portal")
+# Kept in a copy for reading only, by whichever server was in use.
+CONFIG_NAMES = {"haproxy.cfg", "nginx.conf", "caddy.json"}
 _lock = threading.Lock()
 
 
@@ -60,9 +62,9 @@ def _archive() -> bytes:
                 (f"data/{path.relative_to(data)}", path)
                 for path in sorted((data / folder).rglob("*")) if path.is_file() and not path.is_symlink()
             ]
-        live = Path(haproxy.HAPROXY_CONFIG)
+        live = engines.config_path(engines.live())
         if live.is_file():
-            files.append(("haproxy.cfg", live))
+            files.append((live.name, live))
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             def add(name: str, content: bytes) -> None:
                 entry = tarfile.TarInfo(name)
@@ -115,7 +117,7 @@ def unpack(content: bytes, passphrase: str) -> dict[str, bytes]:
     allowed = {f"data/{folder}" for folder in FOLDERS}
     for name in files:
         path = Path(name)
-        inside = name in {"data/haproxy_manager.db", "haproxy.cfg"} or "/".join(path.parts[:2]) in allowed
+        inside = name in {"data/haproxy_manager.db", *CONFIG_NAMES} or "/".join(path.parts[:2]) in allowed
         if path.is_absolute() or ".." in path.parts or not inside:
             raise ValueError(f"Unexpected file in the copy: {name}")
     return files
@@ -284,7 +286,7 @@ def restore_files(files: dict[str, bytes]) -> list[str]:
     base = haproxy.DATA_DIR.parent
     written = []
     for name, content in sorted(files.items()):
-        if name == "haproxy.cfg":
+        if name in CONFIG_NAMES:
             continue  # generated again from the database
         path = base / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

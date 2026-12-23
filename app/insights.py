@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import models, protection, runtime, trace
+from . import engines, models, protection, runtime, trace
 from .metrics import collector
 from .accesslog import access_log
 from .watch import site_watch
@@ -132,7 +132,8 @@ def collect(db: Session) -> list[dict]:
                 certificate.id, domain=certificate.domain, days=days)
 
     if (
-        settings.get("stats_enabled") == "true"
+        engines.selected(db) == "haproxy"
+        and settings.get("stats_enabled") == "true"
         and settings.get("stats_user") == "admin"
         and settings.get("stats_pass") == "admin"
     ):

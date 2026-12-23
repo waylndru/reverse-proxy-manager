@@ -2,11 +2,12 @@ import { html, useState, useEffect, Lamp, Action, Button, Field, Text, Num, Area
 import { t, tn, store, update, api, attempt, refresh, language, dateTime, duration, number, bytes, toast } from '../core.js';
 import { setTheme, signOut } from '../app.js';
 import { Copies } from './copies.js';
+import { Engines } from './engines.js';
 import { SecondFactor } from './second-factor.js';
 
-const SECTIONS = [['haproxy', 'HAProxy'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import'], ['account', 'Account'], ['look', 'Appearance']];
+const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import'], ['account', 'Account'], ['look', 'Appearance']];
 
-function Haproxy() {
+function Server() {
   const settings = useLoad(() => api('/settings'), []);
   const status = useLoad(() => api('/status'), []);
   const info = useLoad(() => api('/live/info'), []);
@@ -15,7 +16,7 @@ function Haproxy() {
   const change = patch => setForm(value => ({ ...value, ...patch }));
   const control = async (action, question) => {
     if (question && !await confirmAction(question)) return;
-    await attempt(() => api(`/haproxy/${action}`, 'POST'), t('Done')); status.reload(); info.reload();
+    await attempt(() => api(`/server/${action}`, 'POST'), t('Done')); status.reload(); info.reload();
   };
   const save = async () => {
     const { stats_pass, stats_enabled, global_maxconn, stats_port, config_backup_limit, ...rest } = form;
@@ -24,21 +25,22 @@ function Haproxy() {
     if (await attempt(() => api('/settings', 'PUT', body), t('Saved. Apply the changes to put them to work.'))) { settings.reload(); await refresh(); }
   };
   const running = status.data?.running;
+  const native = store.live?.engine === 'haproxy' || !store.live;
   const data = info.data || {};
   const statsOn = form && (form.stats_enabled === true || form.stats_enabled === 'true');
-  return html`<section class="plate"><h2><${Lamp} state=${running ? 'ok' : status.data ? 'bad' : 'idle'} />${running === false ? t('HAProxy is stopped') : t('HAProxy is running')}</h2>
-      <dl class="facts"><div><dt>${t('Version')}</dt><dd>${(data.version || status.data?.version.match(/version (\S+)/)?.[1] || '–').split('-')[0]}</dd></div><div><dt>${t('Since the last reload')}</dt><dd>${data.uptime != null ? duration(data.uptime) : '–'}</dd></div>
-        <div><dt>${t('Connections')}</dt><dd>${data.max_connections ? `${number(data.connections)} / ${number(data.max_connections)}` : '–'}</dd></div><div><dt>${t('Load')}</dt><dd>${data.idle_percent != null ? `${100 - data.idle_percent}%` : '–'}</dd></div></dl>
+  return html`<${Engines} /><section class="plate"><h2><${Lamp} state=${running ? 'ok' : status.data ? 'bad' : 'idle'} />${running === false ? t('{engine} is stopped') : t('{engine} is running')}</h2>
+      <dl class="facts"><div><dt>${t('Version')}</dt><dd>${(data.version || status.data?.version || '–').split('-')[0]}</dd></div><div><dt>${t('Since the last reload')}</dt><dd>${data.uptime != null ? duration(data.uptime) : '–'}</dd></div>
+        <div><dt>${t('Connections')}</dt><dd>${data.connections == null ? '–' : data.max_connections ? `${number(data.connections)} / ${number(data.max_connections)}` : number(data.connections)}</dd></div>${data.idle_percent != null && html`<div><dt>${t('Load')}</dt><dd>${100 - data.idle_percent}%</dd></div>`}</dl>
       <div class="actions">${running === false ? html`<${Action} kind="primary" onClick=${() => control('start')}>${t('Start')}<//>` : html`<${Action} onClick=${() => control('reload')} title=${t('Rereads the configuration without dropping connections')}>${t('Reload')}<//>
-        <${Action} onClick=${() => control('restart', { title: t('Restart HAProxy?'), text: t('All current connections will be dropped.'), action: t('Restart') })}>${t('Restart')}<//><${Action} kind="danger" onClick=${() => control('stop', { title: t('Stop HAProxy?'), text: t('All sites will stop opening until you start it again.'), action: t('Stop') })}>${t('Stop')}<//>`}</div></section>
+        <${Action} onClick=${() => control('restart', { title: t('Restart {engine}?'), text: t('All current connections will be dropped.'), action: t('Restart') })}>${t('Restart')}<//><${Action} kind="danger" onClick=${() => control('stop', { title: t('Stop {engine}?'), text: t('All sites will stop opening until you start it again.'), action: t('Stop') })}>${t('Stop')}<//>`}</div></section>
     ${form && html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await save(); }}><h2>${t('Limits and timeouts')}</h2>
       <div class="form-grid"><${Field} label=${t('Connection limit')}><${Num} min="1" value=${form.global_maxconn} onInput=${global_maxconn => change({ global_maxconn })} required /><//>
         ${[['timeout_connect', 'Connecting to a server'], ['timeout_client', 'Silence from a visitor'], ['timeout_server', 'Silence from a server'], ['timeout_tunnel', 'Silence in WebSocket and TCP']].map(([key, name]) => html`<${Field} key=${key} label=${t(name)}><${Text} class="mono" value=${form[key]} onInput=${value => change({ [key]: value })} required /><//>`)}
         <${Field} label=${t('Earlier configurations to keep')}><${Num} min="5" max="500" value=${form.config_backup_limit} onInput=${config_backup_limit => change({ config_backup_limit })} required /><//></div>
-      <h2>${t('HAProxy statistics page')}</h2><${Switch} checked=${statsOn} onChange=${stats_enabled => change({ stats_enabled })} label=${t('Open the built-in page')} hint=${t('Not needed for this interface')} />
+      ${native && html`<h2>${t('HAProxy statistics page')}</h2><${Switch} checked=${statsOn} onChange=${stats_enabled => change({ stats_enabled })} label=${t('Open the built-in page')} hint=${t('Not needed for this interface')} />
       ${statsOn && html`<div class="form-grid"><${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${form.stats_port} onInput=${stats_port => change({ stats_port })} /><//><${Field} label=${t('User name')}><${Text} value=${form.stats_user} onInput=${stats_user => change({ stats_user })} /><//>
         <${Field} label=${t('Password')}><${Text} type="password" autocomplete="new-password" placeholder=${t('Password is set')} value=${form.stats_pass} onInput=${stats_pass => change({ stats_pass })} /><//></div>`}
-      <h2>${t('Extra HAProxy directives')}</h2><${Field} wide label="global"><${Area} class="mono" rows="3" value=${form.global_extra} onInput=${global_extra => change({ global_extra })} /><//><${Field} wide label="defaults"><${Area} class="mono" rows="3" value=${form.defaults_extra} onInput=${defaults_extra => change({ defaults_extra })} /><//>
+      <h2>${t('Extra HAProxy directives')}</h2><${Field} wide label="global"><${Area} class="mono" rows="3" value=${form.global_extra} onInput=${global_extra => change({ global_extra })} /><//><${Field} wide label="defaults"><${Area} class="mono" rows="3" value=${form.defaults_extra} onInput=${defaults_extra => change({ defaults_extra })} /><//>`}
       <footer class="form-foot"><button class="button primary" type="submit">${t('Save')}</button></footer></form>`}`;
 }
 
@@ -48,7 +50,7 @@ function Notifications() {
   useEffect(() => { if (data) setForm({ telegram_token: '', telegram_chat: data.telegram_chat, webhook: data.webhook, bot: data.bot, weekly: data.weekly, set: data.telegram_token_set }); }, [data]);
   if (!form) return null;
   const save = () => api('/notifications', 'PUT', { telegram_chat: form.telegram_chat, webhook: form.webhook, bot: form.bot, weekly: form.weekly, language, ...(form.telegram_token ? { telegram_token: form.telegram_token } : !form.set ? { telegram_token: '' } : {}) });
-  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await attempt(save, t('Saved')); }}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when HAProxy itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
+  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await attempt(save, t('Saved')); }}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when {engine} itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
     <div class="form-grid"><${Field} label=${t('Telegram bot token')} hint=${t('Create a bot with @BotFather')}><${Text} type="password" autocomplete="off" placeholder=${form.set ? t('Token is set') : '123456:ABC…'} value=${form.telegram_token} onInput=${telegram_token => setForm({ ...form, telegram_token })} /><//>
       <${Field} label=${t('Telegram chat ID')}><${Text} class="mono" value=${form.telegram_chat} onInput=${telegram_chat => setForm({ ...form, telegram_chat })} /><//></div>
     ${form.set && html`<${Switch} checked=${false} onChange=${() => setForm({ ...form, set: false, telegram_token: '' })} label=${t('Forget the saved token')} />`}
@@ -66,7 +68,7 @@ function Import() {
   const load = async () => { const result = await attempt(() => api('/import/current')); if (result) { setText(result.config); setPreview(null); } };
   const parse = async () => { const result = await attempt(() => api('/import/parse', 'POST', { config: text })); if (result) setPreview(result); };
   const run = async () => {
-    if (clear && !await confirmAction({ title: t('Replace everything saved here?'), text: t('Current services and entry points will be deleted. HAProxy keeps working as before until you apply the changes.'), action: t('Replace') })) return;
+    if (clear && !await confirmAction({ title: t('Replace everything saved here?'), text: t('Current services and entry points will be deleted. {engine} keeps working as before until you apply the changes.'), action: t('Replace') })) return;
     const result = await attempt(() => api('/import/apply', 'POST', { config: text, clear_existing: clear }), t('Imported'));
     if (result) { setDone(result); setPreview(null); await refresh(); }
   };
@@ -101,7 +103,7 @@ function Look() {
 }
 
 export function Settings({ target }) {
-  const current = SECTIONS.some(([id]) => id === target) ? target : 'haproxy';
-  const Part = { haproxy: Haproxy, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look }[current];
+  const current = SECTIONS.some(([id]) => id === target) ? target : 'server';
+  const Part = { server: Server, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look }[current];
   return html`<header class="page-head"><h1>${t('Settings')}</h1></header><nav class="tabs" aria-label=${t('Settings')}>${SECTIONS.map(([id, name]) => html`<a key=${id} href="#/settings/${id}" aria-current=${id === current ? 'page' : undefined}>${t(name)}</a>`)}</nav><div class="stack narrow"><${Part} /></div>`;
 }

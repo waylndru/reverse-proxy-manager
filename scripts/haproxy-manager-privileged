@@ -50,6 +50,66 @@ HAPROXY = "/usr/sbin/haproxy"
 SYSTEMCTL = "/usr/bin/systemctl"
 CERTBOT = "/usr/bin/certbot"
 OPENSSL = "/usr/bin/openssl"
+APT_GET = "/usr/bin/apt-get"
+DPKG_QUERY = "/usr/bin/dpkg-query"
+JOURNALCTL = "/usr/bin/journalctl"
+SS = "/usr/bin/ss"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+WANTED = Path("/etc/systemd/system/multi-user.target.wants")
+SOURCES = Path("/etc/apt/sources.list.d")
+LIBRARY = Path("/usr/local/lib/reverse-proxy-manager")
+KEYS = LIBRARY / "keys"
+ENGINE_DIR = Path("/etc/reverse-proxy-manager")
+ENGINES = {
+    "haproxy": {"label": "HAProxy", "unit": "haproxy.service", "binary": HAPROXY},
+    "nginx": {
+        "label": "nginx", "unit": "reverse-proxy-nginx.service", "binary": "/usr/sbin/nginx",
+        "config": ENGINE_DIR / "nginx" / "nginx.conf", "active": ENGINE_DIR / "nginx" / "active.conf",
+    },
+    "caddy": {
+        "label": "Caddy", "unit": "reverse-proxy-caddy.service", "binary": str(LIBRARY / "caddy"),
+        "config": ENGINE_DIR / "caddy" / "caddy.json", "active": ENGINE_DIR / "caddy" / "active.json",
+    },
+}
+# Web servers that may be asked to give up their ports. Everything else is left alone.
+WEB_SERVERS = {"nginx.service", "caddy.service", "apache2.service", "haproxy.service", "lighttpd.service"}
+HAPROXY_BRANCH = "3.2"  # the current branch with long support
+NGINX_STREAM = Path("/usr/lib/nginx/modules/ngx_stream_module.so")
+CADDY_USER = "reverse-proxy-caddy"
+CADDY_CERTIFICATES = ENGINE_DIR / "caddy" / "certs"
+CADDY_PLUGINS = ("github.com/mholt/caddy-l4", "github.com/mholt/caddy-ratelimit")
+ACCESS_LOG_ADDRESS = "127.0.0.1:8403"
+CADDY_ADMIN = {"listen": "unix//run/reverse-proxy-caddy/admin.sock", "config": {"persist": False}}
+CADDY_LOG = {"output": "net", "address": f"udp/{ACCESS_LOG_ADDRESS}", "soft_start": True}
+BACKUP_RE = re.compile(r"(haproxy|nginx|caddy)_\d{8}_\d{6}(?:_\d{6})?\.(?:cfg|conf|json)")
+NGINX_FIXED = {
+    "user": [["www-data"]], "pid": [["/run/reverse-proxy-nginx.pid"]], "error_log": [["stderr", "warn"]],
+    "root": [["/var/empty"]],
+    "proxy_ssl_trusted_certificate": [["/etc/ssl/certs/ca-certificates.crt"]],
+}
+NGINX_ALLOWED = {
+    "worker_processes", "worker_rlimit_nofile", "worker_connections", "events", "http", "stream", "server",
+    "location", "upstream", "map", "geo", "if", "set", "return", "rewrite", "break", "listen", "server_name",
+    "server_tokens", "log_format", "default_type", "types", "internal", "allow", "deny", "satisfy", "try_files",
+    "error_page", "auth_request", "auth_request_set", "add_header", "add_trailer", "expires", "etag", "zone",
+    "least_conn", "hash", "ip_hash", "random", "keepalive", "merge_slashes", "underscores_in_headers",
+    "send_timeout", "reset_timedout_connection", "tcp_nodelay", "tcp_nopush", "sendfile", "charset",
+    "large_client_header_buffers", "server_names_hash_max_size", "server_names_hash_bucket_size",
+    "map_hash_max_size", "map_hash_bucket_size", "variables_hash_max_size", "set_real_ip_from",
+    "real_ip_header", "real_ip_recursive", "absolute_redirect", "port_in_redirect", "server_name_in_redirect",
+    "max_ranges", "limit_except", "resolver", "resolver_timeout", "chunked_transfer_encoding", "stub_status",
+    "lingering_close", "lingering_time", "lingering_timeout", "http2", "ignore_invalid_headers", "preread_timeout",
+}
+NGINX_PREFIXES = ("proxy_", "ssl_", "gzip", "limit_", "client_", "keepalive_", "sub_filter", "grpc_", "http2_")
+NGINX_DENIED = {
+    "proxy_store", "proxy_store_access", "proxy_temp_path", "proxy_cache_path", "client_body_temp_path",
+    "client_body_in_file_only", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "ssl_password_file",
+    "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_conf_command",
+    "ssl_conf_command", "ssl_engine", "ssl_dhparam", "ssl_client_certificate", "ssl_trusted_certificate",
+    "ssl_stapling_file", "ssl_session_ticket_key", "ssl_crl", "proxy_ssl_crl", "ssl_ocsp_responder",
+}
+# Directives that name files, also in versions of nginx that do not exist yet.
+NGINX_FILES = re.compile(r"_(key_log|store|store_access|temp_path|cache_path|password_file|conf_command|file|path)$")
 MAX_CONFIG_BYTES = 2_000_000
 MAX_JSON_BYTES = 64_000
 DOMAIN_RE = re.compile(
@@ -109,10 +169,13 @@ def run(
     *,
     timeout: int = 30,
     unprivileged: bool = False,
+    account: str = "",
+    extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     identity = {}
-    if unprivileged and os.geteuid() == 0:
-        uid, gid = app_ids()
+    if (unprivileged or account) and os.geteuid() == 0:
+        entry = pwd.getpwnam(account or APP_USER)
+        uid, gid = entry.pw_uid, entry.pw_gid
         identity = {"user": uid, "group": gid, "extra_groups": []}
     return subprocess.run(
         command,
@@ -124,6 +187,8 @@ def run(
             "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
+            "HOME": "/nonexistent",
+            **(extra or {}),
         },
         **identity,
     )
@@ -392,16 +457,18 @@ def make_backup() -> Path | None:
     The matching desired-state snapshot is attached by the web application,
     which knows the state that produced the configuration being replaced.
     """
-    if not HAPROXY_CONFIG.exists():
+    engine = live_engine()
+    live = HAPROXY_CONFIG if engine == "haproxy" else Path(ENGINES[engine]["config"])
+    if not live.exists():
         return None
-    content = HAPROXY_CONFIG.read_bytes()
+    content = live.read_bytes()
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    backup_path = BACKUP_DIR / f"haproxy_{timestamp}.cfg"
+    backup_path = BACKUP_DIR / f"{engine}_{timestamp}{live.suffix}"
     with as_app_user():
         write_owned_file(backup_path, content, 0o640)
         backups = sorted(
-            BACKUP_DIR.glob("haproxy_*.cfg"),
-            key=lambda item: item.name,
+            (path for path in BACKUP_DIR.iterdir() if BACKUP_RE.fullmatch(path.name)),
+            key=lambda item: item.name.split("_", 1)[1],
             reverse=True,
         )
         # Application settings enforce the configured retention after a
@@ -443,7 +510,9 @@ def apply_config(reload_service: bool) -> None:
             candidate.unlink(missing_ok=True)
         fsync_directory(HAPROXY_CONFIG.parent)
         if reload_service:
-            result = run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+            # A server that was stopped starts with the new configuration.
+            action = "reload" if is_active("haproxy.service") else "start"
+            result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
             if result.returncode != 0:
                 restore_previous(previous)
                 run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
@@ -463,6 +532,583 @@ def control_haproxy(action: str) -> None:
     result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
     require_success(result, f"HAProxy {action}")
     print(f"HAProxy {action} completed")
+
+
+# --- nginx and Caddy ----------------------------------------------------------
+
+def engine_name(value: object) -> str:
+    if value not in ENGINES:
+        raise HelperError("Unknown web server")
+    return str(value)
+
+
+def live_engine() -> str:
+    """The server that starts with the machine; the same rule as in the application."""
+    for name in ("nginx", "caddy"):
+        if (WANTED / ENGINES[name]["unit"]).is_symlink():
+            return name
+    return "haproxy"
+
+
+def nginx_directives(text: str):
+    """Yield (context, words) for every directive the way nginx splits them."""
+    context: list[str] = []
+    words: list[str] = []
+    index, length = 0, len(text)
+    while index < length:
+        char = text[index]
+        if char in " \t\r\n":
+            index += 1
+        elif char == "#":
+            index = text.find("\n", index)
+            index = length if index < 0 else index
+        elif char in ";{":
+            if not words:
+                raise HelperError("Unexpected symbol in the nginx configuration")
+            yield tuple(context), words
+            if char == "{":
+                context.append(words[0])
+            words = []
+            index += 1
+        elif char == "}":
+            if words or not context:
+                raise HelperError("Unexpected end of a block in the nginx configuration")
+            context.pop()
+            index += 1
+        else:
+            word = []
+            quote = char if char in "\"'" else ""
+            index += bool(quote)
+            while index < length:
+                char = text[index]
+                if char == "\\" and index + 1 < length:
+                    word.append(text[index + 1] if text[index + 1] in "\\\"'" else text[index:index + 2])
+                    index += 2
+                    continue
+                if char == quote if quote else char in " \t\r\n;" or char == "{" and (not word or word[-1] != "$"):
+                    break
+                word.append(char)
+                index += 1
+            else:
+                raise HelperError("Unterminated text in the nginx configuration")
+            index += bool(quote)
+            words.append("".join(word))
+    if words or context:
+        raise HelperError("The nginx configuration ends too early")
+
+
+def check_nginx_policy(text: str) -> None:
+    """nginx reads its configuration as root, so only known directives pass."""
+    if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
+        raise HelperError("Control characters are not allowed")
+    for context, words in nginx_directives(text):
+        name, arguments = words[0], words[1:]
+        inside = context[-1] if context else ""
+        if inside in {"map", "geo", "types", "split_clients"}:
+            if name == "include":
+                raise HelperError("nginx may not include other files")
+            continue
+        if name in NGINX_FIXED:
+            if arguments not in NGINX_FIXED[name]:
+                raise HelperError(f"nginx directive '{name}' may not be changed")
+        elif name in {"ssl_certificate", "ssl_certificate_key"}:
+            path = Path(os.path.normpath(arguments[0])) if arguments else Path("/")
+            if CERT_DIR not in path.parents or "$" in str(path):
+                raise HelperError("Certificates must be managed by this application")
+            try:
+                # nginx opens it as root; a link must not lead to a key of somebody else.
+                with as_app_user():
+                    path.open("rb").close()
+            except OSError as exc:
+                raise HelperError(f"Certificate {path} cannot be read: {exc.strerror}") from exc
+        elif name == "access_log":
+            if arguments[:1] not in (["off"], [f"syslog:server={ACCESS_LOG_ADDRESS},nohostname,tag=hpm"]):
+                raise HelperError("Only the managed access log is allowed")
+        elif name in NGINX_DENIED or NGINX_FILES.search(name) or not (name in NGINX_ALLOWED or name.startswith(NGINX_PREFIXES)):
+            raise HelperError(f"nginx directive '{name}' is not allowed")
+        if any(word.startswith("unix:") or "://unix:" in word for word in arguments):
+            raise HelperError("nginx may not use local sockets")
+
+
+def check_caddy_policy(text: str) -> None:
+    """Caddy runs as an account of its own; its control channel and files stay fixed."""
+    try:
+        config = json.loads(text)
+        admin, apps = config["admin"], config["apps"]
+        logs = config["logging"]["logs"].values()
+        files = apps.get("tls", {}).get("certificates", {}).get("load_files", [])
+        if set(config) != {"admin", "logging", "apps"} or admin != CADDY_ADMIN:
+            raise HelperError("The control channel of Caddy may not be changed")
+        if set(apps) - {"http", "layer4", "tls"} or set(apps.get("tls", {})) - {"certificates"}:
+            raise HelperError("This part of Caddy is not allowed")
+        if any(log.get("writer", CADDY_LOG) != CADDY_LOG for log in logs):
+            raise HelperError("Only the managed access log is allowed")
+        for item in files:
+            if item["certificate"] != item["key"]:
+                raise HelperError("Certificates must be managed by this application")
+            caddy_certificate_source(item["key"])
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
+        raise HelperError(f"Invalid Caddy configuration: {exc}") from exc
+
+
+def caddy_certificate_source(path: str) -> Path:
+    match = re.fullmatch(re.escape(str(CADDY_CERTIFICATES)) + r"/([A-Za-z0-9*_.-]{1,255})\.pem", path)
+    if not match or match[1] in {".", ".."}:
+        raise HelperError("Certificates must be managed by this application")
+    return CERT_DIR / match[1] / "combined.pem"
+
+
+def copy_caddy_certificates(text: str) -> None:
+    """The account of Caddy sees nothing but the certificates it serves."""
+    group = grp.getgrnam(CADDY_USER).gr_gid
+    CADDY_CERTIFICATES.mkdir(parents=True, exist_ok=True)
+    os.chown(CADDY_CERTIFICATES, 0, group)
+    os.chmod(CADDY_CERTIFICATES, 0o750)
+    files = json.loads(text)["apps"].get("tls", {}).get("certificates", {}).get("load_files", [])
+    for item in files:
+        with as_app_user():
+            content = caddy_certificate_source(item["key"]).read_bytes()
+        write_root_file(Path(item["key"]), content, 0o640, group)
+
+
+def forget_caddy_certificates() -> None:
+    """Keys of deleted certificates do not stay behind."""
+    used = Path(ENGINES["caddy"]["config"]).read_text(encoding="utf-8")
+    for path in CADDY_CERTIFICATES.glob("*.pem"):
+        if str(path) not in used:
+            path.unlink(missing_ok=True)
+
+
+def write_root_file(path: Path, content: bytes, mode: int = 0o644, group: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, raw_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chown(raw_path, 0, group)
+        os.chmod(raw_path, mode)
+        os.replace(raw_path, path)
+    except Exception:
+        Path(raw_path).unlink(missing_ok=True)
+        raise
+
+
+def nginx_with_modules(text: str) -> str:
+    """The TCP part is a loadable module in the packages of the distribution."""
+    return f"load_module {NGINX_STREAM};\n{text}" if NGINX_STREAM.is_file() else text
+
+
+def test_engine(name: str, text: str) -> str:
+    """Policy and syntax of a configuration as the server would read it."""
+    if name == "haproxy":
+        check_policy(text)
+        candidate = secure_temp_config(text)
+        try:
+            validate_config(candidate)
+        finally:
+            candidate.unlink(missing_ok=True)
+        return text
+    if not Path(ENGINES[name]["binary"]).is_file():
+        raise HelperError(f"{ENGINES[name]['label']} is not installed yet")
+    if name == "nginx":
+        check_nginx_policy(text)
+        text = nginx_with_modules(text)
+    else:
+        check_caddy_policy(text)
+        copy_caddy_certificates(text)
+    candidate = Path(ENGINES[name]["active"]).with_name(f".candidate-{secrets.token_hex(6)}")
+    write_root_file(candidate, text.encode("utf-8"), *file_access(name))
+    try:
+        if name == "nginx":
+            result = run([ENGINES[name]["binary"], "-t", "-q", "-c", str(candidate)], timeout=30)
+        else:
+            result = run(
+                [ENGINES[name]["binary"], "validate", "--config", str(candidate)], timeout=30, account=CADDY_USER
+            )
+        if result.returncode:
+            words = (result.stderr or result.stdout).replace(str(candidate), "configuration").strip()
+            problems = [line for line in words.splitlines() if "[emerg]" in line or '"level":"error"' in line or line.startswith("Error")]
+            raise HelperError(f"{ENGINES[name]['label']} refuses the configuration: " + "\n".join(problems or [words])[-1500:])
+    finally:
+        candidate.unlink(missing_ok=True)
+    return text
+
+
+def engine_request() -> dict:
+    try:
+        request = json.loads(bounded_stdin(4 * MAX_CONFIG_BYTES))
+    except json.JSONDecodeError as exc:
+        raise HelperError(f"Invalid JSON input: {exc}") from exc
+    if not isinstance(request, dict):
+        raise HelperError("JSON input must be an object")
+    request["engine"] = engine_name(request.get("engine"))
+    for key in ("config", "active"):
+        if key in request and (not isinstance(request[key], str) or not request[key].strip()):
+            raise HelperError("Configuration is empty")
+    return request
+
+
+def engine_check() -> None:
+    request = engine_request()
+    with exclusive_lock():
+        test_engine(request["engine"], request["config"])
+    print("The configuration is valid")
+
+
+def needed_ports(name: str, text: str) -> set[int]:
+    if name == "haproxy":
+        return {int(port) for port in re.findall(r"^\s*bind\s+\S*?:(\d+)", text, re.MULTILINE)}
+    if name == "nginx":
+        return {
+            int(words[1].rpartition(":")[2]) for _context, words in nginx_directives(text)
+            if words[0] == "listen" and words[1].rpartition(":")[2].isdigit()
+        }
+    apps = json.loads(text)["apps"]
+    addresses = [
+        address for app in ("http", "layer4") for server in apps.get(app, {}).get("servers", {}).values()
+        for address in server["listen"]
+    ]
+    return {int(address.rpartition(":")[2]) for address in addresses}
+
+
+def port_holders(ports: set[int]) -> dict[int, tuple[str, str]]:
+    """Which service of the system listens on a port: {port: (process, unit)}."""
+    output = require_success(run([SS, "-Hltnp"], timeout=10), "Port list")
+    holders = {}
+    for line in output.splitlines():
+        fields = line.split()
+        port = fields[3].rpartition(":")[2]
+        match = re.search(r'\("([^"]+)",pid=(\d+)', line)
+        if not port.isdigit() or int(port) not in ports or not match:
+            continue
+        try:
+            group = Path(f"/proc/{match[2]}/cgroup").read_text(encoding="ascii")
+        except OSError:
+            group = ""
+        unit = re.search(r"/([^/\n]+\.service)", group)
+        holders[int(port)] = (match[1], unit[1] if unit else "")
+    return holders
+
+
+def foreign_holders(name: str, ports: set[int]) -> dict[int, tuple[str, str]]:
+    own = {ENGINES[name]["unit"], ENGINES[live_engine()]["unit"]}
+    return {port: holder for port, holder in port_holders(ports).items() if holder[1] not in own}
+
+
+def engine_conflicts() -> None:
+    """Other programs on the ports this configuration needs."""
+    request = engine_request()
+    holders = foreign_holders(request["engine"], needed_ports(request["engine"], request["config"]))
+    # A web server of the distribution that is not ours may be stopped, nothing else.
+    print(json.dumps([
+        {"port": port, "process": process, "unit": unit, "can_stop": unit in WEB_SERVERS}
+        for port, (process, unit) in sorted(holders.items())
+    ]))
+
+
+def file_access(name: str) -> tuple[int, int]:
+    """Mode and group: the configuration holds password hashes."""
+    return 0o640, grp.getgrnam(CADDY_USER if name == "caddy" else APP_GROUP).gr_gid
+
+
+def install_engine_files(name: str, config: str, active: str) -> dict[Path, bytes | None]:
+    """Write what the server reads and return what was there before."""
+    if name == "haproxy":
+        files = {HAPROXY_CONFIG: config}
+    else:
+        files = {Path(ENGINES[name]["config"]): config, Path(ENGINES[name]["active"]): active}
+    before = {path: path.read_bytes() if path.exists() else None for path in files}
+    for path, text in files.items():
+        if name == "haproxy":
+            os.replace(secure_temp_config(text), path)
+        else:
+            write_root_file(path, text.encode("utf-8"), *file_access(name))
+        fsync_directory(path.parent)
+    return before
+
+
+def put_back(name: str, before: dict[Path, bytes | None]) -> None:
+    for path, content in before.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        elif name == "haproxy":
+            os.replace(secure_temp_config(content.decode("utf-8")), path)
+        else:
+            write_root_file(path, content, *file_access(name))
+
+
+def is_active(unit: str) -> bool:
+    return run([SYSTEMCTL, "is-active", "--quiet", unit], timeout=10).returncode == 0
+
+
+def start_with_machine(action: str, units: list[str]) -> None:
+    # Units with an old init script are switched by a tool that writes to /etc
+    # itself, which the sandbox of the manager service does not allow.
+    require_success(run([
+        SYSTEMD_RUN, "--quiet", "--collect", "--wait", "--pipe", SYSTEMCTL, action, *units,
+    ], timeout=60), "Start with the machine")
+
+
+def start_problem(unit: str) -> str:
+    output = run([JOURNALCTL, "-u", unit, "-n", "15", "-o", "cat", "--no-pager"], timeout=10).stdout
+    return output.strip()[-1200:]
+
+
+def engine_apply() -> None:
+    """Install a configuration. When another server runs, it hands over its ports
+    and gets them back if the new one does not start."""
+    request = engine_request()
+    name, config = request["engine"], request["config"]
+    unit = ENGINES[name]["unit"]
+    with exclusive_lock():
+        # HAProxy has one file; the others run the version with the current lists in it.
+        active = test_engine(name, config if name == "haproxy" else request.get("active") or config)
+        previous = live_engine()
+        old_unit = ENGINES[previous]["unit"]
+        foreign = foreign_holders(name, needed_ports(name, config))
+        strangers = sorted({holder[1] or holder[0] for holder in foreign.values()})
+        if strangers and (not request.get("take_over") or any(item not in WEB_SERVERS for item in strangers)):
+            ports = ", ".join(map(str, sorted(foreign)))
+            raise HelperError(f"Port {ports} is used by {', '.join(strangers)}")
+        make_backup()
+        before = install_engine_files(name, config, active)
+        if previous == name and not strangers:
+            if request.get("reload"):
+                action = "reload" if is_active(unit) else "start"
+                result = run([SYSTEMCTL, action, unit], timeout=40)
+                if result.returncode:
+                    put_back(name, before)
+                    run([SYSTEMCTL, "reload", unit], timeout=40)
+                    require_success(result, f"{ENGINES[name]['label']} {action}; previous configuration restored")
+            if name == "caddy":
+                forget_caddy_certificates()
+            print(f"Config applied to {ENGINES[name]['label']}")
+            return
+        was_running = is_active(old_unit)
+        stopped = [item for item in {old_unit, *strangers} if item != unit]
+        if stopped:
+            run([SYSTEMCTL, "stop", *stopped], timeout=40)
+        result = run([SYSTEMCTL, "restart", unit], timeout=40)
+        if result.returncode or not is_active(unit):
+            problem = start_problem(unit)
+            run([SYSTEMCTL, "stop", unit], timeout=40)
+            put_back(name, before)
+            back = [*strangers, *([old_unit] if was_running else [])]
+            if back:
+                run([SYSTEMCTL, "start", *back], timeout=40)
+            raise HelperError(f"{ENGINES[name]['label']} did not start, the previous server is back: {problem}")
+        if stopped:
+            start_with_machine("disable", stopped)
+        start_with_machine("enable", [unit])
+    print(f"{ENGINES[name]['label']} is serving now")
+
+
+def engine_runtime() -> None:
+    """Blocked clients and servers out of use, without touching the applied file."""
+    request = engine_request()
+    name = request["engine"]
+    if name == "haproxy" or name != live_engine():
+        raise HelperError("This web server is not in use")
+    with exclusive_lock():
+        active = test_engine(name, request["active"])
+        path, unit = Path(ENGINES[name]["active"]), ENGINES[name]["unit"]
+        before = path.read_bytes() if path.exists() else None
+        write_root_file(path, active.encode("utf-8"), *file_access(name))
+        if is_active(unit):
+            result = run([SYSTEMCTL, "reload", unit], timeout=40)
+            if result.returncode and before is not None:
+                write_root_file(path, before, *file_access(name))
+            require_success(result, "Reload")
+    print("Applied")
+
+
+def engine_control() -> None:
+    request = read_json()
+    name, action = engine_name(request.get("engine")), request.get("action")
+    if action not in {"start", "stop", "reload", "restart"} or name != live_engine():
+        raise HelperError("This web server is not in use")
+    if name == "caddy" and action != "stop":
+        copy_caddy_certificates(Path(ENGINES[name]["config"]).read_text(encoding="utf-8"))
+    require_success(run([SYSTEMCTL, action, ENGINES[name]["unit"]], timeout=40), str(action))
+    print(f"{ENGINES[name]['label']} {action} completed")
+
+
+# --- installing and updating the servers ---------------------------------------
+
+def release() -> dict[str, str]:
+    lines = Path("/etc/os-release").read_text(encoding="utf-8").splitlines()
+    return {key: value.strip('"') for key, _, value in (line.partition("=") for line in lines)}
+
+
+def package_source(name: str) -> str:
+    """Line for apt that adds the packages of the project itself."""
+    system = release()
+    distribution, codename = system.get("ID", ""), system.get("VERSION_CODENAME", "")
+    if distribution not in {"ubuntu", "debian"} or not re.fullmatch(r"[a-z]{3,20}", codename):
+        raise HelperError("The project has no packages for this system")
+    key = KEYS / {
+        "nginx": "nginx.asc", "haproxy": f"haproxy-{distribution}.asc",
+    }[name]
+    if not key.is_file():
+        raise HelperError(f"The signing key {key} is missing")
+    if name == "nginx":
+        address = f"https://nginx.org/packages/{distribution} {codename} nginx"
+    elif distribution == "ubuntu":
+        address = f"https://ppa.launchpadcontent.net/vbernat/haproxy-{HAPROXY_BRANCH}/ubuntu {codename} main"
+    else:
+        address = f"https://haproxy.debian.net {codename}-backports-{HAPROXY_BRANCH} main"
+    return f"deb [signed-by={key}] {address}\n"
+
+
+def apt(*arguments: str, timeout: int = 420) -> subprocess.CompletedProcess[str]:
+    return run([
+        APT_GET, "-o", "Dpkg::Use-Pty=0", "-o", "DPkg::Lock::Timeout=120", *arguments,
+    ], timeout=timeout, extra={"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"})
+
+
+def installed_version(package: str) -> str:
+    result = run([DPKG_QUERY, "-W", "-f=${db:Status-Status} ${Version}", package])
+    status, _, version = result.stdout.partition(" ")
+    return version if status == "installed" else ""
+
+
+def install_packages(name: str, channel: str) -> None:
+    source = SOURCES / f"reverse-proxy-manager-{name}.list"
+    before = source.read_bytes() if source.exists() else None
+    if channel == "project":
+        write_root_file(source, package_source(name).encode())
+    old = installed_version(name)
+    running = live_engine() == name and is_active(ENGINES[name]["unit"])
+    # The packages start their own service at once, which would take the ports.
+    own_service = f"{name}.service"
+    mask = Path("/etc/systemd/system") / own_service
+    masked = not running and not old and not mask.exists()
+    if masked:
+        run([SYSTEMCTL, "mask", own_service])
+    try:
+        result = apt("update", timeout=180)
+        if result.returncode == 0:
+            packages = [name]
+            if name == "haproxy" and release().get("ID") == "debian" and (channel == "project" or before):
+                # An archive of backports is only used when it is named.
+                packages = ["-t", f"{release()['VERSION_CODENAME']}-backports-{HAPROXY_BRANCH}", name]
+            if name == "nginx" and channel != "project" and "nginx.org" not in (before or b"").decode():
+                packages.append("libnginx-mod-stream")
+            result = apt("install", "-y", "--no-install-recommends", "-o", "Dpkg::Options::=--force-confold", *packages)
+        if result.returncode:
+            if before is None:
+                source.unlink(missing_ok=True)
+            else:
+                write_root_file(source, before)
+            require_success(result, "Installation")
+    finally:
+        if masked:
+            run([SYSTEMCTL, "unmask", own_service])
+            run([SYSTEMCTL, "disable", own_service])
+    new = installed_version(name)
+    if not running or new == old:
+        print(f"{ENGINES[name]['label']} {new}")
+        return
+    if name == "nginx":
+        # The old program keeps serving until its replacement has proved to work.
+        text = Path(ENGINES[name]["config"]).read_text(encoding="utf-8")
+        problem = ""
+        try:
+            test_engine(name, text)
+            active = Path(ENGINES[name]["active"])
+            body = active.read_text(encoding="utf-8").removeprefix(f"load_module {NGINX_STREAM};\n")
+            write_root_file(active, nginx_with_modules(body).encode("utf-8"), *file_access(name))
+            result = run([SYSTEMCTL, "restart", ENGINES[name]["unit"]], timeout=40)
+            problem = result.stderr if result.returncode else ""
+        except HelperError as exc:
+            problem = str(exc)
+    else:
+        problem = "" if is_active(ENGINES[name]["unit"]) else start_problem(ENGINES[name]["unit"])
+    if problem:
+        returned = apt("install", "-y", "--allow-downgrades", "-o", "Dpkg::Options::=--force-confold", f"{name}={old}")
+        run([SYSTEMCTL, "restart", ENGINES[name]["unit"]], timeout=40)
+        outcome = f"version {old} is back" if returned.returncode == 0 else "the old version could not be installed again"
+        raise HelperError(f"{ENGINES[name]['label']} {new} does not work with this configuration, {outcome}: {problem}")
+    print(f"{ENGINES[name]['label']} {old or '-'} -> {new}")
+
+
+def install_caddy() -> None:
+    """The official build service adds the plugins; the previous program is kept."""
+    machine = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm&arm=7"}.get(os.uname().machine)
+    if not machine:
+        raise HelperError("There is no Caddy for this processor")
+    plugins = "".join(f"&p={urllib.parse.quote(item, safe='')}" for item in CADDY_PLUGINS)
+    binary = Path(ENGINES["caddy"]["binary"])
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    fresh, previous = binary.with_name("caddy.new"), binary.with_name("caddy.previous")
+    request = urllib.request.Request(
+        f"https://caddyserver.com/api/download?os=linux&arch={machine}{plugins}",
+        headers={"User-Agent": "reverse-proxy-manager"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response, open(fresh, "wb") as file:
+            size = 0
+            while chunk := response.read(1 << 20):
+                size += len(chunk)
+                if size > 300_000_000:
+                    raise HelperError("The download is too large")
+                file.write(chunk)
+        os.chmod(fresh, 0o755)
+        version = require_success(run([str(fresh), "version"], timeout=30, account=CADDY_USER), "Caddy").split()[0]
+        modules = require_success(run([str(fresh), "list-modules"], timeout=30, account=CADDY_USER), "Caddy")
+        if "layer4.handlers.proxy" not in modules or "http.handlers.rate_limit" not in modules:
+            raise HelperError("The downloaded Caddy has no plugins for TCP and request limits")
+        if binary.exists():
+            shutil.copy2(binary, previous)
+        os.replace(fresh, binary)
+    finally:
+        fresh.unlink(missing_ok=True)
+    if live_engine() == "caddy" and is_active(ENGINES["caddy"]["unit"]):
+        problem = ""
+        try:
+            test_engine("caddy", Path(ENGINES["caddy"]["config"]).read_text(encoding="utf-8"))
+            result = run([SYSTEMCTL, "restart", ENGINES["caddy"]["unit"]], timeout=40)
+            problem = start_problem(ENGINES["caddy"]["unit"]) if result.returncode else ""
+        except HelperError as exc:
+            problem = str(exc)
+        if problem:
+            os.replace(previous, binary)
+            run([SYSTEMCTL, "restart", ENGINES["caddy"]["unit"]], timeout=40)
+            raise HelperError(f"Caddy {version} does not work with this configuration, the old version is back: {problem}")
+    print(f"Caddy {version}")
+
+
+def engine_install(now: bool) -> None:
+    request = read_json()
+    name, channel = engine_name(request.get("engine")), request.get("channel")
+    if channel not in {"distribution", "project"}:
+        raise HelperError("Unknown source of packages")
+    if not now:
+        # The service of the manager sees a read-only system, packages need the real one.
+        result = subprocess.run(
+            [
+                SYSTEMD_RUN, "--quiet", "--collect", "--wait", "--pipe", "--unit=reverse-proxy-install",
+                "--property=TimeoutStopSec=600", "/usr/local/sbin/haproxy-manager-privileged", "engine-install-now",
+            ],
+            input=json.dumps(request), capture_output=True, text=True, timeout=900, check=False,
+        )
+        if result.returncode:
+            raise HelperError((result.stderr or result.stdout).strip()[-2000:] or "The installation failed")
+        print(result.stdout.strip())
+        return
+    with exclusive_lock():
+        if name == "caddy":
+            install_caddy()
+        else:
+            install_packages(name, channel)
+
+
+def engine_refresh() -> None:
+    """Fresh lists of packages, so that new versions become visible."""
+    require_success(apt("update", timeout=180), "Package lists")
+    print("Done")
 
 
 def set_server_state() -> None:
@@ -951,8 +1597,11 @@ def sync_renewed() -> None:
     if lineage.parent != LE_LIVE_DIR or not lineage.is_dir():
         raise HelperError("Invalid Certbot lineage")
     copy_letsencrypt_certificate(lineage.name)
-    result = run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
-    require_success(result, "HAProxy reload after certificate renewal")
+    name = live_engine()
+    if name == "caddy":
+        copy_caddy_certificates(Path(ENGINES[name]["config"]).read_text(encoding="utf-8"))
+    result = run([SYSTEMCTL, "reload", ENGINES[name]["unit"]], timeout=40)
+    require_success(result, "Reload after certificate renewal")
 
 
 def delete_lineage() -> None:
@@ -985,6 +1634,22 @@ def main() -> None:
         check_config()
     elif command in {"start", "stop", "reload", "restart"}:
         control_haproxy(command)
+    elif command == "engine-check":
+        engine_check()
+    elif command == "engine-conflicts":
+        engine_conflicts()
+    elif command == "engine-apply":
+        engine_apply()
+    elif command == "engine-runtime":
+        engine_runtime()
+    elif command == "engine-control":
+        engine_control()
+    elif command == "engine-refresh":
+        engine_refresh()
+    elif command == "engine-install":
+        engine_install(now=False)
+    elif command == "engine-install-now":
+        engine_install(now=True)
     elif command == "server-state":
         set_server_state()
     elif command == "runtime-table":

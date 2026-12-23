@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models, schemas, ssl_manager
+from .. import engines, models, schemas, ssl_manager
 from ..database import SessionLocal, get_db
 
 router = APIRouter()
@@ -160,7 +160,7 @@ def _run_certificate_job(job_id: str, data: schemas.CertificateCreate) -> None:
         status="completed",
         stage="Certificate issued successfully",
         detail=(
-            "The certificate is stored in HAProxy Manager. Attach it to a frontend "
+            "The certificate is stored in Reverse Proxy Manager. Attach it to a frontend "
             "and apply the configuration manually when ready."
         ),
         progress=100,
@@ -284,7 +284,7 @@ def delete_certificate(cert_id: int, db: Session = Depends(get_db)):
             "Certificate is used by a frontend or certificate set",
         )
 
-    if cert.combined_path and haproxy.live_config_uses(cert.combined_path):
+    if cert.combined_path and engines.uses_file(cert.combined_path):
         raise HTTPException(
             409,
             "Certificate is still used by the running HAProxy configuration; "

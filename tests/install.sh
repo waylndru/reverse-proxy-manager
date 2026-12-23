@@ -140,4 +140,16 @@ at_terminal "bash $SOURCE/install.sh" 'port [8888]: ' '' 'Continue? [Y/n] ' '' \
 healthy https
 sign_in https
 
+step "Hand the sites to nginx, to Caddy and back, update every server in use"
+timeout 900 python3 -u "$SOURCE/tests/servers.py" owner "$PASSWORD"
+haproxy-managerctl server status
+
+step "The three servers answer the same way"
+systemctl stop haproxy-manager haproxy
+# A network and data of its own; nothing of the machine is touched.
+timeout 200 unshare --net --mount bash -c "
+    mount -t tmpfs tmpfs $APP/data
+    HPM_DISPOSABLE=yes HPM_DISABLE_COLLECTORS=1 $APP/venv/bin/python -B $SOURCE/tests/engines.py"
+systemctl start haproxy haproxy-manager
+
 printf '\n\nInstallation and updates work.\n'

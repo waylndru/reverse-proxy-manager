@@ -19,7 +19,7 @@ TEXT = {
     "en": {
         "help": "What I can do:\n/status – what works and what does not\n/services – close a service for maintenance or open it\n/blocked – who is turned away\n/undo – bring the previous configuration back",
         "all_good": "🟢 All {n} services work.", "bad": "🔴 Not working:", "traffic": "{rps} requests per second, {sessions} connections.",
-        "no_haproxy": "🔴 HAProxy does not respond.", "pick": "Choose a service:", "closed": "closed",
+        "no_haproxy": "🔴 The web server does not respond.", "pick": "Choose a service:", "closed": "closed",
         "blocked": "Turned away now: {n}.", "nobody": "Nobody is blocked.",
         "kept": "The new configuration stays.", "undone": "The previous configuration is back.",
         "nothing": "Nothing is waiting for a decision.", "keep": "Keep it", "undo": "Undo",
@@ -33,7 +33,7 @@ TEXT = {
     "ru": {
         "help": "Что я умею:\n/status – что работает, а что нет\n/services – закрыть сервис на обслуживание или открыть\n/blocked – кого не пускаем\n/undo – вернуть прежнюю конфигурацию",
         "all_good": "🟢 Работают все сервисы: {n}.", "bad": "🔴 Не работает:", "traffic": "{rps} запросов в секунду, {sessions} подключений.",
-        "no_haproxy": "🔴 HAProxy не отвечает.", "pick": "Выберите сервис:", "closed": "закрыт",
+        "no_haproxy": "🔴 Веб-сервер не отвечает.", "pick": "Выберите сервис:", "closed": "закрыт",
         "blocked": "Сейчас заблокировано: {n}.", "nobody": "Никто не заблокирован.",
         "kept": "Новая конфигурация остаётся.", "undone": "Прежняя конфигурация возвращена.",
         "nothing": "Сейчас ничего не ждёт решения.", "keep": "Оставить", "undo": "Вернуть",

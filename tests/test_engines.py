@@ -1,0 +1,210 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app import changes, engines, models, restore, runtime
+from app.engines import health, logs, packages, stats
+from tests.test_privileged_certificates import helper
+from tests.test_services import ServiceFixture
+
+TABLES = {
+    "backends": [{
+        "id": 1, "name": "shop", "enabled": 1, "mode": "http", "health_check": 1, "health_check_uri": "/up",
+        "health_check_interval": "5s", "ssl_to_backend": 0,
+    }],
+    "servers": [
+        {"id": 1, "backend_id": 1, "name": "one", "address": "10.0.0.5", "port": 80, "enabled": 1, "check": 1, "ssl": 0},
+        {"id": 2, "backend_id": 1, "name": "two", "address": "10.0.0.6", "port": 80, "enabled": 1, "check": 1, "ssl": 0},
+    ],
+    "frontends": [{"id": 1, "name": "web", "enabled": 1, "bind_port": 80, "mode": "http", "default_backend_id": None}],
+    "routing_rules": [], "passthrough_routes": [],
+}
+
+
+class GeneratedConfigTests(ServiceFixture):
+    def setUp(self):
+        super().setUp()
+        self.rule(self.shop, "shop.example.com")
+
+    def choose(self, name):
+        self.db.add(models.GlobalConfig(key="engine", value=name))
+        self.db.commit()
+
+    def test_the_chosen_server_decides_what_is_written(self):
+        self.assertIn("backend shop", engines.generate(self.db))
+        self.choose("nginx")
+        self.assertIn("upstream", engines.generate(self.db))
+        self.assertIn("apps", json.loads(engines.generate(self.db, "caddy")))
+        self.assertIn("backend shop", engines.generate(self.db, "haproxy"))
+
+    def test_generated_text_passes_the_policy_of_the_helper(self):
+        nginx, caddy = engines.generate(self.db, "nginx"), engines.generate(self.db, "caddy")
+        helper.check_nginx_policy(nginx)
+        helper.check_caddy_policy(caddy)
+        self.assertEqual(helper.needed_ports("nginx", nginx), {80})
+        self.assertEqual(helper.needed_ports("caddy", caddy), {80})
+        self.assertIn(80, helper.needed_ports("haproxy", engines.generate(self.db, "haproxy")))
+
+    def test_an_empty_manager_is_valid_too(self):
+        self.db.query(models.RoutingRule).delete()
+        self.db.query(models.Frontend).delete()
+        self.db.commit()
+        text = engines.generate(self.db, "nginx")
+        helper.check_nginx_policy(text)
+        self.assertNotIn("hpm_fe", text)
+        helper.check_caddy_policy(engines.generate(self.db, "caddy"))
+
+    def test_blocked_clients_and_failed_servers_reach_the_active_text(self):
+        for name in ("nginx", "caddy"):
+            text = engines.generate(self.db, name)
+            active = engines.activate(name, text, ["192.0.2.7", "2001:db8::/64"], {"shop/one"})
+            self.assertIn("192.0.2.7", active)
+            self.assertIn("2001:db8::/64", active)
+            self.assertNotEqual(active, engines.activate(name, text, [], set()))
+        helper.check_nginx_policy(engines.activate("nginx", engines.generate(self.db, "nginx"), ["192.0.2.7"], {"shop/one"}))
+
+    def test_what_cannot_be_translated_stops_the_change(self):
+        self.shop.extra_config = "http-request lua.anything if { path /x }"
+        self.db.commit()
+        self.assertIn("blocking", {note["kind"] for note in engines.notes(self.db, "nginx")})
+        with self.assertRaises(ValueError):
+            engines.generate(self.db, "nginx")
+
+    def test_switching_is_shown_as_a_change(self):
+        state = restore.export_state(self.db)
+        self.choose("caddy")
+        items = changes.compare_states(state, restore.export_state(self.db))
+        self.assertEqual([(item["kind"], item["name"]) for item in items], [("setting", "engine")])
+        self.assertEqual(engines.of_state(state), "haproxy")
+        self.assertEqual(engines.of_state(restore.export_state(self.db)), "caddy")
+
+
+class PolicyTests(unittest.TestCase):
+    def refused(self, text):
+        with self.assertRaises(helper.HelperError, msg=text):
+            helper.check_nginx_policy(text)
+
+    def test_nginx_may_not_reach_outside(self):
+        for line in (
+            "load_module /tmp/x.so;", "include /etc/shadow;", "user root;", "error_log /etc/cron.d/x;",
+            "http { access_log /etc/cron.d/x; }", "http { server { root /; } }",
+            "http { server { location / { alias /etc/; } } }", 'http { server { "root" /; } }',
+            "http { server { ssl_certificate /etc/ssl/private/x.pem; } }",
+            "http { server { ssl_certificate_key /opt/haproxy-manager/data/certs/../portal/key; } }",
+            "http { server { proxy_ssl_key_log /etc/cron.d/x; } }", "http { proxy_cache_path /etc/x; }",
+            "http { server { location / { proxy_store /x; } } }", "http { map $a $b { include /etc/shadow; } }",
+            "http { server { location / { proxy_pass http://unix:/run/docker.sock:/; } } }",
+            "http { server { listen unix:/run/x.sock; } }", "http { perl_modules /tmp; }", "env X;",
+            "http {", "http { } }", "http { return 200 'x }",
+        ):
+            self.refused(line)
+
+    def test_text_that_looks_like_a_directive_is_only_text(self):
+        helper.check_nginx_policy("http { server { return 200 'load_module x; } include y;'; } } # include z;")
+        words = [words for _context, words in helper.nginx_directives('return 200 "a \\"b\\" ${c} {";')]
+        self.assertEqual(words, [["return", "200", 'a "b" ${c} {']])
+
+    def test_caddy_keeps_its_control_channel_and_files(self):
+        valid = {"admin": helper.CADDY_ADMIN, "logging": {"logs": {}}, "apps": {"http": {"servers": {}}}}
+        helper.check_caddy_policy(json.dumps(valid))
+        key = "/etc/reverse-proxy-manager/caddy/certs/x.pem"
+        for change in (
+            {"admin": {"listen": ":2019"}}, {"storage": {}}, {"apps": {"exec": {}}},
+            {"logging": {"logs": {"x": {"writer": {"output": "file", "filename": "/x"}}}}},
+            {"apps": {"tls": {"automation": {}}}},
+            {"apps": {"tls": {"certificates": {"load_files": [{"certificate": "/etc/shadow", "key": "/etc/shadow"}]}}}},
+            {"apps": {"tls": {"certificates": {"load_files": [{"certificate": key, "key": key.replace("x", "../x")}]}}}},
+        ):
+            with self.assertRaises(helper.HelperError, msg=str(change)):
+                helper.check_caddy_policy(json.dumps({**valid, **change}))
+
+
+class LogTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(logs.applied, "tables", return_value=TABLES)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_nginx_request(self):
+        entry = logs.parse('<190>Dec 23 15:09:50 hpm: ' + json.dumps({
+            "type": "http", "ip": "::ffff:192.0.2.1", "fe": "web", "be": "shop", "to": "10.0.0.5:80, 10.0.0.6:80",
+            "tls": "on", "status": "200", "bytes": "12", "time": "0.020", "wait": "0.001, 0.005",
+            "host": "Shop.example.com", "ua": "x", "method": "GET", "path": "/a?token=1",
+        }))
+        self.assertEqual((entry["ip"], entry["srv"], entry["ms"], entry["wait"]), ("192.0.2.1", "two", 20, 5))
+        self.assertEqual((entry["host"], entry["path"], entry["tls"]), ("shop.example.com", "/a", True))
+
+    def test_caddy_request_and_noise(self):
+        entry = logs.parse(json.dumps({
+            "logger": "http.log.access.web", "msg": "handled request", "status": 502, "size": 5, "duration": 0.01,
+            "be": "shop", "to": None, "request": {
+                "remote_ip": "192.0.2.1", "host": "shop.example.com", "method": "GET", "uri": "/x?y", "headers": {},
+            },
+        }))
+        self.assertEqual((entry["status"], entry["srv"], entry["path"], entry["tls"]), (502, "<NOSRV>", "/x", False))
+        self.assertIsNone(logs.parse('{"logger":"layer4","msg":"matching"}'))
+        self.assertIsNone(logs.parse("not json {"))
+
+    def test_statistics_have_the_shape_of_haproxy(self):
+        traffic = stats.Traffic()
+        traffic.observe({"term": "", "type": "http", "fe": "web", "be": "shop", "srv": "one", "bytes": 5, "status": 503, "ms": 9})
+        states = {"shop/one": {"up": False, "since": 0, "code": "L4CON", "text": ""}}
+        with (
+            patch.object(stats, "connections", return_value=({80}, stats.Counter(), stats.Counter())),
+            patch.object(stats.prober, "states", states),
+        ):
+            rows = {(row["proxy"], row["server"]): row for row in traffic.rows()}
+        self.assertEqual(rows["shop", "one"]["status"], "DOWN")
+        self.assertEqual(rows["shop", "two"]["status"], "no check")
+        self.assertEqual((rows["shop", "BACKEND"]["status"], rows["shop", "BACKEND"]["s5"]), ("UP", 1))
+        self.assertEqual(rows["web", "FRONTEND"]["req"], 1)
+
+
+class HealthTests(unittest.TestCase):
+    def test_a_server_goes_after_three_failures_and_returns_after_two_answers(self):
+        prober, answers = health.Prober(), iter([True, False, False, False, True, True])
+        seen = []
+        with (
+            patch.object(health.applied, "tables", return_value={**TABLES, "servers": TABLES["servers"][:1]}),
+            patch.object(health, "look", side_effect=lambda item: (next(answers), "L7OK", "200")),
+            health.ThreadPoolExecutor(1) as pool,
+        ):
+            for _ in range(6):
+                prober.round(pool)
+                seen.append(prober.states["shop/one"]["up"])
+                prober.states["shop/one"]["next"] = 0
+        self.assertEqual(seen, [True, True, True, False, False, True])
+
+    def test_the_last_server_is_never_taken_out(self):
+        with (
+            patch.object(runtime.applied, "tables", return_value=TABLES),
+            patch.object(runtime.prober, "failed", return_value={"shop/one", "shop/two"}),
+        ):
+            self.assertEqual(runtime._out_of_use(), set())
+        with (
+            patch.object(runtime.applied, "tables", return_value=TABLES),
+            patch.object(runtime.prober, "failed", return_value={"shop/one"}),
+        ):
+            self.assertEqual(runtime._out_of_use(), {"shop/one"})
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_the_enabled_unit_is_the_live_server(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(engines, "WANTED", Path(directory)):
+            self.assertEqual(engines.live(), "haproxy")
+            (Path(directory) / engines.UNITS["caddy"]).symlink_to("/dev/null")
+            self.assertEqual(engines.live(), "caddy")
+
+    def test_versions_are_compared_as_numbers(self):
+        self.assertEqual(packages._short("1:2.8.30-0ubuntu0.24.04.2"), "2.8.30")
+        self.assertTrue(packages._newer("3.2.10", "3.2.9"))
+        self.assertFalse(packages._newer("", "3.2.9"))
+
+    def test_a_backup_belongs_to_its_server(self):
+        self.assertEqual(engines.of_backup("caddy_20260101_000000_000000.json"), "caddy")
+
+
+if __name__ == "__main__":
+    unittest.main()

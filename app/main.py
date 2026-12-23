@@ -10,6 +10,8 @@ from . import acme_server, auth, auth_routes, changes, models, notify, offsite, 
 from .accesslog import access_log
 from .bot import bot
 from .database import SessionLocal, get_db, init_db
+from .engines.health import prober
+from .engines.stats import traffic
 from .guard import guard
 from .metrics import collector
 from .routes import (
@@ -21,6 +23,7 @@ from .routes import (
     config,
     control,
     dns_providers,
+    engines,
     frontends,
     imports,
     observability,
@@ -32,7 +35,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="HAProxy Manager", version="2.3.0")
+app = FastAPI(title="Reverse Proxy Manager", version="3.0.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
@@ -45,6 +48,7 @@ for module in (
     config,
     control,
     dns_providers,
+    engines,
     frontends,
     imports,
     observability,
@@ -152,6 +156,8 @@ def startup():
         notify.start()
         guard.start()
         access_log.start()
+        access_log.subscribe(traffic.observe)
+        prober.start()
         collector.start()
         site_watch.start()
         portal.start()

@@ -1,4 +1,6 @@
-"""Live HAProxy statistics.
+"""Live statistics.
+
+nginx and Caddy have nothing comparable; see ``engines.stats`` for them. For HAProxy:
 
 Samples come from a read-only stats socket ("level user") that the generated
 configuration opens for the service account. Until that configuration has been
@@ -8,14 +10,17 @@ applied once, the password-protected statistics page is used instead.
 import base64
 import csv
 import io
+import os
 import socket
 import threading
 import time
 import urllib.request
 from collections import deque
 
-from . import haproxy, journal, models
+from . import engines, haproxy, journal, models
 from .database import SessionLocal
+from .engines import applied
+from .engines.stats import connections, traffic
 
 FAST_INTERVAL = 2.0
 IDLE_INTERVAL = 10.0
@@ -135,6 +140,8 @@ class Collector:
             self._wake.clear()
 
     def _fetch(self) -> tuple[str, list[dict]]:
+        if engines.live() != "haproxy":
+            return "log", traffic.rows()
         try:
             return "socket", parse_csv(_socket_command("show stat"))
         except (OSError, ValueError):
@@ -302,13 +309,37 @@ class Collector:
             item["up"] += up
 
 
+def _other_info() -> dict:
+    state = engines.status()
+    uptime = None
+    if state["pid"]:
+        try:
+            with open("/proc/uptime", encoding="ascii") as file:
+                now = float(file.read().split()[0])
+            with open(f"/proc/{state['pid']}/stat", encoding="ascii") as file:
+                started = int(file.read().rpartition(")")[2].split()[19])
+            uptime = max(0, round(now - started / os.sysconf("SC_CLK_TCK")))
+        except (OSError, ValueError, IndexError):
+            pass
+    _listening, ours, _theirs = connections()
+    ports = {row["bind_port"] for row in applied.tables().get("frontends", []) if row["enabled"]}
+    return {
+        "engine": state["engine"], "version": state["version"], "uptime": uptime,
+        "connections": sum(ours[port] for port in ports), "max_connections": None, "memory_mb": None,
+        "idle_percent": None, "ssl_rate": None,
+    }
+
+
 def info() -> dict:
+    if engines.live() != "haproxy":
+        return _other_info()
     try:
         lines = _socket_command("show info").splitlines()
     except OSError:
         return {}
     values = dict(line.split(": ", 1) for line in lines if ": " in line)
     return {
+        "engine": "haproxy",
         "version": values.get("Version", ""),
         "uptime": _number(values.get("Uptime_sec")),
         "connections": _number(values.get("CurrConns")),

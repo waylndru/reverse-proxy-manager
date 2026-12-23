@@ -67,6 +67,17 @@ def _domain(value: str, allow_wildcard: bool = True) -> str:
     return value
 
 
+def _own_directives(value: str) -> str:
+    """Directives for nginx and Caddy; the root helper decides what they may do."""
+    if len(value) > 20_000:
+        raise ValueError("directives are too long")
+    if any(ord(char) < 32 and char not in "\t\r\n" for char in value):
+        raise ValueError("directives contain control characters")
+    if re.search(r"(?m)^\s*import\b|# hpm:", value):
+        raise ValueError("'import' and markers of the manager are not allowed")
+    return value
+
+
 def _extra_config(value: str) -> str:
     if len(value) > 16_384:
         raise ValueError("extra_config is too long")
@@ -215,10 +226,13 @@ class BackendCreate(ProtectionFields):
     sticky_sessions: bool = False
     enabled: bool = True
     extra_config: str = ""
+    extra_nginx: str = ""
+    extra_caddy: str = ""
     servers: list[ServerCreate] = Field(default_factory=list, max_length=500)
 
     _validate_name = field_validator("name")(_haproxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
+    _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
     @field_validator("health_check_interval")
     @classmethod
@@ -270,6 +284,8 @@ class BackendOut(BaseModel):
     sticky_sessions: bool
     enabled: bool
     extra_config: str
+    extra_nginx: str
+    extra_caddy: str
     forward_headers: bool
     security_headers: bool
     compression: bool
@@ -343,10 +359,13 @@ class FrontendCreate(StrictModel):
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
     extra_config: str = ""
+    extra_nginx: str = ""
+    extra_caddy: str = ""
     routing_rules: list[RoutingRuleCreate] = Field(default_factory=list, max_length=1000)
 
     _validate_name = field_validator("name")(_haproxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
+    _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
     @field_validator("bind_address")
     @classmethod
@@ -408,6 +427,8 @@ class FrontendOut(BaseModel):
     maxconn: int
     enabled: bool
     extra_config: str
+    extra_nginx: str
+    extra_caddy: str
     routing_rules: list[RoutingRuleOut] = Field(default_factory=list)
     created_at: Optional[datetime] = None
 
@@ -437,9 +458,12 @@ class FrontendImport(StrictModel):
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
     extra_config: str = ""
+    extra_nginx: str = ""
+    extra_caddy: str = ""
 
     _validate_name = field_validator("name")(_haproxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
+    _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
     @field_validator("bind_address")
     @classmethod
@@ -888,9 +912,21 @@ class ServicePublish(ProtectionFields):
         return value
 
 
+EngineName = Literal["haproxy", "nginx", "caddy"]
+
+
+class EngineChoice(StrictModel):
+    engine: EngineName
+
+
+class EngineInstall(StrictModel):
+    channel: Literal["distribution", "project"] = "project"
+
+
 class ApplyRequest(StrictModel):
     confirm_seconds: int = Field(default=0, ge=0, le=900)
     check_sites: bool = True
+    take_over: bool = False
 
 
 class TraceRequest(StrictModel):

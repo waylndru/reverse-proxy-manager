@@ -4,7 +4,7 @@
 
 **Protection** turns away programs that look for weak spots. HAProxy closes
 their connection at the entrance, so services never see them. Blocking and
-unblocking act at once and do not reload HAProxy.
+unblocking act at once. HAProxy does it without a reload, nginx and Caddy with one.
 
 A client is blocked automatically when, within ten minutes, it
 
