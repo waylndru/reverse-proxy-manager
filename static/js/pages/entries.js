@@ -110,7 +110,7 @@ function Editor({ frontend }) {
     <form onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
     ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<${Passthrough} frontend=${frontend} />`}
-    ${frontend && html`<${History} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}</article>`;
+    ${frontend && html`<${History} metrics=${['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}</article>`;
 }
 
 export function Entries({ target }) {

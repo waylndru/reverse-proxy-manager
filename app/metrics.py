@@ -245,7 +245,10 @@ class Collector:
                 for proxy, item in self._bucket.items():
                     samples = item.pop("samples")
                     checked = item.pop("checked")
-                    item["ms"] = item["ms"] / samples if samples else 0
+                    if proxy == "*":
+                        item["ms"] = item["ms"] / item["req"] if item["req"] else 0
+                    else:
+                        item["ms"] = item["ms"] / samples if samples else 0
                     item["up"] = item["up"] / checked if checked else None
                     finished[proxy] = item
                 journal.store_minute(self._minute, finished)
@@ -272,13 +275,17 @@ class Collector:
                 )
             else:
                 self._add(name, row, delta, is_up(row))
+                # Only backends know the response time: weigh it by their requests.
+                if row["mode"] == "http" and "*" in self._bucket:
+                    self._bucket["*"]["ms"] += row["latency"] * delta["req"]
 
     def _add(self, proxy: str, row: dict, delta: dict, up: bool | None) -> None:
         item = self._bucket.setdefault(proxy, {
             "req": 0, "e4": 0, "e5": 0, "bin": 0, "bout": 0, "ms": 0.0,
             "conn": 0, "up": 0, "samples": 0, "checked": 0,
         })
-        item["req"] += delta["req"] if row["mode"] == "http" else delta["conn"]
+        # The total counts requests only; the connections carrying them would come on top.
+        item["req"] += delta["req"] if row["mode"] == "http" or proxy == "*" else delta["conn"]
         item["e4"] += delta["s4"]
         item["e5"] += delta["s5"]
         item["bin"] += delta["bin"]

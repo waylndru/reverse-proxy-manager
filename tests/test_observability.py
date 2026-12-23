@@ -96,6 +96,32 @@ class StateTests(JournalFixture):
         self.assertEqual([call.args[0] for call in add_event.call_args_list], ["server_down", "server_up"])
 
 
+    def test_total_counts_requests_once_and_knows_the_response_time(self):
+        def rows(requests, connections):
+            common = {
+                "status": "OPEN", "sessions": 1, "queue": 0, "since": 0, "check": "", "check_code": "",
+                "weight": 1, "active": 1, "address": "", "bin": 0, "bout": 0,
+                "s2": 0, "s3": 0, "s4": 0, "s5": 0, "conn": connections,
+            }
+            return [
+                {**common, "proxy": "web", "server": "FRONTEND", "kind": "frontend", "mode": "tcp", "req": 0, "latency": 0},
+                {**common, "proxy": "hpm_terminated_1", "server": "FRONTEND", "kind": "frontend", "mode": "http", "req": requests, "latency": 0},
+                {**common, "proxy": "shop", "server": "BACKEND", "kind": "backend", "mode": "http", "req": requests, "latency": 40},
+            ]
+
+        collector = metrics.Collector()
+        stored = {}
+        with (
+            patch.object(metrics.journal, "store_minute", side_effect=lambda _ts, data: stored.update(data)),
+            patch.object(metrics.time, "time", side_effect=[6000, 6010, 6070]),
+        ):
+            for sample in (rows(0, 0), rows(30, 9), rows(30, 9)):
+                with patch.object(collector, "_fetch", return_value=("socket", sample)):
+                    collector.sample()
+        self.assertEqual((stored["*"]["req"], stored["*"]["ms"]), (30, 40))
+        self.assertEqual(stored["in:web"]["req"], 9)
+
+
 class SiteCheckTests(unittest.TestCase):
     def test_only_working_sites_can_break_and_closed_ones_do_not_count(self):
         good, bad = {"status": 200}, {"status": 503}
