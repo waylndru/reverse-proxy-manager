@@ -22,6 +22,28 @@ sign_in() {
     curl -fsSk -c "$WORK/jar" -H 'Content-Type: application/json' \
         -d "{\"username\":\"owner\",\"password\":\"$PASSWORD\"}" "$1://127.0.0.1:8888/api/auth/login" >/dev/null
 }
+# Runs a command and answers its questions the way a person at the terminal would.
+at_terminal() {
+    timeout 240 python3 - "$@" <<'PY'
+import os, pty, sys
+
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", "-c", sys.argv[1]])
+seen = b""
+for question, answer in zip(sys.argv[2::2], sys.argv[3::2]):
+    while question.encode() not in seen:
+        seen += os.read(terminal, 1024)
+    seen = seen.split(question.encode(), 1)[1]
+    os.write(terminal, answer.encode() + b"\n")
+try:
+    while os.read(terminal, 1024):
+        pass
+except OSError:
+    pass
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+}
 # The service added before the update is still there and the interface works.
 data_kept() {
     sign_in "$1"
@@ -32,26 +54,8 @@ step "One-line installation of $OLD"
 HPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
 healthy https
 [[ "$(version $APP)" == "${OLD#v}" ]]
-# Answers the questions the way a person at the terminal would.
-python3 - "$PASSWORD" <<'PY'
-import os, pty, sys
-
-pid, terminal = pty.fork()
-if pid == 0:
-    os.execvp("haproxy-managerctl", ["haproxy-managerctl", "user", "create", "--username", "owner",
-                                       "--display-name", "Owner"])
-seen = b""
-for question in (b"New password: ", b"Confirm password: "):
-    while question not in seen:
-        seen += os.read(terminal, 1024)
-    os.write(terminal, sys.argv[1].encode() + b"\n")
-try:
-    while os.read(terminal, 1024):
-        pass
-except OSError:
-    pass
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
-PY
+at_terminal 'haproxy-managerctl user create --username owner --display-name Owner' \
+    'New password: ' "$PASSWORD" 'Confirm password: ' "$PASSWORD"
 sign_in https
 CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
 curl -fsSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
@@ -126,5 +130,14 @@ step "A listen address of its own is not mistaken for a failure"
 echo 'HPM_HOST=127.0.0.2' >> /etc/default/haproxy-manager
 bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
 curl -fsS http://127.0.0.2:8888/healthz
+
+step "A new installation of this version, answering its questions"
+systemctl disable -q --now haproxy-manager
+rm -rf "$APP" /etc/default/haproxy-manager
+at_terminal "bash $SOURCE/install.sh" 'port [8888]: ' '' 'Continue? [Y/n] ' '' \
+    'Username [admin]: ' owner 'Display name [Administrator]: ' '' \
+    'New password: ' "$PASSWORD" 'Confirm password: ' "$PASSWORD"
+healthy https
+sign_in https
 
 printf '\n\nInstallation and updates work.\n'

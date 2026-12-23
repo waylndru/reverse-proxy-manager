@@ -1,5 +1,6 @@
 """Requests to published sites through the local HAProxy."""
 
+import functools
 import http.client
 import secrets
 import socket
@@ -17,9 +18,11 @@ TIMEOUT = 3.0
 USER_AGENT = f"haproxy-manager-check/{secrets.token_hex(8)}"
 
 
+@functools.lru_cache(maxsize=1)
 def _tls_context() -> ssl.SSLContext:
     # Availability is being tested here; certificate problems are reported apart.
-    context = ssl.create_default_context()
+    # Without the authorities of the system, which take long to load.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     return context
