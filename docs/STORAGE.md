@@ -1,0 +1,145 @@
+# Storage and backups
+
+HAProxy Manager separates desired state, the currently applied HAProxy
+configuration, configuration backups, certificate material and installer
+backups. Saving an object in the UI changes desired state only. HAProxy is
+changed only by an explicit **Configuration → Apply** or **Apply and Reload**.
+
+## Paths and ownership
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/haproxy-manager/data/haproxy_manager.db` | Desired configuration, settings, accounts, sessions and security events |
+| `/etc/haproxy/haproxy.cfg` | Currently applied HAProxy configuration |
+| `/opt/haproxy-manager/data/backups/` | Live-config snapshot made immediately before each successful Apply operation |
+| `/opt/haproxy-manager/data/certs/` | Managed certificate and combined PEM files |
+| `/opt/haproxy-manager/data/certs/crt-lists/` | Generated immutable certificate-list versions |
+| `/opt/haproxy-manager/data/applied/` | State that produced the currently applied configuration |
+| `/opt/haproxy-manager/data/tls/` | Self-signed certificate of the Web UI |
+| `/var/backups/haproxy-manager/` | Full pre-update/pre-maintenance backups made by the installer or administrator |
+
+The Web service is unprivileged. Writes to the live HAProxy configuration and
+service control go through the root-owned allowlist helper.
+
+## Certificate directories
+
+Every uploaded, self-signed or Let's Encrypt certificate is stored in its own
+directory under `data/certs/` (`<domain-slug>-<16-hex-suffix>/` for files
+created by the manager, a random 32-hex key directory for Let's Encrypt
+issuance). Two certificates for the same domain therefore never share
+`fullchain.pem`, `privkey.pem` or `combined.pem`, and deleting one certificate
+cannot remove files still referenced by another.
+
+Let's Encrypt lineages store the storage key of their current directory in
+`data/certs/.lineage-keys/<lineage>.key`. The Certbot deploy hook reuses that
+key after renewal, so the files exchanged for an existing certificate stay in
+the same directory. Every issued certificate has a lineage of its own, so requesting a second
+certificate for a domain does not stop the renewal of the first. Certificates issued before storage keys were introduced
+remain in `data/certs/<domain>/` and are renewed there.
+
+## Configuration backup retention
+
+The **Settings → Storage & Backups** section controls how many configuration
+backups are retained. The default is `50`; accepted values are `5` through
+`500`. Lowering the limit prunes the oldest excess snapshots immediately.
+Apply also enforces the selected limit after creating its new backup.
+
+Backup names contain a UTC timestamp with microseconds:
+
+```text
+haproxy_YYYYMMDD_HHMMSS_microseconds.cfg
+```
+
+Ordering and pruning use this filename timestamp, not filesystem modification
+time. This matters when a backup has been copied or restored while preserving
+an old `mtime`. The Settings page shows the complete retained count and size;
+the Configuration page lists all retained snapshots.
+
+## Restore points
+
+Every backup is a restore point and consists of three parts sharing one
+timestamp:
+
+```text
+/opt/haproxy-manager/data/backups/haproxy_YYYYMMDD_HHMMSS_microseconds.cfg
+/opt/haproxy-manager/data/backups/haproxy_YYYYMMDD_HHMMSS_microseconds.state.json
+/opt/haproxy-manager/data/backups/haproxy_YYYYMMDD_HHMMSS_microseconds.certs/
+```
+
+- `.cfg` is the live HAProxy configuration as it was before the Apply.
+- `.state.json` is the state **that produced this `.cfg`**, not the edits being
+  applied. It is recorded in `data/applied/` when a configuration is applied and
+  moved to the backup when that configuration is replaced. It covers the tables (`frontends`,
+  `backends`, `servers`, `routing_rules`, `passthrough_routes`,
+  `certificates`, `certificate_sets`, `certificate_set_certificates`,
+  `frontend_certificates`, `dns_providers`, `global_config`). Accounts,
+  sessions and security events are not included and are never rolled back.
+- `.certs/` holds the combined PEM files referenced by the certificate rows of
+  the snapshot.
+
+Restoring a restore point writes the certificate files back to their managed
+paths, replaces the configuration tables in a single transaction, regenerates
+the HAProxy configuration from the restored rows and applies it through the
+privileged helper. If HAProxy rejects the result, the database and certificate
+files are rolled back. A certificate renewed after the backup was made is kept:
+an older copy never replaces a newer valid one. The next Apply therefore keeps the restored state
+instead of overwriting it.
+
+Some backups have no usable state: those created by older releases (their
+snapshots described the wrong configuration) and those of a live file that was
+changed outside the manager. A restore of such a backup is refused with `409` unless the caller explicitly
+confirms a temporary config-only restore (`allow_config_only=true`). That mode
+installs the exact config file, does not change the database, and the next
+Apply overwrites it.
+
+## Immutable certificate lists
+
+A named certificate set produces:
+
+```text
+/opt/haproxy-manager/data/certs/crt-lists/set-<set-id>-<sha256-prefix>.txt
+```
+
+The hash is derived from the ordered list contents. The default certificate is
+first; remaining certificates have deterministic order. The file is created
+atomically and is never rewritten with different content.
+
+After Apply, restore or a retention change, garbage collection scans:
+
+1. the candidate configuration involved in the operation;
+2. the currently applied `/etc/haproxy/haproxy.cfg`;
+3. every retained file in `data/backups/`.
+
+A generated `crt-list` is deleted only when none of those configurations
+references it. Therefore a retained configuration backup also retains its
+matching certificate-list version. Certificate PEM files themselves are not
+configuration backups and remain governed by certificate deletion safeguards.
+
+Backups created by older releases may reference the earlier mutable
+`frontend-<id>.txt` format. Those referenced files are preserved, but a
+historical backup made before immutable lists were introduced cannot recover
+older list contents that had already been overwritten at that time.
+
+## Installer and maintenance backups
+
+`/var/backups/haproxy-manager/` is intentionally separate from Apply backups.
+The installer creates a timestamped full backup before updating the installed
+application and preserves `data/`. These maintenance backups are not affected
+by the UI configuration-backup limit and are not automatically pruned. Review
+and archive or remove them according to the host's operational policy.
+
+Useful inspection commands:
+
+```bash
+sudo du -sh /opt/haproxy-manager/data/backups
+sudo find /opt/haproxy-manager/data/backups -maxdepth 1 -type f -printf '%f\n' | sort
+sudo du -sh /opt/haproxy-manager/data/certs/crt-lists
+sudo grep -RhoE 'crt-list[[:space:]]+[^[:space:]]+' \
+  /etc/haproxy/haproxy.cfg /opt/haproxy-manager/data/backups
+sudo du -sh /var/backups/haproxy-manager
+sudo find /var/backups/haproxy-manager -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+```
+
+Do not edit or delete individual generated list files while HAProxy or a
+retained backup references them. Use the manager's retention setting and
+normal Apply/restore lifecycle so garbage collection can make the decision.

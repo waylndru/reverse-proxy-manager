@@ -1,0 +1,120 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from .. import models, schemas
+from ..database import get_db
+from .common import _next_clone_name
+
+router = APIRouter()
+
+
+@router.get("/api/backends", response_model=list[schemas.BackendOut])
+def list_backends(db: Session = Depends(get_db)):
+    return db.query(models.Backend).all()
+
+
+@router.post("/api/backends", response_model=schemas.BackendOut)
+def create_backend(data: schemas.BackendCreate, db: Session = Depends(get_db)):
+    existing = db.query(models.Backend).filter(models.Backend.name == data.name).first()
+    if existing:
+        raise HTTPException(400, f"Backend '{data.name}' already exists")
+
+    be = models.Backend(
+        name=data.name, mode=data.mode, balance=data.balance,
+        health_check=data.health_check, health_check_interval=data.health_check_interval,
+        health_check_uri=data.health_check_uri, ssl_to_backend=data.ssl_to_backend,
+        ssl_verify=data.ssl_verify, ssl_server_name=data.ssl_server_name,
+        sticky_sessions=data.sticky_sessions, enabled=data.enabled,
+        extra_config=data.extra_config,
+    )
+    db.add(be)
+    db.flush()
+
+    for srv_data in data.servers:
+        srv = models.Server(backend_id=be.id, **srv_data.model_dump())
+        db.add(srv)
+
+    db.commit()
+    db.refresh(be)
+    return be
+
+
+@router.put("/api/backends/{backend_id}", response_model=schemas.BackendOut)
+def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = Depends(get_db)):
+    be = db.get(models.Backend, backend_id)
+    if not be:
+        raise HTTPException(404, "Backend not found")
+
+    dup = db.query(models.Backend).filter(
+        models.Backend.name == data.name, models.Backend.id != backend_id
+    ).first()
+    if dup:
+        raise HTTPException(400, f"Backend '{data.name}' already exists")
+
+    for key in ["name", "mode", "balance", "health_check", "health_check_interval",
+                "health_check_uri", "ssl_to_backend", "ssl_verify", "ssl_server_name",
+                "sticky_sessions", "enabled", "extra_config"]:
+        setattr(be, key, getattr(data, key))
+
+    db.query(models.Server).filter(models.Server.backend_id == backend_id).delete()
+    for srv_data in data.servers:
+        srv = models.Server(backend_id=be.id, **srv_data.model_dump())
+        db.add(srv)
+
+    db.commit()
+    db.refresh(be)
+    return be
+
+
+@router.delete("/api/backends/{backend_id}")
+def delete_backend(backend_id: int, db: Session = Depends(get_db)):
+    be = db.get(models.Backend, backend_id)
+    if not be:
+        raise HTTPException(404, "Backend not found")
+
+    rules = db.query(models.RoutingRule).filter(models.RoutingRule.backend_id == backend_id).count()
+    refs = db.query(models.Frontend).filter(models.Frontend.default_backend_id == backend_id).count()
+    if rules > 0 or refs > 0:
+        raise HTTPException(400, "Backend is referenced by frontends or routing rules")
+
+    db.delete(be)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/api/backends/{backend_id}/clone", response_model=schemas.BackendOut)
+def clone_backend(backend_id: int, db: Session = Depends(get_db)):
+    source = db.get(models.Backend, backend_id)
+    if not source:
+        raise HTTPException(404, "Backend not found")
+    clone = models.Backend(
+        name=_next_clone_name(db, models.Backend, source.name),
+        mode=source.mode,
+        balance=source.balance,
+        health_check=source.health_check,
+        health_check_interval=source.health_check_interval,
+        health_check_uri=source.health_check_uri,
+        ssl_to_backend=source.ssl_to_backend,
+        ssl_verify=source.ssl_verify,
+        ssl_server_name=source.ssl_server_name,
+        sticky_sessions=source.sticky_sessions,
+        enabled=False,
+        extra_config=source.extra_config,
+    )
+    db.add(clone)
+    db.flush()
+    for server in source.servers:
+        db.add(models.Server(
+            backend_id=clone.id,
+            name=server.name,
+            address=server.address,
+            port=server.port,
+            weight=server.weight,
+            max_connections=server.max_connections,
+            check=server.check,
+            ssl=server.ssl,
+            enabled=server.enabled,
+        ))
+    db.commit()
+    db.refresh(clone)
+    return clone

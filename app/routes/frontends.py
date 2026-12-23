@@ -1,0 +1,345 @@
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from .. import certificate_sets, models, schemas
+from ..database import get_db
+from ..locks import FRONTEND_WRITE_LOCK
+from ..safety import bind_addresses_overlap
+from .common import _frontend_passthrough_blockers
+from .common import _next_clone_name
+
+router = APIRouter()
+
+
+def _frontend_bind_conflict(
+    db: Session,
+    bind_address: str,
+    bind_port: int,
+    exclude_id: int | None = None,
+) -> models.Frontend | None:
+    query = db.query(models.Frontend).filter(
+        models.Frontend.enabled == True,
+        models.Frontend.bind_port == bind_port,
+    )
+    if exclude_id is not None:
+        query = query.filter(models.Frontend.id != exclude_id)
+    for frontend in query.all():
+        if bind_addresses_overlap(bind_address, frontend.bind_address):
+            return frontend
+    return None
+
+
+def _raise_bind_conflict(
+    db: Session,
+    bind_address: str,
+    bind_port: int,
+    exclude_id: int | None = None,
+) -> None:
+    conflict = _frontend_bind_conflict(db, bind_address, bind_port, exclude_id)
+    if conflict:
+        raise HTTPException(
+            409,
+            {
+                "code": "bind_conflict",
+                "message": (
+                    f"Bind {bind_address}:{bind_port} conflicts with frontend "
+                    f"'{conflict.name}' ({conflict.bind_address}:{conflict.bind_port})"
+                ),
+                "frontend": {
+                    "id": conflict.id,
+                    "name": conflict.name,
+                    "bind_address": conflict.bind_address,
+                    "bind_port": conflict.bind_port,
+                },
+            },
+        )
+
+
+def _frontend_certificates(
+    db: Session,
+    data: schemas.FrontendCreate,
+) -> list[models.Certificate]:
+    if not data.ssl_enabled:
+        return []
+    if data.ssl_crt_list:
+        if data.ssl_certificate_set_id is not None:
+            certificate_set = db.get(
+                models.CertificateSet,
+                data.ssl_certificate_set_id,
+            )
+            if not certificate_set:
+                raise HTTPException(400, "Certificate set not found")
+            try:
+                certificates = (
+                    certificate_sets.ordered_named_set_certificates(
+                        certificate_set
+                    )
+                )
+                certificate_sets.validate_certificate_set(
+                    certificates,
+                    certificate_set.default_certificate_id,
+                    [
+                        rule.match_value
+                        for rule in data.routing_rules
+                        if rule.rule_type == "host"
+                    ],
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            return certificates
+        certificates = db.query(models.Certificate).filter(
+            models.Certificate.id.in_(data.ssl_certificate_ids)
+        ).all()
+        if len(certificates) != len(data.ssl_certificate_ids):
+            found = {certificate.id for certificate in certificates}
+            missing = sorted(set(data.ssl_certificate_ids) - found)
+            raise HTTPException(400, f"Certificate IDs not found: {missing}")
+        hostnames = [
+            rule.match_value
+            for rule in data.routing_rules
+            if rule.rule_type == "host"
+        ]
+        try:
+            certificate_sets.validate_certificate_set(
+                certificates,
+                data.ssl_default_certificate_id,
+                hostnames,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return certificates
+    certificate = db.get(models.Certificate, data.ssl_cert_id)
+    if not certificate:
+        raise HTTPException(400, "SSL certificate not found")
+    if not certificate.combined_path or not Path(certificate.combined_path).is_file():
+        raise HTTPException(
+            400,
+            f"Certificate '{certificate.domain}' has no readable combined PEM file",
+        )
+    return [certificate]
+
+
+def _validate_frontend_references(db: Session, data: schemas.FrontendCreate) -> None:
+    if data.default_backend_id is not None:
+        if db.get(models.Backend, data.default_backend_id) is None:
+            raise HTTPException(400, f"Backend '{data.default_backend_id}' not found")
+    for rule in data.routing_rules:
+        if db.get(models.Backend, rule.backend_id) is None:
+            raise HTTPException(400, f"Backend '{rule.backend_id}' not found")
+
+
+def _replace_frontend_certificate_links(
+    frontend: models.Frontend,
+    data: schemas.FrontendCreate,
+) -> None:
+    frontend.certificate_links.clear()
+    if not (data.ssl_enabled and data.ssl_crt_list):
+        return
+    if data.ssl_certificate_set_id is not None:
+        return
+    for position, certificate_id in enumerate(data.ssl_certificate_ids):
+        frontend.certificate_links.append(
+            models.FrontendCertificate(
+                certificate_id=certificate_id,
+                is_default=certificate_id == data.ssl_default_certificate_id,
+                sort_order=position,
+            )
+        )
+
+
+@router.get("/api/frontends", response_model=list[schemas.FrontendOut])
+def list_frontends(db: Session = Depends(get_db)):
+    return db.query(models.Frontend).all()
+
+
+@router.post("/api/frontends", response_model=schemas.FrontendOut)
+def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db)):
+    with FRONTEND_WRITE_LOCK:
+        existing = db.query(models.Frontend).filter(models.Frontend.name == data.name).first()
+        if existing:
+            raise HTTPException(400, f"Frontend '{data.name}' already exists")
+        if data.enabled:
+            _raise_bind_conflict(db, data.bind_address, data.bind_port)
+        _frontend_certificates(db, data)
+        _validate_frontend_references(db, data)
+
+        fe = models.Frontend(
+            name=data.name, bind_address=data.bind_address, bind_port=data.bind_port,
+            mode=data.mode, ssl_enabled=data.ssl_enabled,
+            ssl_cert_id=None if data.ssl_crt_list else data.ssl_cert_id,
+            certificate_set_id=(
+                data.ssl_certificate_set_id if data.ssl_crt_list else None
+            ),
+            ssl_crt_list=data.ssl_crt_list, http_to_https=data.http_to_https,
+            ssl_strict_sni=data.ssl_strict_sni,
+            default_backend_id=data.default_backend_id, maxconn=data.maxconn,
+            enabled=data.enabled, extra_config=data.extra_config,
+        )
+        db.add(fe)
+        db.flush()
+        _replace_frontend_certificate_links(fe, data)
+
+        for rule_data in data.routing_rules:
+            rule = models.RoutingRule(frontend_id=fe.id, **rule_data.model_dump())
+            db.add(rule)
+
+        db.commit()
+        db.refresh(fe)
+        return fe
+
+
+@router.put("/api/frontends/{frontend_id}", response_model=schemas.FrontendOut)
+def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session = Depends(get_db)):
+    with FRONTEND_WRITE_LOCK:
+        fe = db.get(models.Frontend, frontend_id)
+        if not fe:
+            raise HTTPException(404, "Frontend not found")
+
+        dup = db.query(models.Frontend).filter(
+            models.Frontend.name == data.name, models.Frontend.id != frontend_id
+        ).first()
+        if dup:
+            raise HTTPException(400, f"Frontend '{data.name}' already exists")
+        if data.enabled:
+            _raise_bind_conflict(db, data.bind_address, data.bind_port, exclude_id=frontend_id)
+        _frontend_certificates(db, data)
+        _validate_frontend_references(db, data)
+
+        for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
+                    "ssl_crt_list", "ssl_strict_sni", "http_to_https",
+                    "default_backend_id", "maxconn", "enabled", "extra_config"]:
+            setattr(fe, key, getattr(data, key))
+        fe.ssl_cert_id = None if data.ssl_crt_list else data.ssl_cert_id
+        fe.certificate_set_id = (
+            data.ssl_certificate_set_id if data.ssl_crt_list else None
+        )
+        _replace_frontend_certificate_links(fe, data)
+
+        db.query(models.RoutingRule).filter(models.RoutingRule.frontend_id == frontend_id).delete()
+        for rule_data in data.routing_rules:
+            rule = models.RoutingRule(frontend_id=fe.id, **rule_data.model_dump())
+            db.add(rule)
+
+        db.commit()
+        db.refresh(fe)
+        return fe
+
+
+@router.patch("/api/frontends/{frontend_id}/enabled", response_model=schemas.FrontendOut)
+def set_frontend_enabled(
+    frontend_id: int,
+    data: schemas.FrontendEnabledUpdate,
+    db: Session = Depends(get_db),
+):
+    """Save the desired frontend state without applying the HAProxy config."""
+    with FRONTEND_WRITE_LOCK:
+        frontend = db.get(models.Frontend, frontend_id)
+        if not frontend:
+            raise HTTPException(404, "Frontend not found")
+        if data.enabled:
+            if frontend.ssl_enabled and not (
+                frontend.ssl_cert or frontend.certificate_set or frontend.certificate_links
+            ):
+                raise HTTPException(
+                    409,
+                    f"Frontend '{frontend.name}' has SSL enabled but no certificate; "
+                    "edit it and select one first",
+                )
+            _raise_bind_conflict(
+                db,
+                frontend.bind_address,
+                frontend.bind_port,
+                exclude_id=frontend_id,
+            )
+        frontend.enabled = data.enabled
+        db.commit()
+        db.refresh(frontend)
+        return frontend
+
+
+@router.delete("/api/frontends/{frontend_id}")
+def delete_frontend(frontend_id: int, db: Session = Depends(get_db)):
+    fe = db.get(models.Frontend, frontend_id)
+    if not fe:
+        raise HTTPException(404, "Frontend not found")
+    blockers = _frontend_passthrough_blockers(db, [fe])
+    if blockers:
+        raise HTTPException(
+            409,
+            {
+                "message": "Frontend is used by passthrough routes",
+                "blockers": blockers,
+            },
+        )
+    db.delete(fe)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/api/frontends/bind-check")
+def check_frontend_bind(
+    bind_address: str,
+    bind_port: int,
+    exclude_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    if not 1 <= bind_port <= 65535:
+        raise HTTPException(400, "Port must be between 1 and 65535")
+    conflict = _frontend_bind_conflict(db, bind_address, bind_port, exclude_id)
+    if not conflict:
+        return {"available": True, "conflict": None}
+    return {
+        "available": False,
+        "conflict": {
+            "id": conflict.id,
+            "name": conflict.name,
+            "bind_address": conflict.bind_address,
+            "bind_port": conflict.bind_port,
+        },
+    }
+
+
+@router.post("/api/frontends/{frontend_id}/clone", response_model=schemas.FrontendOut)
+def clone_frontend(frontend_id: int, db: Session = Depends(get_db)):
+    with FRONTEND_WRITE_LOCK:
+        source = db.get(models.Frontend, frontend_id)
+        if not source:
+            raise HTTPException(404, "Frontend not found")
+        clone = models.Frontend(
+            name=_next_clone_name(db, models.Frontend, source.name),
+            bind_address=source.bind_address,
+            bind_port=source.bind_port,
+            mode=source.mode,
+            ssl_enabled=source.ssl_enabled,
+            ssl_cert_id=source.ssl_cert_id,
+            ssl_crt_list=source.ssl_crt_list,
+            certificate_set_id=source.certificate_set_id,
+            ssl_strict_sni=source.ssl_strict_sni,
+            http_to_https=source.http_to_https,
+            default_backend_id=source.default_backend_id,
+            maxconn=source.maxconn,
+            enabled=False,
+            extra_config=source.extra_config,
+        )
+        db.add(clone)
+        db.flush()
+        if source.certificate_set_id is None:
+            for link in source.certificate_links:
+                clone.certificate_links.append(models.FrontendCertificate(
+                    certificate_id=link.certificate_id,
+                    is_default=link.is_default,
+                    sort_order=link.sort_order,
+                ))
+        for rule in source.routing_rules:
+            db.add(models.RoutingRule(
+                frontend_id=clone.id,
+                backend_id=rule.backend_id,
+                rule_type=rule.rule_type,
+                match_value=rule.match_value,
+                priority=rule.priority,
+            ))
+        db.commit()
+        db.refresh(clone)
+        return clone

@@ -1,0 +1,954 @@
+#!/usr/bin/python3
+"""Small root helper for HAProxy Manager.
+
+This file must be installed as root:root, mode 0755. It intentionally accepts
+only a fixed command set and bounded input over stdin.
+
+The web application is treated as untrusted: HAProxy parses its configuration
+as root, so directives that load code, start processes, change the runtime
+identity or create sockets on the filesystem are refused here (check_policy),
+the candidate is validated with the privileges of the service account, and
+files below the application data directory are only ever written as that
+account.
+"""
+
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import secrets
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+APP_USER = "haproxy-manager"
+APP_GROUP = "haproxy-manager"
+APP_DIR = Path("/opt/haproxy-manager")
+DATA_DIR = APP_DIR / "data"
+BACKUP_DIR = DATA_DIR / "backups"
+CERT_DIR = DATA_DIR / "certs"
+HAPROXY_CONFIG = Path("/etc/haproxy/haproxy.cfg")
+LOCK_PATH = Path("/run/haproxy-manager.lock")
+ACME_WEBROOT = Path("/var/www/acme")
+LE_LIVE_DIR = Path("/etc/letsencrypt/live")
+LE_RENEWAL_DIR = Path("/etc/letsencrypt/renewal")
+CF_CREDENTIAL_DIR = Path("/etc/letsencrypt/haproxy-manager/cloudflare")
+DEPLOY_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/haproxy-manager")
+HAPROXY = "/usr/sbin/haproxy"
+SYSTEMCTL = "/usr/bin/systemctl"
+CERTBOT = "/usr/bin/certbot"
+OPENSSL = "/usr/bin/openssl"
+MAX_CONFIG_BYTES = 2_000_000
+MAX_JSON_BYTES = 64_000
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
+)
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,253}$")
+CREDENTIAL_REF_RE = re.compile(r"^[a-f0-9]{32}$")
+STORAGE_KEY_RE = re.compile(r"^[a-f0-9]{32}$")
+LINEAGE_RE = re.compile(r"^(?=.{3,240}$)[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+$")
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+
+
+class HelperError(RuntimeError):
+    pass
+
+
+def app_ids() -> tuple[int, int]:
+    return pwd.getpwnam(APP_USER).pw_uid, grp.getgrnam(APP_GROUP).gr_gid
+
+
+@contextmanager
+def as_app_user():
+    """Perform filesystem operations with the service account's privileges.
+
+    Directories below DATA_DIR belong to the service account, so a symlink
+    planted there must not redirect a write made by root.
+    """
+    if os.geteuid() != 0:
+        yield
+        return
+    uid, gid = app_ids()
+    previous_groups = os.getgroups()
+    previous_gid = os.getegid()
+    os.setgroups([gid])
+    os.setegid(gid)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(previous_gid)
+        os.setgroups(previous_groups)
+
+
+@contextmanager
+def exclusive_lock():
+    descriptor = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def run(
+    command: list[str],
+    *,
+    timeout: int = 30,
+    unprivileged: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    identity = {}
+    if unprivileged and os.geteuid() == 0:
+        uid, gid = app_ids()
+        identity = {"user": uid, "group": gid, "extra_groups": []}
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        },
+        **identity,
+    )
+
+
+def require_success(result: subprocess.CompletedProcess[str], operation: str) -> str:
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).strip()
+        raise HelperError(f"{operation} failed: {output}")
+    return (result.stdout + result.stderr).strip()
+
+
+def bounded_stdin(limit: int) -> str:
+    data = sys.stdin.read(limit + 1)
+    if len(data.encode("utf-8")) > limit:
+        raise HelperError("Input is too large")
+    return data
+
+
+def read_json() -> dict:
+    try:
+        value = json.loads(bounded_stdin(MAX_JSON_BYTES))
+    except json.JSONDecodeError as exc:
+        raise HelperError(f"Invalid JSON input: {exc}") from exc
+    if not isinstance(value, dict):
+        raise HelperError("JSON input must be an object")
+    return value
+
+
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def secure_temp_config(config_text: str) -> Path:
+    HAPROXY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    uid = 0
+    _, gid = app_ids()
+    descriptor, raw_path = tempfile.mkstemp(
+        prefix=".haproxy-manager-",
+        suffix=".cfg",
+        dir=HAPROXY_CONFIG.parent,
+        text=True,
+    )
+    path = Path(raw_path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(config_text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chown(path, uid, gid)
+        os.chmod(path, 0o640)
+        return path
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def validate_config(path: Path) -> None:
+    # Never parse an unreviewed configuration as root. This also guarantees that
+    # it only refers to files the service account may read itself.
+    result = run([HAPROXY, "-c", "-f", str(path)], timeout=15, unprivileged=True)
+    require_success(result, "HAProxy validation")
+
+
+ALLOWED_SECTIONS = {
+    "global", "defaults", "frontend", "backend", "listen", "userlist",
+    "resolvers", "peers", "mailers", "cache", "http-errors",
+}
+DENIED_SECTIONS = {
+    "program", "ring", "crt-store", "acme", "traces", "log-forward",
+    "log-profile", "fcgi-app",
+}
+ALLOWED_GLOBAL = {
+    "anonkey", "busy-polling", "ca-base", "close-spread-time", "cpu-map",
+    "crt-base", "daemon", "description", "expose-experimental-directives",
+    "fd-hard-limit", "h1-case-adjust", "hard-stop-after", "limited-quic", "log",
+    "log-send-hostname", "log-tag", "max-spread-checks", "maxcompcpuusage",
+    "maxcomprate", "maxconn", "maxconnrate", "maxpipes", "maxsessrate",
+    "maxsslconn", "maxsslrate", "maxzlibmem", "nbthread", "node", "noepoll",
+    "noevports", "nogetaddrinfo", "nokqueue", "nopoll", "noreuseport",
+    "nosplice", "numa-cpu-mapping", "spread-checks", "ssl-dh-param-file",
+    "ssl-server-verify", "ssl-skip-self-issued-ca", "strict-limits",
+    "thread-groups", "ulimit-n", "zero-warning",
+}
+ALLOWED_GLOBAL_PREFIXES = (
+    "tune.", "ssl-default-bind-", "ssl-default-server-", "httpclient.", "profiling.",
+)
+FIXED_GLOBAL = {
+    "user": [["haproxy"]],
+    "group": [["haproxy"]],
+    "chroot": [["/var/lib/haproxy"]],
+}
+STATS_SOCKET = ["socket", "/run/haproxy/admin.sock", "mode", "660", "level", "admin"]
+FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfiles"}
+MAP_RE = re.compile(r"\bmap[a-z_]*\(([^,)]+)")
+
+
+def tokenize(line: str) -> list[str]:
+    """Split a configuration line the way HAProxy does (quotes, escapes, #)."""
+    words: list[str] = []
+    current: list[str] = []
+    started = False
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            else:
+                current.append(char)
+        elif char == "\\":
+            index += 1
+            if index >= len(line):
+                raise HelperError("Configuration line ends with an escape character")
+            char = line[index]
+            started = True
+            if char == "x":
+                code = line[index + 1:index + 3]
+                if not re.fullmatch(r"[0-9A-Fa-f]{2}", code):
+                    raise HelperError("Invalid \\x escape in configuration")
+                current.append(chr(int(code, 16)))
+                index += 2
+            else:
+                current.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+        elif char == '"':
+            quote = "" if quote else '"'
+            started = True
+        elif quote:
+            if char == "$" and re.match(r"[A-Za-z_{]", line[index + 1:index + 2]):
+                raise HelperError("Environment variables are not allowed in the configuration")
+            current.append(char)
+        elif char == "'":
+            quote = "'"
+            started = True
+        elif char == "#":
+            break
+        elif char in " \t":
+            if started or current:
+                words.append("".join(current))
+            current = []
+            started = False
+        else:
+            current.append(char)
+        index += 1
+    if quote:
+        raise HelperError("Unterminated quote in configuration")
+    if started or current:
+        words.append("".join(current))
+    return words
+
+
+def app_can_write(raw_path: str) -> bool:
+    """Whether the service account could change what this path refers to."""
+    uid, gid = app_ids()
+    lexical = Path(os.path.normpath(os.path.join("/", raw_path)))
+    for path in {lexical, Path(os.path.realpath(lexical))}:
+        if path == DATA_DIR or DATA_DIR in path.parents:
+            return True
+        for component in (path, *path.parents):
+            try:
+                info = os.lstat(component)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if (
+                (info.st_uid == uid and uid != 0)
+                or (info.st_gid == gid and gid != 0 and info.st_mode & stat.S_IWGRP)
+                or info.st_mode & stat.S_IWOTH
+            ):
+                return True
+    return False
+
+
+def _check_global(words: list[str]) -> None:
+    keyword, arguments = words[0], words[1:]
+    if keyword in FIXED_GLOBAL:
+        if arguments not in FIXED_GLOBAL[keyword]:
+            raise HelperError(f"global '{keyword}' may not be changed")
+        return
+    if keyword == "stats":
+        if arguments == STATS_SOCKET or arguments[:1] in (["timeout"], ["maxconn"]):
+            return
+        raise HelperError("Only the managed stats socket is allowed in the global section")
+    if keyword not in ALLOWED_GLOBAL and not keyword.startswith(ALLOWED_GLOBAL_PREFIXES):
+        raise HelperError(f"global directive '{keyword}' is not allowed")
+
+
+def _check_proxy(words: list[str]) -> None:
+    keyword = words[0]
+    if keyword == "external-check" or words[:2] == ["option", "external-check"]:
+        raise HelperError("External checks are not allowed")
+    if keyword == "bind":
+        for address in (words[1] if len(words) > 1 else "").split(","):
+            bare = address.removeprefix("ipv4@").removeprefix("ipv6@")
+            if "@" in bare or bare.startswith("/"):
+                raise HelperError(f"bind address '{address}' is not a TCP address")
+    paths = [
+        words[index + 1]
+        for index, word in enumerate(words[:-1])
+        if word in FILE_ARGUMENTS
+    ]
+    if keyword == "errorfile" and len(words) > 2:
+        paths.append(words[2])
+    for word in words:
+        paths.extend(MAP_RE.findall(word))
+    for path in paths:
+        if app_can_write(path):
+            raise HelperError(
+                f"File '{path}' is writable by the web application; "
+                "place it in a root-owned directory such as /etc/haproxy"
+            )
+
+
+def check_policy(config_text: str) -> None:
+    """Refuse directives that would let the configuration run code as root."""
+    section = None
+    for number, line in enumerate(config_text.split("\n"), start=1):
+        try:
+            line = line.removesuffix("\r")
+            if any(ord(char) < 32 and char != "\t" for char in line):
+                raise HelperError("Control characters are not allowed")
+            words = tokenize(line)
+            if not words:
+                continue
+            if words[0] in {"no", "default"} and len(words) > 1:
+                words = words[1:]
+            keyword = words[0]
+            if keyword in ALLOWED_SECTIONS:
+                section = keyword
+            elif keyword in DENIED_SECTIONS or keyword.startswith("."):
+                raise HelperError(f"'{keyword}' is not allowed")
+            elif section == "global":
+                _check_global(words)
+            elif section is None:
+                raise HelperError("Directive outside of a section")
+            else:
+                _check_proxy(words)
+        except HelperError as exc:
+            raise HelperError(f"Configuration policy, line {number}: {exc}") from exc
+
+
+def _remove_backup_files(backup_path: Path) -> None:
+    backup_path.unlink(missing_ok=True)
+    backup_path.with_suffix(".state.json").unlink(missing_ok=True)
+    shutil.rmtree(backup_path.with_suffix(".certs"), ignore_errors=True)
+
+
+def make_backup() -> Path | None:
+    """Copy the live configuration into the backup directory.
+
+    The matching desired-state snapshot is attached by the web application,
+    which knows the state that produced the configuration being replaced.
+    """
+    if not HAPROXY_CONFIG.exists():
+        return None
+    content = HAPROXY_CONFIG.read_bytes()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    backup_path = BACKUP_DIR / f"haproxy_{timestamp}.cfg"
+    with as_app_user():
+        write_owned_file(backup_path, content, 0o640)
+        backups = sorted(
+            BACKUP_DIR.glob("haproxy_*.cfg"),
+            key=lambda item: item.name,
+            reverse=True,
+        )
+        # Application settings enforce the configured retention after a
+        # successful apply. The helper keeps a larger emergency ceiling if that
+        # finalization cannot run.
+        for old_backup in backups[500:]:
+            _remove_backup_files(old_backup)
+    return backup_path
+
+
+def restore_previous(previous: str | None) -> None:
+    if previous is None:
+        HAPROXY_CONFIG.unlink(missing_ok=True)
+        return
+    os.replace(secure_temp_config(previous), HAPROXY_CONFIG)
+    fsync_directory(HAPROXY_CONFIG.parent)
+
+
+def apply_config(reload_service: bool) -> None:
+    config_text = bounded_stdin(MAX_CONFIG_BYTES)
+    if not config_text.strip():
+        raise HelperError("Configuration is empty")
+    check_policy(config_text)
+
+    with exclusive_lock():
+        candidate = secure_temp_config(config_text)
+        try:
+            validate_config(candidate)
+            # Kept in memory: the copy in the backup directory belongs to the
+            # service account and is not trusted for a rollback.
+            previous = (
+                HAPROXY_CONFIG.read_text(encoding="utf-8")
+                if HAPROXY_CONFIG.exists()
+                else None
+            )
+            make_backup()
+            os.replace(candidate, HAPROXY_CONFIG)
+        finally:
+            candidate.unlink(missing_ok=True)
+        fsync_directory(HAPROXY_CONFIG.parent)
+        if reload_service:
+            result = run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+            if result.returncode != 0:
+                restore_previous(previous)
+                run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+                require_success(result, "HAProxy reload; previous configuration restored")
+
+    print("Config applied and HAProxy reloaded" if reload_service else "Config applied successfully")
+
+
+def check_config() -> None:
+    check_policy(bounded_stdin(MAX_CONFIG_BYTES))
+    print("Configuration policy check passed")
+
+
+def control_haproxy(action: str) -> None:
+    if action not in {"start", "stop", "reload", "restart"}:
+        raise HelperError("Invalid HAProxy action")
+    result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
+    require_success(result, f"HAProxy {action}")
+    print(f"HAProxy {action} completed")
+
+
+def validate_domain(value: object) -> str:
+    if not isinstance(value, str):
+        raise HelperError("Domain must be a string")
+    value = value.strip().lower().rstrip(".")
+    if not DOMAIN_RE.fullmatch(value):
+        raise HelperError("Invalid domain")
+    return value
+
+
+def validate_lineage_name(value: object) -> str:
+    if not isinstance(value, str) or not LINEAGE_RE.fullmatch(value):
+        raise HelperError("Invalid certificate lineage name")
+    return value
+
+
+def lineage_name_for(domain: str, storage_key: str | None) -> str:
+    """Certbot lineage for a certificate record.
+
+    Every record owns its lineage, so issuing a second certificate for the same
+    domain neither stops the renewal of the first one nor shares its fate when
+    either of them is deleted.
+    """
+    if storage_key is None:
+        return domain
+    return f"{domain[:200].rstrip('.-')}-{storage_key[:8]}"
+
+
+def validate_acme_domain(value: object) -> str:
+    if not isinstance(value, str):
+        raise HelperError("Domain must be a string")
+    value = value.strip().lower().rstrip(".")
+    base = value[2:] if value.startswith("*.") else value
+    if not DOMAIN_RE.fullmatch(base):
+        raise HelperError("Invalid domain")
+    return value
+
+
+def validate_credential_ref(value: object) -> str:
+    if not isinstance(value, str) or not CREDENTIAL_REF_RE.fullmatch(value):
+        raise HelperError("Invalid credential reference")
+    return value
+
+
+def credential_path(credential_ref: object) -> Path:
+    reference = validate_credential_ref(credential_ref)
+    return CF_CREDENTIAL_DIR / f"{reference}.ini"
+
+
+def validate_token(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not 20 <= len(value) <= 512
+        or any(char.isspace() for char in value)
+        or any(ord(char) < 33 or ord(char) == 127 for char in value)
+    ):
+        raise HelperError("Invalid Cloudflare API token")
+    return value
+
+
+def cloudflare_request(
+    token: str,
+    method: str,
+    endpoint: str,
+    payload: dict | None = None,
+) -> dict:
+    data = None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "haproxy-manager",
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        f"{CLOUDFLARE_API}{endpoint}",
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read(1_000_001).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise HelperError(
+                "Cloudflare rejected the token. Create an API Token from the "
+                "'Edit zone DNS' template and restrict it to the required zone(s)."
+            ) from exc
+        raise HelperError(f"Cloudflare API request failed with HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise HelperError(f"Cloudflare API is unavailable: {type(exc).__name__}") from exc
+    if not isinstance(result, dict) or not result.get("success"):
+        messages = result.get("errors", []) if isinstance(result, dict) else []
+        safe_message = "; ".join(
+            str(item.get("message", ""))[:200]
+            for item in messages
+            if isinstance(item, dict)
+        )
+        raise HelperError(f"Cloudflare API rejected the request: {safe_message or 'unknown error'}")
+    return result
+
+
+def verify_cloudflare_token(token: str, zones: list[str], prove_write: bool) -> list[dict]:
+    cloudflare_request(token, "GET", "/user/tokens/verify")
+    verified = []
+    for zone in zones:
+        query = urllib.parse.urlencode({"name": zone, "per_page": 50})
+        result = cloudflare_request(token, "GET", f"/zones?{query}").get("result", [])
+        exact = [
+            item for item in result
+            if isinstance(item, dict) and item.get("name", "").lower().rstrip(".") == zone
+        ]
+        if not exact:
+            raise HelperError(
+                f"Zone '{zone}' is not accessible with this token. In Cloudflare, "
+                "open API Tokens, use 'Edit zone DNS', and include this exact zone."
+            )
+        zone_info = exact[0]
+        if zone_info.get("status") != "active":
+            name_servers = ", ".join(zone_info.get("name_servers") or [])
+            suffix = f" Required name servers: {name_servers}." if name_servers else ""
+            raise HelperError(f"Cloudflare zone '{zone}' is not active.{suffix}")
+        zone_id = str(zone_info.get("id", ""))
+        if not zone_id:
+            raise HelperError(f"Cloudflare returned no ID for zone '{zone}'")
+        if prove_write:
+            marker = secrets.token_hex(12)
+            record_name = f"_haproxy-manager-check-{marker}.{zone}"
+            created = cloudflare_request(
+                token,
+                "POST",
+                f"/zones/{zone_id}/dns_records",
+                {"type": "TXT", "name": record_name, "content": marker, "ttl": 60},
+            ).get("result", {})
+            record_id = created.get("id") if isinstance(created, dict) else None
+            if not record_id:
+                raise HelperError(f"Cloudflare did not create the verification TXT for '{zone}'")
+            try:
+                cloudflare_request(token, "DELETE", f"/zones/{zone_id}/dns_records/{record_id}")
+            except Exception:
+                raise HelperError(
+                    f"Verification TXT for '{zone}' was created but could not be removed. "
+                    f"Delete '{record_name}' in Cloudflare and verify token permissions."
+                )
+        verified.append({"name": zone, "id": zone_id})
+    return verified
+
+
+def write_cloudflare_credentials(path: Path, token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chown(path.parent, 0, 0)
+    os.chmod(path.parent, 0o700)
+    descriptor, raw_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(raw_path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(f"dns_cloudflare_api_token = {token}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chown(temp_path, 0, 0)
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        fsync_directory(path.parent)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def read_cloudflare_token(reference: object) -> str:
+    path = credential_path(reference)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise HelperError("Cloudflare credentials are missing; rotate the token in DNS Providers") from exc
+    prefix = "dns_cloudflare_api_token = "
+    if not content.startswith(prefix):
+        raise HelperError("Cloudflare credentials file is invalid")
+    return validate_token(content[len(prefix):].strip())
+
+
+def cloudflare_store() -> None:
+    payload = read_json()
+    token = validate_token(payload.get("api_token"))
+    raw_zones = payload.get("zones")
+    if not isinstance(raw_zones, list) or not 1 <= len(raw_zones) <= 20:
+        raise HelperError("zones must contain between 1 and 20 entries")
+    zones = list(dict.fromkeys(validate_domain(item) for item in raw_zones))
+    verified = verify_cloudflare_token(token, zones, True)
+    write_cloudflare_credentials(credential_path(payload.get("credential_ref")), token)
+    print(json.dumps({"zones": [item["name"] for item in verified]}))
+
+
+def cloudflare_delete() -> None:
+    credential_path(read_json().get("credential_ref")).unlink(missing_ok=True)
+    print("Cloudflare credentials deleted")
+
+
+def _challenge_name(domain: str) -> str:
+    base = domain[2:] if domain.startswith("*.") else domain
+    return f"_acme-challenge.{base}"
+
+
+def cloudflare_preflight() -> None:
+    payload = read_json()
+    token = read_cloudflare_token(payload.get("credential_ref"))
+    raw_zones = payload.get("zones")
+    raw_domains = payload.get("domains")
+    if not isinstance(raw_zones, list) or not 1 <= len(raw_zones) <= 20:
+        raise HelperError("zones must contain between 1 and 20 entries")
+    if not isinstance(raw_domains, list) or not 1 <= len(raw_domains) <= 100:
+        raise HelperError("domains must contain between 1 and 100 entries")
+    zones = list(dict.fromkeys(validate_domain(item) for item in raw_zones))
+    domains = list(dict.fromkeys(validate_acme_domain(item) for item in raw_domains))
+    zone_info = verify_cloudflare_token(token, zones, False)
+    checks = []
+    for domain in domains:
+        base = domain[2:] if domain.startswith("*.") else domain
+        matches = [item for item in zone_info if base == item["name"] or base.endswith(f".{item['name']}")]
+        if not matches:
+            raise HelperError(
+                f"Domain '{domain}' is outside the configured Cloudflare zones: {', '.join(zones)}"
+            )
+        zone = max(matches, key=lambda item: len(item["name"]))
+        challenge = _challenge_name(domain)
+        query = urllib.parse.urlencode({"type": "CNAME", "name": challenge, "per_page": 100})
+        records = cloudflare_request(
+            token, "GET", f"/zones/{zone['id']}/dns_records?{query}"
+        ).get("result", [])
+        if records:
+            target = records[0].get("content", "another DNS provider")
+            raise HelperError(
+                f"'{challenge}' is a CNAME to '{target}'. Remove that CNAME in Cloudflare "
+                "or issue this certificate with the DNS provider that owns the target."
+            )
+        checks.append({"domain": domain, "challenge": challenge, "zone": zone["name"]})
+    print(json.dumps({"ready": True, "checks": checks}))
+
+
+def cert_destination(domain: str) -> Path:
+    """Legacy per-domain destination kept for certificates issued before storage keys.
+
+    New Let's Encrypt certificates are copied to a unique per-certificate directory
+    selected by the caller (see cert_destination_for_key).
+    """
+    destination = (CERT_DIR / domain).resolve()
+    if destination.parent != CERT_DIR.resolve():
+        raise HelperError("Invalid certificate destination")
+    return destination
+
+
+def validate_storage_key(value: object) -> str:
+    if not isinstance(value, str) or not STORAGE_KEY_RE.fullmatch(value):
+        raise HelperError("Invalid certificate storage key")
+    return value
+
+
+def cert_destination_for_key(storage_key: str) -> Path:
+    destination = (CERT_DIR / validate_storage_key(storage_key)).resolve()
+    if destination.parent != CERT_DIR.resolve():
+        raise HelperError("Invalid certificate destination")
+    return destination
+
+
+def lineage_key_dir() -> Path:
+    return CERT_DIR / ".lineage-keys"
+
+
+def lineage_key_path(lineage_name: str) -> Path:
+    return lineage_key_dir() / f"{lineage_name}.key"
+
+
+def read_lineage_key(lineage_name: str) -> str | None:
+    try:
+        value = lineage_key_path(lineage_name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value if STORAGE_KEY_RE.fullmatch(value) else None
+
+
+def write_lineage_key(lineage_name: str, storage_key: str) -> None:
+    with as_app_user():
+        lineage_key_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_owned_file(
+            lineage_key_path(lineage_name),
+            f"{storage_key}\n".encode("utf-8"),
+            0o644,
+        )
+
+
+def delete_lineage_key(lineage_name: str) -> None:
+    with as_app_user():
+        lineage_key_path(lineage_name).unlink(missing_ok=True)
+
+
+def write_owned_file(path: Path, content: bytes, mode: int) -> None:
+    """Atomic write; must run inside as_app_user()."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, raw_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(raw_path)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def copy_letsencrypt_certificate(lineage_name: str) -> dict:
+    lineage_name = validate_lineage_name(lineage_name)
+    lineage = LE_LIVE_DIR / lineage_name
+    fullchain_source = lineage / "fullchain.pem"
+    key_source = lineage / "privkey.pem"
+    if not fullchain_source.is_file() or not key_source.is_file():
+        raise HelperError(f"Let's Encrypt certificate files not found for {lineage_name}")
+
+    cert_data = fullchain_source.read_bytes()
+    key_data = key_source.read_bytes()
+    expiry_result = run([OPENSSL, "x509", "-enddate", "-noout", "-in", str(fullchain_source)])
+    require_success(expiry_result, "Read certificate expiry")
+    raw_expiry = expiry_result.stdout.strip().split("=", 1)[1]
+    expires_at = datetime.strptime(raw_expiry, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+
+    with as_app_user():
+        storage_key = read_lineage_key(lineage_name)
+        destination = (
+            cert_destination_for_key(storage_key)
+            if storage_key
+            else cert_destination(lineage_name)
+        )
+        destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cert_path = destination / "fullchain.pem"
+        key_path = destination / "privkey.pem"
+        combined_path = destination / "combined.pem"
+        write_owned_file(cert_path, cert_data, 0o644)
+        write_owned_file(key_path, key_data, 0o600)
+        write_owned_file(combined_path, cert_data + key_data, 0o600)
+    return {
+        "lineage_name": lineage_name,
+        "cert_path": str(cert_path),
+        "key_path": str(key_path),
+        "combined_path": str(combined_path),
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+def install_deploy_hook() -> None:
+    DEPLOY_HOOK.parent.mkdir(parents=True, exist_ok=True)
+    content = (
+        "#!/bin/sh\n"
+        "exec /usr/local/sbin/haproxy-manager-privileged sync-renewed\n"
+    )
+    DEPLOY_HOOK.write_text(content, encoding="utf-8")
+    os.chown(DEPLOY_HOOK, 0, 0)
+    os.chmod(DEPLOY_HOOK, 0o755)
+
+
+def issue_certificate() -> None:
+    payload = read_json()
+    primary_domain = validate_domain(payload.get("domain"))
+    raw_domains = payload.get("domains")
+    if not isinstance(raw_domains, list) or not raw_domains or len(raw_domains) > 100:
+        raise HelperError("domains must be a non-empty list of at most 100 entries")
+    challenge_type = payload.get("challenge_type", "http-01")
+    if challenge_type not in {"http-01", "dns-01"}:
+        raise HelperError("Unsupported ACME challenge type")
+    domains = list(dict.fromkeys(validate_acme_domain(item) for item in raw_domains))
+    if primary_domain not in domains:
+        raise HelperError("Primary domain must be present in domains")
+    if challenge_type == "http-01" and any(item.startswith("*.") for item in domains):
+        raise HelperError("Wildcard domains require DNS-01")
+    email = payload.get("email") or f"admin@{primary_domain}"
+    if not isinstance(email, str) or not EMAIL_RE.fullmatch(email):
+        raise HelperError("Invalid email")
+
+    storage_key = payload.get("storage_key")
+    if storage_key is not None:
+        storage_key = validate_storage_key(storage_key)
+    lineage_name = validate_lineage_name(lineage_name_for(primary_domain, storage_key))
+
+    install_deploy_hook()
+    command = [CERTBOT, "certonly"]
+    timeout = 180
+    if challenge_type == "http-01":
+        ACME_WEBROOT.joinpath(".well-known", "acme-challenge").mkdir(parents=True, exist_ok=True)
+        command.extend(["--webroot", "-w", str(ACME_WEBROOT)])
+    else:
+        credentials = credential_path(payload.get("credential_ref"))
+        if not credentials.is_file():
+            raise HelperError("Cloudflare credentials are missing")
+        propagation_seconds = payload.get("propagation_seconds", 30)
+        if not isinstance(propagation_seconds, int) or not 10 <= propagation_seconds <= 300:
+            raise HelperError("propagation_seconds must be between 10 and 300")
+        timeout += propagation_seconds
+        command.extend([
+            "--dns-cloudflare",
+            "--dns-cloudflare-credentials", str(credentials),
+            "--dns-cloudflare-propagation-seconds", str(propagation_seconds),
+        ])
+    command.extend([
+        "--non-interactive", "--agree-tos", "--email", email,
+        "--cert-name", lineage_name,
+    ])
+    for domain in domains:
+        command.extend(["-d", domain])
+    if storage_key is not None:
+        write_lineage_key(lineage_name, storage_key)
+    try:
+        require_success(run(command, timeout=timeout), "Certbot issuance")
+        result = copy_letsencrypt_certificate(lineage_name)
+    except Exception:
+        if storage_key is not None:
+            delete_lineage_key(lineage_name)
+        raise
+    print(json.dumps(result))
+
+
+def renew_certificates() -> None:
+    install_deploy_hook()
+    result = run(
+        [CERTBOT, "renew", "--non-interactive"],
+        timeout=360,
+    )
+    output = require_success(result, "Certbot renewal")
+    print(output or "Certificate renewal completed")
+
+
+def sync_renewed() -> None:
+    raw_lineage = os.environ.get("RENEWED_LINEAGE", "")
+    if not raw_lineage:
+        raise HelperError("Missing Certbot renewal environment")
+    lineage = Path(raw_lineage)
+    if lineage.parent != LE_LIVE_DIR or not lineage.is_dir():
+        raise HelperError("Invalid Certbot lineage")
+    copy_letsencrypt_certificate(lineage.name)
+    result = run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+    require_success(result, "HAProxy reload after certificate renewal")
+
+
+def delete_lineage() -> None:
+    lineage_name = validate_lineage_name(read_json().get("lineage_name"))
+    if not (LE_RENEWAL_DIR / f"{lineage_name}.conf").is_file():
+        # A record restored from a backup may outlive its Certbot lineage.
+        delete_lineage_key(lineage_name)
+        print("Certbot certificate was already deleted")
+        return
+    result = run(
+        [CERTBOT, "delete", "--cert-name", lineage_name, "--non-interactive"],
+        timeout=60,
+    )
+    require_success(result, "Certbot certificate deletion")
+    delete_lineage_key(lineage_name)
+    print("Certbot certificate deleted")
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        raise HelperError("This helper must run as root")
+    if len(sys.argv) != 2:
+        raise HelperError("Exactly one command is required")
+    command = sys.argv[1]
+    if command == "apply":
+        apply_config(False)
+    elif command == "apply-reload":
+        apply_config(True)
+    elif command == "check":
+        check_config()
+    elif command in {"start", "stop", "reload", "restart"}:
+        control_haproxy(command)
+    elif command == "certbot-issue":
+        issue_certificate()
+    elif command == "certbot-renew":
+        renew_certificates()
+    elif command == "certbot-delete":
+        delete_lineage()
+    elif command == "cloudflare-store":
+        cloudflare_store()
+    elif command == "cloudflare-test":
+        cloudflare_preflight()
+    elif command == "cloudflare-delete":
+        cloudflare_delete()
+    elif command == "install-hook":
+        install_deploy_hook()
+    elif command == "sync-renewed":
+        sync_renewed()
+    else:
+        raise HelperError("Unsupported command")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (HelperError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)

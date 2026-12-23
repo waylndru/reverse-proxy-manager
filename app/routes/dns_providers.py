@@ -1,0 +1,146 @@
+import hashlib
+import secrets
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.orm import Session
+
+from .. import auth, models, schemas, ssl_manager
+from ..database import get_db
+
+router = APIRouter()
+
+
+@router.get("/api/dns-providers", response_model=list[schemas.DNSProviderOut])
+def list_dns_providers(db: Session = Depends(get_db)):
+    return db.query(models.DNSProvider).order_by(models.DNSProvider.name).all()
+
+
+@router.post("/api/dns-providers", response_model=schemas.DNSProviderOut)
+def create_dns_provider(
+    data: schemas.DNSProviderCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if db.query(models.DNSProvider).filter(models.DNSProvider.name == data.name).first():
+        raise HTTPException(409, "A DNS provider with this name already exists")
+    credential_ref = secrets.token_hex(16)
+    try:
+        result = ssl_manager.store_cloudflare_credentials(
+            credential_ref,
+            data.zones,
+            data.api_token,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    now = datetime.now(timezone.utc)
+    provider = models.DNSProvider(
+        name=data.name,
+        provider="cloudflare",
+        credential_ref=credential_ref,
+        token_fingerprint=f"sha256:{hashlib.sha256(data.api_token.encode()).hexdigest()[:12]}",
+        verified_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    provider.zones = result["zones"]
+    db.add(provider)
+    user = db.get(models.User, request.state.user_id)
+    auth.add_security_event(
+        db,
+        "dns_provider_created",
+        user=user,
+        details={"name": provider.name, "provider": provider.provider, "zones": provider.zones},
+    )
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        ssl_manager.delete_cloudflare_credentials(credential_ref)
+        raise
+    db.refresh(provider)
+    return provider
+
+
+@router.put("/api/dns-providers/{provider_id}/token", response_model=schemas.DNSProviderOut)
+def rotate_dns_provider_token(
+    provider_id: int,
+    data: schemas.DNSProviderTokenUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    provider = db.get(models.DNSProvider, provider_id)
+    if not provider:
+        raise HTTPException(404, "DNS provider not found")
+    try:
+        result = ssl_manager.store_cloudflare_credentials(
+            provider.credential_ref,
+            data.zones,
+            data.api_token,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    provider.zones = result["zones"]
+    provider.token_fingerprint = (
+        f"sha256:{hashlib.sha256(data.api_token.encode()).hexdigest()[:12]}"
+    )
+    provider.verified_at = datetime.now(timezone.utc)
+    provider.updated_at = provider.verified_at
+    user = db.get(models.User, request.state.user_id)
+    auth.add_security_event(
+        db,
+        "dns_provider_token_rotated",
+        user=user,
+        details={"name": provider.name, "zones": provider.zones},
+    )
+    db.commit()
+    db.refresh(provider)
+    return provider
+
+
+@router.post("/api/dns-providers/{provider_id}/preflight")
+def preflight_dns_provider(
+    provider_id: int,
+    data: schemas.DNSProviderPreflight,
+    db: Session = Depends(get_db),
+):
+    provider = db.get(models.DNSProvider, provider_id)
+    if not provider:
+        raise HTTPException(404, "DNS provider not found")
+    try:
+        return ssl_manager.test_cloudflare_credentials(
+            provider.credential_ref,
+            provider.zones,
+            data.domains,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/api/dns-providers/{provider_id}")
+def delete_dns_provider(
+    provider_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    provider = db.get(models.DNSProvider, provider_id)
+    if not provider:
+        raise HTTPException(404, "DNS provider not found")
+    if db.query(models.Certificate).filter(
+        models.Certificate.dns_provider_id == provider_id
+    ).count():
+        raise HTTPException(409, "DNS provider is used by one or more certificates")
+    try:
+        ssl_manager.delete_cloudflare_credentials(provider.credential_ref)
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    user = db.get(models.User, request.state.user_id)
+    auth.add_security_event(
+        db,
+        "dns_provider_deleted",
+        user=user,
+        details={"name": provider.name, "zones": provider.zones},
+    )
+    db.delete(provider)
+    db.commit()
+    return {"ok": True}

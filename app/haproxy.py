@@ -1,0 +1,773 @@
+import subprocess
+import os
+import shutil
+import tempfile
+import hashlib
+import ipaddress
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from sqlalchemy.orm import Session
+
+from . import certificate_sets, models
+from .privileged import PrivilegedOperationError, run_helper
+from .safety import bind_addresses_overlap, tls_domains_overlap
+
+HAPROXY_CONFIG = "/etc/haproxy/haproxy.cfg"
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+BACKUP_DIR = DATA_DIR / "backups"
+TMP_DIR = DATA_DIR / "tmp"
+SYSTEM_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+# Version 1 snapshots (2026-12) paired a backup with the wrong database state and
+# are deliberately not accepted as restore points.
+STATE_VERSION = 2
+CRT_LIST_DIR = DATA_DIR / "certs" / "crt-lists"
+CRT_LIST_FILE_RE = re.compile(
+    r"^(?:set|frontend)-\d+(?:-[a-f0-9]{16})?\.txt$"
+)
+
+
+def _internal_tls_port(frontend_id: int) -> int:
+    port = 18000 + frontend_id
+    if port > 65535:
+        raise ValueError("Frontend id is too large to allocate an internal TLS listener")
+    return port
+
+
+def _target(address: str, port: int) -> str:
+    if ":" in address and not address.startswith("["):
+        return f"[{address}]:{port}"
+    return f"{address}:{port}"
+
+
+def _backend_tls_options(backend: models.Backend, server: models.Server) -> str:
+    if not backend.ssl_verify:
+        return " ssl verify none"
+    name = backend.ssl_server_name
+    if not name:
+        try:
+            ipaddress.ip_address(server.address.strip("[]"))
+        except ValueError:
+            name = server.address
+        else:
+            raise ValueError(
+                f"Backend '{backend.name}' verifies TLS certificates, but server "
+                f"'{server.name}' is an IP address; set the TLS server name"
+            )
+    options = f" ssl verify required ca-file {SYSTEM_CA_FILE} sni str({name}) verifyhost {name}"
+    return options + (f" check-sni {name}" if server.check else "")
+
+
+def _unique_acl_name(base: str, used: set[str]) -> str:
+    """HAProxy ORs ACLs sharing a name, which would merge rules of different priority."""
+    name = base
+    number = 1
+    while name in used:
+        number += 1
+        name = f"{base}_{number}"
+    used.add(name)
+    return name
+
+
+def _write_frontend_crt_list(frontend: models.Frontend) -> Path:
+    if frontend.certificate_set:
+        certificates = certificate_sets.ordered_named_set_certificates(
+            frontend.certificate_set
+        )
+        default_certificate_id = frontend.certificate_set.default_certificate_id
+        file_prefix = f"set-{frontend.certificate_set.id}"
+    else:
+        certificates = certificate_sets.ordered_certificates(
+            frontend.certificate_links
+        )
+        default_certificate_id = frontend.ssl_default_certificate_id
+        file_prefix = f"frontend-{frontend.id}"
+    certificate_sets.validate_certificate_set(
+        certificates,
+        default_certificate_id,
+        [
+            rule.match_value
+            for rule in frontend.routing_rules
+            if rule.rule_type == "host"
+        ],
+    )
+    content = "".join(
+        f"{certificate.combined_path}\n"
+        for certificate in certificates
+    )
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    path = CRT_LIST_DIR / f"{file_prefix}-{digest}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_file():
+        if path.read_text(encoding="utf-8") != content:
+            raise ValueError(f"Certificate list hash collision at {path}")
+        return path
+    descriptor, raw_path = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        dir=path.parent,
+        text=True,
+    )
+    temporary = Path(raw_path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
+def _crt_lists_referenced_by(config_text: str) -> set[Path]:
+    paths = set()
+    for raw_path in re.findall(r"\bcrt-list\s+(\S+)", config_text):
+        path = Path(raw_path)
+        try:
+            if path.resolve().parent == CRT_LIST_DIR.resolve():
+                paths.add(path.resolve())
+        except OSError:
+            continue
+    return paths
+
+
+def cleanup_crt_lists(current_config: str = "") -> int:
+    CRT_LIST_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    referenced = _crt_lists_referenced_by(current_config)
+    live_path = Path(HAPROXY_CONFIG)
+    if live_path.is_file():
+        try:
+            referenced.update(
+                _crt_lists_referenced_by(
+                    live_path.read_text(encoding="utf-8")
+                )
+            )
+        except OSError:
+            pass
+    if BACKUP_DIR.is_dir():
+        for backup in BACKUP_DIR.glob("haproxy_*.cfg"):
+            try:
+                referenced.update(
+                    _crt_lists_referenced_by(
+                        backup.read_text(encoding="utf-8")
+                    )
+                )
+            except OSError:
+                continue
+
+    deleted = 0
+    for path in CRT_LIST_DIR.iterdir():
+        if (
+            path.is_file()
+            and CRT_LIST_FILE_RE.fullmatch(path.name)
+            and path.resolve() not in referenced
+        ):
+            path.unlink()
+            deleted += 1
+    return deleted
+
+
+def get_global_defaults(db: Session) -> dict:
+    configs = db.query(models.GlobalConfig).all()
+    return {c.key: c.value for c in configs}
+
+
+def generate_config(db: Session) -> str:
+    gc = get_global_defaults(db)
+
+    config_lines = []
+
+    config_lines.append("global")
+    config_lines.append(f"    log /dev/log local0")
+    config_lines.append(f"    log /dev/log local1 notice")
+    config_lines.append(f"    chroot /var/lib/haproxy")
+    config_lines.append(f"    stats socket /run/haproxy/admin.sock mode 660 level admin")
+    config_lines.append(f"    stats timeout 30s")
+    config_lines.append(f"    user haproxy")
+    config_lines.append(f"    group haproxy")
+    config_lines.append(f"    daemon")
+    config_lines.append(f"    maxconn {gc.get('global_maxconn', '50000')}")
+    config_lines.append(f"    ssl-default-bind-options ssl-min-ver TLSv1.2")
+    config_lines.append(f"    ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384")
+    if gc.get("global_extra"):
+        config_lines.append(gc["global_extra"])
+    config_lines.append("")
+
+    config_lines.append("defaults")
+    config_lines.append(f"    log     global")
+    config_lines.append(f"    option  dontlognull")
+    config_lines.append(f"    timeout connect {gc.get('timeout_connect', '5s')}")
+    config_lines.append(f"    timeout client  {gc.get('timeout_client', '50s')}")
+    config_lines.append(f"    timeout server  {gc.get('timeout_server', '50s')}")
+    config_lines.append(f"    timeout tunnel  {gc.get('timeout_tunnel', '1h')}")
+    config_lines.append(f"    errorfile 400 /etc/haproxy/errors/400.http")
+    config_lines.append(f"    errorfile 403 /etc/haproxy/errors/403.http")
+    config_lines.append(f"    errorfile 408 /etc/haproxy/errors/408.http")
+    config_lines.append(f"    errorfile 500 /etc/haproxy/errors/500.http")
+    config_lines.append(f"    errorfile 502 /etc/haproxy/errors/502.http")
+    config_lines.append(f"    errorfile 503 /etc/haproxy/errors/503.http")
+    config_lines.append(f"    errorfile 504 /etc/haproxy/errors/504.http")
+    if gc.get("defaults_extra"):
+        config_lines.append(gc["defaults_extra"])
+    config_lines.append("")
+
+    stats_enabled = gc.get("stats_enabled", "true")
+    if stats_enabled == "true":
+        stats_port = gc.get("stats_port", "8404")
+        config_lines.append("frontend stats")
+        config_lines.append(f"    bind *:{stats_port}")
+        config_lines.append(f"    mode http")
+        config_lines.append(f"    stats enable")
+        config_lines.append(f"    stats uri /stats")
+        config_lines.append(f"    stats refresh 10s")
+        stats_user = gc.get("stats_user", "admin")
+        stats_pass = gc.get("stats_pass", "admin")
+        config_lines.append(f"    stats auth {stats_user}:{stats_pass}")
+        config_lines.append("")
+
+    frontends = db.query(models.Frontend).filter(models.Frontend.enabled == True).all()
+    backends = db.query(models.Backend).filter(models.Backend.enabled == True).all()
+    passthrough_routes = db.query(models.PassthroughRoute).filter(
+        models.PassthroughRoute.enabled == True
+    ).all()
+    active_frontend_ids = {frontend.id for frontend in frontends}
+    passthrough_routes = [
+        route for route in passthrough_routes if route.frontend_id in active_frontend_ids
+    ]
+    real_proxy_names = {item.name for item in frontends} | {item.name for item in backends}
+    generated_proxy_names = set()
+    for route in passthrough_routes:
+        generated_proxy_names.add(f"hpm_pt_tls_{route.id}")
+        if route.forward_acme:
+            generated_proxy_names.add(f"hpm_pt_acme_{route.id}")
+        generated_proxy_names.add(f"hpm_terminated_{route.frontend_id}")
+        generated_proxy_names.add(f"hpm_tls_terminate_{route.frontend_id}")
+    collisions = sorted(real_proxy_names & generated_proxy_names)
+    if collisions:
+        raise ValueError(
+            "Reserved passthrough proxy name conflicts with an existing object: "
+            + ", ".join(collisions)
+        )
+    routes_by_frontend: dict[int, list[models.PassthroughRoute]] = {}
+    for route in passthrough_routes:
+        routes_by_frontend.setdefault(route.frontend_id, []).append(route)
+
+    for index, frontend in enumerate(frontends):
+        for other in frontends[index + 1:]:
+            if (
+                frontend.bind_port == other.bind_port
+                and bind_addresses_overlap(frontend.bind_address, other.bind_address)
+            ):
+                raise ValueError(
+                    f"Frontend bind conflict: '{frontend.name}' "
+                    f"({frontend.bind_address}:{frontend.bind_port}) and '{other.name}' "
+                    f"({other.bind_address}:{other.bind_port})"
+                )
+
+    for frontend_id, routes in routes_by_frontend.items():
+        frontend = next(item for item in frontends if item.id == frontend_id)
+        if frontend.mode != "http" or not frontend.ssl_enabled:
+            raise ValueError(
+                f"Passthrough on '{frontend.name}' requires HTTP mode with SSL enabled"
+            )
+        internal_port = _internal_tls_port(frontend.id)
+        for other in frontends:
+            if other.id == frontend.id:
+                continue
+            if (
+                other.bind_port == internal_port
+                and bind_addresses_overlap("127.0.0.1", other.bind_address)
+            ):
+                raise ValueError(
+                    f"Internal TLS port 127.0.0.1:{internal_port} for '{frontend.name}' "
+                    f"conflicts with frontend '{other.name}'"
+                )
+        for index, route in enumerate(routes):
+            for other in routes[index + 1:]:
+                for domain in route.domains:
+                    for other_domain in other.domains:
+                        if tls_domains_overlap(domain, other_domain):
+                            raise ValueError(
+                                f"Passthrough domain '{domain}' in '{route.name}' overlaps "
+                                f"with '{other_domain}' in '{other.name}'"
+                            )
+
+    acme_routes_by_frontend: dict[int, list[models.PassthroughRoute]] = {}
+    for route in passthrough_routes:
+        if not route.forward_acme:
+            continue
+        tls_frontend = route.frontend
+        matching_http_frontends = [
+            frontend for frontend in frontends
+            if frontend.mode == "http"
+            and frontend.bind_port == 80
+            and bind_addresses_overlap(frontend.bind_address, tls_frontend.bind_address)
+        ]
+        if not matching_http_frontends:
+            raise ValueError(
+                f"Passthrough route '{route.name}' forwards HTTP-01 but no matching "
+                "active HTTP frontend is listening on port 80"
+            )
+        for frontend in matching_http_frontends:
+            acme_routes_by_frontend.setdefault(frontend.id, []).append(route)
+
+    needs_acme_backend = False
+    termination_backends: list[tuple[models.Frontend, int]] = []
+
+    for fe in frontends:
+        if fe.default_backend and not fe.default_backend.enabled:
+            raise ValueError(f"Frontend '{fe.name}' references disabled backend '{fe.default_backend.name}'")
+        for rule in fe.routing_rules:
+            if rule.backend and not rule.backend.enabled:
+                raise ValueError(f"Frontend '{fe.name}' references disabled backend '{rule.backend.name}'")
+
+        routes = routes_by_frontend.get(fe.id, [])
+        frontend_name = fe.name
+        bind_address = fe.bind_address
+        bind_port = fe.bind_port
+        if routes:
+            internal_port = _internal_tls_port(fe.id)
+            termination_backend = f"hpm_tls_terminate_{fe.id}"
+            config_lines.append(f"frontend {fe.name}")
+            config_lines.append(f"    bind {fe.bind_address}:{fe.bind_port}")
+            config_lines.append("    mode tcp")
+            if fe.maxconn:
+                config_lines.append(f"    maxconn {fe.maxconn}")
+            config_lines.append("    option tcplog")
+            config_lines.append("    tcp-request inspect-delay 5s")
+            config_lines.append("    tcp-request content accept if { req_ssl_hello_type 1 }")
+            for route in sorted(routes, key=lambda item: item.id):
+                backend_name = f"hpm_pt_tls_{route.id}"
+                for domain_index, domain in enumerate(route.domains):
+                    acl_name = f"hpm_pt_{route.id}_{domain_index}"
+                    if domain.startswith("*."):
+                        config_lines.append(
+                            f"    acl {acl_name} req.ssl_sni -m end {domain[1:]}"
+                        )
+                    else:
+                        config_lines.append(
+                            f"    acl {acl_name} req.ssl_sni -i {domain}"
+                        )
+                    config_lines.append(
+                        f"    use_backend {backend_name} if {acl_name}"
+                    )
+            config_lines.append(f"    default_backend {termination_backend}")
+            config_lines.append("")
+            termination_backends.append((fe, internal_port))
+            frontend_name = f"hpm_terminated_{fe.id}"
+            bind_address = "127.0.0.1"
+            bind_port = internal_port
+
+        config_lines.append(f"frontend {frontend_name}")
+
+        bind_line = f"    bind {bind_address}:{bind_port}"
+        if routes:
+            # The dispatcher announces the real client address to this listener.
+            bind_line += " accept-proxy"
+        if fe.ssl_enabled:
+            if not fe.ssl_crt_list and not (fe.ssl_cert and fe.ssl_cert.combined_path):
+                # Without "ssl crt" HAProxy would accept the bind as plaintext.
+                raise ValueError(
+                    f"Frontend '{fe.name}' has SSL enabled but no certificate; "
+                    "select a certificate or disable the frontend"
+                )
+            if fe.ssl_crt_list:
+                bind_line += f" ssl crt-list {_write_frontend_crt_list(fe)}"
+            else:
+                bind_line += f" ssl crt {fe.ssl_cert.combined_path}"
+            if fe.ssl_strict_sni:
+                bind_line += " strict-sni"
+            if fe.mode == "http":
+                bind_line += " alpn h2,http/1.1"
+        config_lines.append(bind_line)
+
+        config_lines.append(f"    mode {fe.mode}")
+        if fe.maxconn:
+            config_lines.append(f"    maxconn {fe.maxconn}")
+
+        if fe.mode == "tcp":
+            config_lines.append(f"    option tcplog")
+            has_sni = any(r.rule_type == "sni" for r in fe.routing_rules)
+            if has_sni and not fe.ssl_enabled:
+                config_lines.append(f"    tcp-request inspect-delay 5s")
+                config_lines.append(f"    tcp-request content accept if {{ req_ssl_hello_type 1 }}")
+        else:
+            config_lines.append(f"    option httplog")
+            has_acme = fe.bind_port in (80, 443)
+            if has_acme:
+                config_lines.append(f"    acl is_acme path_beg /.well-known/acme-challenge/")
+                needs_acme_backend = True
+            # A TLS listener never receives plain HTTP, so only redirect elsewhere.
+            if fe.http_to_https and not fe.ssl_enabled:
+                redirect = "    http-request redirect scheme https code 301"
+                config_lines.append(f"{redirect} unless is_acme" if has_acme else redirect)
+            if has_acme:
+                for route in acme_routes_by_frontend.get(fe.id, []):
+                    acl_name = f"hpm_pt_acme_host_{route.id}"
+                    domains = " ".join(route.domains)
+                    config_lines.append(
+                        f"    acl {acl_name} hdr(host) -i {domains}"
+                    )
+                    config_lines.append(
+                        f"    use_backend hpm_pt_acme_{route.id} if is_acme {acl_name}"
+                    )
+                config_lines.append(f"    use_backend acme_challenge if is_acme")
+
+        acl_names = set(re.findall(r"^\s*acl\s+(\S+)", fe.extra_config or "", re.MULTILINE))
+        for rule in sorted(fe.routing_rules, key=lambda r: (r.priority, r.id)):
+            backend = db.get(models.Backend, rule.backend_id)
+            if not backend:
+                continue
+
+            if rule.rule_type == "sni":
+                acl_name = _unique_acl_name(f"sni_{backend.name}", acl_names)
+                sni_fetch = "ssl_fc_sni" if fe.ssl_enabled else "req.ssl_sni"
+                config_lines.append(
+                    f"    acl {acl_name} {sni_fetch} -i {rule.match_value}"
+                )
+                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
+            elif rule.rule_type == "host":
+                acl_name = _unique_acl_name(f"host_{backend.name}", acl_names)
+                config_lines.append(f"    acl {acl_name} hdr(host) -i {rule.match_value}")
+                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
+            elif rule.rule_type == "path":
+                acl_name = _unique_acl_name(f"path_{backend.name}", acl_names)
+                config_lines.append(f"    acl {acl_name} path -i {rule.match_value}")
+                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
+            elif rule.rule_type == "path_prefix":
+                acl_name = _unique_acl_name(f"pathpfx_{backend.name}", acl_names)
+                config_lines.append(f"    acl {acl_name} path_beg -i {rule.match_value}")
+                config_lines.append(f"    use_backend {backend.name} if {acl_name}")
+
+        if fe.default_backend:
+            config_lines.append(f"    default_backend {fe.default_backend.name}")
+
+        if fe.extra_config:
+            for line in fe.extra_config.strip().split("\n"):
+                config_lines.append(f"    {line}")
+
+        config_lines.append("")
+
+    for frontend, internal_port in termination_backends:
+        config_lines.append(f"backend hpm_tls_terminate_{frontend.id}")
+        config_lines.append("    mode tcp")
+        config_lines.append(
+            f"    server local_tls 127.0.0.1:{internal_port} send-proxy-v2 check"
+        )
+        config_lines.append("")
+
+    for route in sorted(passthrough_routes, key=lambda item: item.id):
+        config_lines.append(f"backend hpm_pt_tls_{route.id}")
+        config_lines.append("    mode tcp")
+        server_line = (
+            f"    server passthrough_target {_target(route.target_address, route.target_port)}"
+        )
+        if route.health_check:
+            server_line += " check"
+        config_lines.append(server_line)
+        config_lines.append("")
+        if route.forward_acme:
+            config_lines.append(f"backend hpm_pt_acme_{route.id}")
+            config_lines.append("    mode http")
+            acme_address = route.acme_address or route.target_address
+            config_lines.append(
+                f"    server acme_target {_target(acme_address, route.acme_port)}"
+            )
+            config_lines.append("")
+
+    for be in backends:
+        config_lines.append(f"backend {be.name}")
+        config_lines.append(f"    mode {be.mode}")
+        config_lines.append(f"    balance {be.balance}")
+
+        if be.mode == "http" and be.health_check:
+            config_lines.append(f"    option httpchk GET {be.health_check_uri}")
+
+        if be.sticky_sessions and be.mode == "http":
+            config_lines.append(f"    cookie SERVERID insert indirect nocache")
+
+        if be.extra_config:
+            for line in be.extra_config.strip().split("\n"):
+                config_lines.append(f"    {line}")
+
+        # HAProxy's implicit weight is 1, so 100 may only be left out when no
+        # other server in the backend is weighted differently.
+        weighted = any(srv.weight != 100 for srv in be.servers)
+        for srv in be.servers:
+            if not srv.enabled:
+                continue
+            srv_line = f"    server {srv.name} {srv.address}:{srv.port}"
+            if srv.check:
+                srv_line += " check"
+                if be.health_check_interval:
+                    srv_line += f" inter {be.health_check_interval}"
+            if weighted:
+                srv_line += f" weight {srv.weight}"
+            if srv.max_connections > 0:
+                srv_line += f" maxconn {srv.max_connections}"
+            if srv.ssl or be.ssl_to_backend:
+                srv_line += _backend_tls_options(be, srv)
+            if be.sticky_sessions and be.mode == "http":
+                srv_line += f" cookie {srv.name}"
+            config_lines.append(srv_line)
+
+        config_lines.append("")
+
+    if needs_acme_backend:
+        acme_webroot = "/var/www/acme"
+        config_lines.append("backend acme_challenge")
+        config_lines.append("    mode http")
+        config_lines.append(f"    server acme 127.0.0.1:8402")
+        config_lines.append("")
+
+    return "\n".join(config_lines)
+
+
+def validate_config(config_text: str) -> tuple[bool, str]:
+    TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="haproxy-validation-",
+            suffix=".cfg",
+            dir=TMP_DIR,
+            delete=False,
+            encoding="utf-8",
+        ) as f:
+            f.write(config_text)
+            tmp_path = f.name
+        os.chmod(tmp_path, 0o600)
+        result = subprocess.run(
+            ["/usr/sbin/haproxy", "-c", "-f", tmp_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        valid = result.returncode == 0
+        msg = result.stdout + result.stderr
+        return valid, msg.strip()
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def apply_config(config_text: str) -> tuple[bool, str]:
+    valid, msg = validate_config(config_text)
+    if not valid:
+        return False, f"Config validation failed: {msg}"
+    try:
+        message = run_helper("apply", text_input=config_text, timeout=20)
+        return True, message or "Config applied successfully"
+    except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def apply_and_reload_config(config_text: str) -> tuple[bool, str]:
+    valid, msg = validate_config(config_text)
+    if not valid:
+        return False, f"Config validation failed: {msg}"
+    try:
+        message = run_helper("apply-reload", text_input=config_text, timeout=30)
+        return True, message or "Config applied and HAProxy reloaded"
+    except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def check_policy(config_text: str) -> tuple[bool, str]:
+    """Ask the privileged helper whether it would accept this configuration."""
+    try:
+        return True, run_helper("check", text_input=config_text, timeout=20)
+    except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def live_config_uses(path: str) -> bool:
+    """Whether the running configuration loads this file, also via crt-lists."""
+    try:
+        config = Path(HAPROXY_CONFIG).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    texts = [config]
+    for crt_list in _crt_lists_referenced_by(config):
+        try:
+            texts.append(crt_list.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    return any(path in text.split() for text in texts)
+
+
+def reload_haproxy() -> tuple[bool, str]:
+    return _control_haproxy("reload")
+
+
+def restart_haproxy() -> tuple[bool, str]:
+    return _control_haproxy("restart")
+
+
+def start_haproxy() -> tuple[bool, str]:
+    return _control_haproxy("start")
+
+
+def stop_haproxy() -> tuple[bool, str]:
+    return _control_haproxy("stop")
+
+
+def _control_haproxy(action: str) -> tuple[bool, str]:
+    try:
+        message = run_helper(action, timeout=20)
+        return True, message or f"HAProxy {action} completed"
+    except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def get_haproxy_status() -> dict:
+    status = {
+        "running": False,
+        "pid": None,
+        "version": "",
+        "uptime": "",
+        "config_valid": False,
+    }
+
+    try:
+        ver = subprocess.run(["haproxy", "-v"], capture_output=True, text=True)
+        if ver.returncode == 0:
+            status["version"] = ver.stdout.split("\n")[0]
+    except Exception:
+        pass
+
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "haproxy"],
+            capture_output=True, text=True,
+        )
+        status["running"] = result.stdout.strip() == "active"
+    except Exception:
+        try:
+            result = subprocess.run(["pgrep", "-x", "haproxy"], capture_output=True, text=True)
+            status["running"] = result.returncode == 0
+            if status["running"]:
+                status["pid"] = int(result.stdout.strip().split("\n")[0])
+        except Exception:
+            pass
+
+    if status["running"]:
+        try:
+            result = subprocess.run(
+                ["systemctl", "show", "haproxy", "--property=MainPID,ActiveEnterTimestamp"],
+                capture_output=True, text=True,
+            )
+            for line in result.stdout.strip().split("\n"):
+                if line.startswith("MainPID="):
+                    pid = line.split("=")[1]
+                    if pid and pid != "0":
+                        status["pid"] = int(pid)
+                elif line.startswith("ActiveEnterTimestamp="):
+                    status["uptime"] = line.split("=", 1)[1].strip()
+        except Exception:
+            pass
+
+    if os.path.exists(HAPROXY_CONFIG):
+        valid, _ = validate_config(Path(HAPROXY_CONFIG).read_text())
+        status["config_valid"] = valid
+
+    return status
+
+
+def _backup_state_path(config_path: Path) -> Path:
+    return config_path.with_suffix(".state.json")
+
+
+def _backup_certs_dir(config_path: Path) -> Path:
+    return config_path.with_suffix(".certs")
+
+
+def backup_has_state(config_path: Path) -> bool:
+    try:
+        state = json.loads(_backup_state_path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(state, dict) and state.get("version") == STATE_VERSION
+
+
+def remove_backup_files(config_path: Path) -> None:
+    config_path.unlink(missing_ok=True)
+    _backup_state_path(config_path).unlink(missing_ok=True)
+    shutil.rmtree(_backup_certs_dir(config_path), ignore_errors=True)
+
+
+def get_backups() -> list[dict]:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    backups = []
+    for f in sorted(
+        BACKUP_DIR.glob("haproxy_*.cfg"),
+        key=lambda item: item.name,
+        reverse=True,
+    ):
+        backups.append({
+            "filename": f.name,
+            "path": str(f),
+            "size": f.stat().st_size,
+            "created": _backup_created_at(f).isoformat(),
+            "has_state": backup_has_state(f),
+        })
+    return backups
+
+
+def _backup_created_at(path: Path) -> datetime:
+    match = re.fullmatch(
+        r"haproxy_(\d{8})_(\d{6})(?:_(\d{6}))?\.cfg",
+        path.name,
+    )
+    if match:
+        value = datetime.strptime(
+            f"{match.group(1)}{match.group(2)}{match.group(3) or '000000'}",
+            "%Y%m%d%H%M%S%f",
+        )
+        return value.replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+
+
+def prune_backups(limit: int) -> int:
+    if not 5 <= limit <= 500:
+        raise ValueError("Config backup limit must be between 5 and 500")
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    backups = sorted(
+        BACKUP_DIR.glob("haproxy_*.cfg"),
+        key=lambda item: item.name,
+        reverse=True,
+    )
+    deleted = 0
+    for path in backups[limit:]:
+        remove_backup_files(path)
+        deleted += 1
+    # Remove orphaned restore-point sidecars whose config file is gone.
+    remaining = {path.name for path in BACKUP_DIR.glob("haproxy_*.cfg")}
+    for sidecar in BACKUP_DIR.glob("haproxy_*.state.json"):
+        if sidecar.name[: -len(".state.json")] + ".cfg" not in remaining:
+            sidecar.unlink(missing_ok=True)
+    for sidecar_dir in BACKUP_DIR.glob("haproxy_*.certs"):
+        if sidecar_dir.name[: -len(".certs")] + ".cfg" not in remaining:
+            shutil.rmtree(sidecar_dir, ignore_errors=True)
+    return deleted
+
+
+def storage_summary() -> dict:
+    backups = get_backups()
+    crt_lists = []
+    if CRT_LIST_DIR.is_dir():
+        for path in sorted(CRT_LIST_DIR.glob("*.txt")):
+            crt_lists.append({
+                "filename": path.name,
+                "size": path.stat().st_size,
+            })
+    return {
+        "config_backup_count": len(backups),
+        "config_backup_bytes": sum(item["size"] for item in backups),
+        "crt_list_count": len(crt_lists),
+        "crt_list_bytes": sum(item["size"] for item in crt_lists),
+    }

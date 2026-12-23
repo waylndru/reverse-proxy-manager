@@ -1,0 +1,39 @@
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from .. import haproxy, models, schemas
+from ..database import get_db
+
+router = APIRouter()
+
+
+@router.get("/api/settings")
+def get_settings(db: Session = Depends(get_db)):
+    configs = db.query(models.GlobalConfig).all()
+    result = {c.key: c.value for c in configs}
+    result["stats_pass_set"] = bool(result.get("stats_pass"))
+    result.pop("stats_pass", None)
+    result["storage"] = haproxy.storage_summary()
+    return result
+
+
+@router.put("/api/settings")
+def update_settings(data: schemas.SettingsUpdate, db: Session = Depends(get_db)):
+    request_body = data.model_dump(exclude_none=True)
+    for key, value in request_body.items():
+        if isinstance(value, bool):
+            value = str(value).lower()
+        existing = db.query(models.GlobalConfig).filter(models.GlobalConfig.key == key).first()
+        if existing:
+            existing.value = str(value)
+        else:
+            db.add(models.GlobalConfig(key=key, value=str(value)))
+    db.commit()
+    removed_backups = haproxy.prune_backups(data.config_backup_limit)
+    removed_lists = haproxy.cleanup_crt_lists()
+    return {
+        "ok": True,
+        "removed_backups": removed_backups,
+        "removed_crt_lists": removed_lists,
+        "storage": haproxy.storage_summary(),
+    }

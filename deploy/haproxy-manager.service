@@ -1,0 +1,43 @@
+[Unit]
+Description=HAProxy Manager web application
+After=network-online.target haproxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=haproxy-manager
+Group=haproxy-manager
+WorkingDirectory=/opt/haproxy-manager
+Environment=PORT=8888
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/default/haproxy-manager
+ExecStart=/opt/haproxy-manager/venv/bin/python -m app.server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0077
+
+# Hardening compatible with the narrowly scoped sudo helper.
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+ReadWritePaths=/opt/haproxy-manager/data
+ReadWritePaths=/var/www/acme
+ReadWritePaths=/etc/haproxy
+ReadWritePaths=/etc/letsencrypt
+
+[Install]
+WantedBy=multi-user.target

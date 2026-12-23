@@ -1,0 +1,363 @@
+import json
+
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Text, DateTime
+from sqlalchemy.orm import relationship
+from datetime import datetime, timezone
+
+from .database import Base
+
+
+class Frontend(Base):
+    __tablename__ = "frontends"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    bind_address = Column(String(50), default="*")
+    bind_port = Column(Integer, nullable=False)
+    mode = Column(String(10), nullable=False)  # http / tcp
+    ssl_enabled = Column(Boolean, default=False)
+    ssl_cert_id = Column(Integer, ForeignKey("certificates.id"), nullable=True)
+    ssl_crt_list = Column(Boolean, default=False)
+    certificate_set_id = Column(
+        Integer,
+        ForeignKey("certificate_sets.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    ssl_strict_sni = Column(Boolean, nullable=False, default=False)
+    http_to_https = Column(Boolean, default=False)
+    default_backend_id = Column(Integer, ForeignKey("backends.id"), nullable=True)
+    maxconn = Column(Integer, default=10000)
+    enabled = Column(Boolean, default=True)
+    extra_config = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    default_backend = relationship("Backend", foreign_keys=[default_backend_id])
+    ssl_cert = relationship("Certificate", foreign_keys=[ssl_cert_id])
+    certificate_set = relationship("CertificateSet", back_populates="frontends")
+    certificate_links = relationship(
+        "FrontendCertificate",
+        back_populates="frontend",
+        cascade="all, delete-orphan",
+        order_by="FrontendCertificate.sort_order",
+    )
+    routing_rules = relationship("RoutingRule", back_populates="frontend", cascade="all, delete-orphan")
+
+    @property
+    def ssl_certificate_set_id(self) -> int | None:
+        return self.certificate_set_id
+
+    @property
+    def ssl_certificate_ids(self) -> list[int]:
+        if self.certificate_set:
+            return [
+                item.certificate_id
+                for item in self.certificate_set.certificate_links
+            ]
+        return [link.certificate_id for link in self.certificate_links]
+
+    @property
+    def ssl_default_certificate_id(self) -> int | None:
+        if self.certificate_set:
+            return self.certificate_set.default_certificate_id
+        for link in self.certificate_links:
+            if link.is_default:
+                return link.certificate_id
+        return None
+
+
+class Backend(Base):
+    __tablename__ = "backends"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    mode = Column(String(10), nullable=False)  # http / tcp
+    balance = Column(String(30), default="roundrobin")
+    health_check = Column(Boolean, default=True)
+    health_check_interval = Column(String(20), default="5s")
+    health_check_uri = Column(String(255), default="/")
+    ssl_to_backend = Column(Boolean, default=False)
+    ssl_verify = Column(Boolean, nullable=False, default=False, server_default="0")
+    ssl_server_name = Column(String(253), nullable=False, default="", server_default="")
+    sticky_sessions = Column(Boolean, default=False)
+    enabled = Column(Boolean, default=True)
+    extra_config = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    servers = relationship("Server", back_populates="backend", cascade="all, delete-orphan")
+
+
+class Server(Base):
+    __tablename__ = "servers"
+
+    id = Column(Integer, primary_key=True)
+    backend_id = Column(Integer, ForeignKey("backends.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    address = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=False)
+    weight = Column(Integer, default=100)
+    max_connections = Column(Integer, default=0)
+    check = Column(Boolean, default=True)
+    ssl = Column(Boolean, default=False)
+    enabled = Column(Boolean, default=True)
+
+    backend = relationship("Backend", back_populates="servers")
+
+
+class RoutingRule(Base):
+    __tablename__ = "routing_rules"
+
+    id = Column(Integer, primary_key=True)
+    frontend_id = Column(Integer, ForeignKey("frontends.id"), nullable=False)
+    backend_id = Column(Integer, ForeignKey("backends.id"), nullable=False)
+    rule_type = Column(String(20), nullable=False)  # sni / host / path / path_prefix
+    match_value = Column(String(255), nullable=False)
+    priority = Column(Integer, default=0)
+
+    frontend = relationship("Frontend", back_populates="routing_rules")
+    backend = relationship("Backend")
+
+
+class PassthroughRoute(Base):
+    __tablename__ = "passthrough_routes"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    frontend_id = Column(Integer, ForeignKey("frontends.id"), nullable=False)
+    domains_json = Column("domains", Text, nullable=False, default="[]")
+    target_address = Column(String(255), nullable=False)
+    target_port = Column(Integer, nullable=False, default=443)
+    health_check = Column(Boolean, default=True)
+    forward_acme = Column(Boolean, default=False)
+    acme_address = Column(String(255), nullable=True)
+    acme_port = Column(Integer, nullable=False, default=80)
+    enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    frontend = relationship("Frontend")
+
+    @property
+    def domains(self) -> list[str]:
+        try:
+            value = json.loads(self.domains_json or "[]")
+        except (TypeError, json.JSONDecodeError):
+            return []
+        return value if isinstance(value, list) else []
+
+    @domains.setter
+    def domains(self, value: list[str]) -> None:
+        self.domains_json = json.dumps(value, separators=(",", ":"))
+
+
+class Certificate(Base):
+    __tablename__ = "certificates"
+
+    id = Column(Integer, primary_key=True)
+    domain = Column(String(255), nullable=False)
+    san_domains = Column(Text, default="")
+    cert_type = Column(String(20), nullable=False)  # self-signed / letsencrypt / upload
+    cert_path = Column(String(500), nullable=False)
+    key_path = Column(String(500), nullable=False)
+    combined_path = Column(String(500), default="")
+    expires_at = Column(DateTime, nullable=True)
+    auto_renew = Column(Boolean, default=False)
+    challenge_type = Column(String(20), nullable=True)
+    dns_provider_id = Column(
+        Integer,
+        ForeignKey("dns_providers.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    lineage_name = Column(String(255), nullable=True)
+    propagation_seconds = Column(Integer, nullable=False, default=30)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    dns_provider = relationship("DNSProvider", back_populates="certificates")
+    frontend_links = relationship(
+        "FrontendCertificate",
+        back_populates="certificate",
+        passive_deletes=True,
+    )
+    certificate_set_links = relationship(
+        "CertificateSetCertificate",
+        back_populates="certificate",
+        passive_deletes=True,
+    )
+
+
+class FrontendCertificate(Base):
+    __tablename__ = "frontend_certificates"
+
+    frontend_id = Column(
+        Integer,
+        ForeignKey("frontends.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    certificate_id = Column(
+        Integer,
+        ForeignKey("certificates.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    is_default = Column(Boolean, nullable=False, default=False)
+    sort_order = Column(Integer, nullable=False, default=0)
+
+    frontend = relationship("Frontend", back_populates="certificate_links")
+    certificate = relationship("Certificate", back_populates="frontend_links")
+
+
+class CertificateSet(Base):
+    __tablename__ = "certificate_sets"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    description = Column(Text, nullable=False, default="")
+    default_certificate_id = Column(
+        Integer,
+        ForeignKey("certificates.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    default_certificate = relationship(
+        "Certificate",
+        foreign_keys=[default_certificate_id],
+    )
+    certificate_links = relationship(
+        "CertificateSetCertificate",
+        back_populates="certificate_set",
+        cascade="all, delete-orphan",
+        order_by="CertificateSetCertificate.sort_order",
+    )
+    frontends = relationship("Frontend", back_populates="certificate_set")
+
+    @property
+    def certificate_ids(self) -> list[int]:
+        return [link.certificate_id for link in self.certificate_links]
+
+    @property
+    def frontend_names(self) -> list[str]:
+        return sorted(frontend.name for frontend in self.frontends)
+
+
+class CertificateSetCertificate(Base):
+    __tablename__ = "certificate_set_certificates"
+
+    certificate_set_id = Column(
+        Integer,
+        ForeignKey("certificate_sets.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    certificate_id = Column(
+        Integer,
+        ForeignKey("certificates.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    sort_order = Column(Integer, nullable=False, default=0)
+
+    certificate_set = relationship(
+        "CertificateSet",
+        back_populates="certificate_links",
+    )
+    certificate = relationship(
+        "Certificate",
+        back_populates="certificate_set_links",
+    )
+
+
+class DNSProvider(Base):
+    __tablename__ = "dns_providers"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    provider = Column(String(30), nullable=False, default="cloudflare")
+    credential_ref = Column(String(32), unique=True, nullable=False)
+    zones_json = Column(Text, nullable=False, default="[]")
+    token_fingerprint = Column(String(64), nullable=False, default="")
+    verified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    certificates = relationship("Certificate", back_populates="dns_provider")
+
+    @property
+    def zones(self) -> list[str]:
+        try:
+            value = json.loads(self.zones_json or "[]")
+        except (TypeError, json.JSONDecodeError):
+            return []
+        return value if isinstance(value, list) else []
+
+    @zones.setter
+    def zones(self, value: list[str]) -> None:
+        self.zones_json = json.dumps(value, separators=(",", ":"))
+
+
+class GlobalConfig(Base):
+    __tablename__ = "global_config"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String(100), unique=True, nullable=False)
+    value = Column(Text, nullable=False)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True)
+    username = Column(String(64), unique=True, nullable=False)
+    display_name = Column(String(100), nullable=False)
+    password_hash = Column(String(512), nullable=False)
+    role = Column(String(20), nullable=False, default="owner")
+    is_active = Column(Boolean, nullable=False, default=True)
+    failed_login_attempts = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
+    password_changed_at = Column(DateTime, nullable=False)
+
+    sessions = relationship(
+        "UserSession",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    csrf_token_hash = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+    ip_address = Column(String(64), nullable=False, default="")
+    user_agent = Column(String(512), nullable=False, default="")
+
+    user = relationship("User", back_populates="sessions")
+
+
+class LoginThrottle(Base):
+    """Failed logins per client network, never per account."""
+
+    __tablename__ = "login_throttles"
+
+    client = Column(String(64), primary_key=True)
+    failures = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class SecurityEvent(Base):
+    __tablename__ = "security_events"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    username = Column(String(64), nullable=False, default="")
+    event_type = Column(String(50), nullable=False)
+    ip_address = Column(String(64), nullable=False, default="")
+    user_agent = Column(String(512), nullable=False, default="")
+    details = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False)

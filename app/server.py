@@ -1,0 +1,100 @@
+"""Production launcher: serves the Web UI over HTTPS unless told otherwise.
+
+Environment (see /etc/default/haproxy-manager):
+  PORT                 listen port, default 8888
+  HPM_HOST             listen address, default 0.0.0.0
+  HPM_TLS              true (default) or false for plain HTTP
+  HPM_TLS_CERT         PEM certificate chain to use instead of the generated one
+  HPM_TLS_KEY          PEM private key belonging to HPM_TLS_CERT
+  HPM_TRUSTED_PROXIES  comma-separated reverse proxies whose X-Forwarded-*
+                       headers are honoured; empty by default because login
+                       throttling relies on the client address
+"""
+
+import ipaddress
+import os
+import re
+import socket
+import subprocess
+import tempfile
+from datetime import timedelta
+from pathlib import Path
+
+import uvicorn
+
+from . import auth, ssl_manager
+
+TLS_DIR = ssl_manager.DATA_DIR / "tls"
+RENEW_BEFORE = timedelta(days=30)
+VALIDITY_DAYS = 825
+
+
+def _flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    return value in {"1", "true", "yes", "on"} if value else default
+
+
+def _subject_names() -> list[str]:
+    names = ["DNS:localhost", "IP:127.0.0.1"]
+    hostname = socket.gethostname()
+    if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", hostname):
+        names.append(f"DNS:{hostname}")
+    result = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=False)
+    for value in result.stdout.split():
+        try:
+            names.append(f"IP:{ipaddress.ip_address(value)}")
+        except ValueError:
+            continue
+    return list(dict.fromkeys(names))
+
+
+def ensure_certificate() -> tuple[Path, Path]:
+    """Return the self-signed pair, creating or replacing it when needed."""
+    cert_path = TLS_DIR / "cert.pem"
+    key_path = TLS_DIR / "key.pem"
+    expires_at = ssl_manager.get_cert_expiry(str(cert_path))
+    if expires_at and expires_at > auth.utcnow() + RENEW_BEFORE:
+        try:
+            ssl_manager._validate_cert_pair(cert_path, key_path)
+            return cert_path, key_path
+        except ValueError:
+            pass
+    TLS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=TLS_DIR) as directory:
+        new_cert, new_key = Path(directory) / "cert.pem", Path(directory) / "key.pem"
+        result = ssl_manager._openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", str(VALIDITY_DAYS), "-subj", "/CN=HAProxy Manager",
+            "-addext", f"subjectAltName={','.join(_subject_names())}",
+            "-addext", "extendedKeyUsage=serverAuth",
+            "-keyout", str(new_key), "-out", str(new_cert),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"OpenSSL error: {result.stderr.strip()}")
+        new_key.chmod(0o600)
+        new_key.replace(key_path)
+        new_cert.replace(cert_path)
+    return cert_path, key_path
+
+
+def server_options() -> dict:
+    options = {
+        "host": os.environ.get("HPM_HOST", "").strip() or "0.0.0.0",
+        "port": int(os.environ.get("PORT", "8888")),
+    }
+    proxies = os.environ.get("HPM_TRUSTED_PROXIES", "").strip()
+    options["proxy_headers"] = bool(proxies)
+    if proxies:
+        options["forwarded_allow_ips"] = proxies
+    if _flag("HPM_TLS", True):
+        cert, key = os.environ.get("HPM_TLS_CERT", ""), os.environ.get("HPM_TLS_KEY", "")
+        if bool(cert) != bool(key):
+            raise SystemExit("HPM_TLS_CERT and HPM_TLS_KEY must be set together")
+        if not cert:
+            cert, key = map(str, ensure_certificate())
+        options.update(ssl_certfile=cert, ssl_keyfile=key)
+    return options
+
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", **server_options())

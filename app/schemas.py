@@ -1,0 +1,757 @@
+import re
+import ipaddress
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from datetime import datetime
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+DOMAIN_RE = re.compile(
+    r"^(?:\*\.)?(?=.{1,253}\.?$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?$"
+)
+SERVER_NAME_RE = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,253}$")
+SECTION_HEADERS = {
+    "global", "defaults", "frontend", "backend", "listen", "program",
+    "resolvers", "peers", "userlist", "mailers", "ring", "cache", "http-errors",
+    "crt-store", "acme", "traces", "log-forward", "log-profile", "fcgi-app",
+}
+# Early feedback only: the privileged helper enforces the complete policy on the
+# whole generated configuration.
+BLOCKED_DIRECTIVES = {
+    "external-check", "setenv", "presetenv", "resetenv", "unsetenv",
+    "user", "group", "uid", "gid", "chroot", "pidfile", "module-load",
+    "module-path", "server-state-file", "server-state-base",
+    "insecure-fork-wanted", "insecure-setuid-wanted",
+}
+BLOCKED_PREFIXES = ("lua-", "ssl-engine", "ssl-provider", ".")
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def _single_line(value: str, field_name: str, max_length: int = 255) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{field_name} must not be empty")
+    if len(value) > max_length:
+        raise ValueError(f"{field_name} is too long")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{field_name} contains control characters")
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"{field_name} must be a single line")
+    return value
+
+
+def _haproxy_name(value: str) -> str:
+    value = _single_line(value, "name", 100)
+    if not NAME_RE.fullmatch(value):
+        raise ValueError("name may contain only letters, numbers, '.', '_' and '-'")
+    return value
+
+
+def _domain(value: str, allow_wildcard: bool = True) -> str:
+    value = _single_line(value.lower().rstrip("."), "domain", 253)
+    if not allow_wildcard and value.startswith("*."):
+        raise ValueError("wildcard domains are not supported by the webroot challenge")
+    if not DOMAIN_RE.fullmatch(value):
+        raise ValueError("invalid DNS domain")
+    return value
+
+
+def _extra_config(value: str) -> str:
+    if len(value) > 16_384:
+        raise ValueError("extra_config is too long")
+    clean_lines = []
+    for raw_line in value.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if any(ord(char) < 32 and char != "\t" for char in line):
+            raise ValueError("extra_config contains control characters")
+        words = line.lower().split()
+        if words[0].startswith("#"):
+            clean_lines.append(line)
+            continue
+        if words[0] in {"no", "default"} and len(words) > 1:
+            words = words[1:]
+        directive = words[0]
+        if any(char in "\\\"'" for char in directive):
+            raise ValueError("directive names must not contain quotes or escapes")
+        if (
+            directive in SECTION_HEADERS
+            or directive in BLOCKED_DIRECTIVES
+            or directive.startswith(BLOCKED_PREFIXES)
+            or words[:2] == ["stats", "socket"]
+            or words[:2] == ["option", "external-check"]
+        ):
+            raise ValueError(f"directive '{directive}' is not allowed in extra_config")
+        clean_lines.append(line)
+    return "\n".join(clean_lines)
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class ServerCreate(StrictModel):
+    name: str
+    address: str
+    port: int = Field(ge=1, le=65535)
+    weight: int = Field(default=100, ge=0, le=256)
+    max_connections: int = Field(default=0, ge=0, le=10_000_000)
+    check: bool = True
+    ssl: bool = False
+    enabled: bool = True
+
+    _validate_name = field_validator("name")(_haproxy_name)
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, value: str) -> str:
+        value = _single_line(value, "address", 255)
+        if any(char.isspace() for char in value):
+            raise ValueError("address must not contain whitespace")
+        return value
+
+
+class ServerOut(ServerCreate):
+    id: int
+    backend_id: int
+
+    model_config = {"from_attributes": True}
+
+
+class BackendCreate(StrictModel):
+    name: str
+    mode: Literal["http", "tcp"] = "http"
+    balance: Literal["roundrobin", "leastconn", "source", "uri", "first", "random"] = "roundrobin"
+    health_check: bool = True
+    health_check_interval: str = "5s"
+    health_check_uri: str = "/"
+    ssl_to_backend: bool = False
+    ssl_verify: bool = False
+    ssl_server_name: str = ""
+    sticky_sessions: bool = False
+    enabled: bool = True
+    extra_config: str = ""
+    servers: list[ServerCreate] = Field(default_factory=list, max_length=500)
+
+    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_extra = field_validator("extra_config")(_extra_config)
+
+    @field_validator("health_check_interval")
+    @classmethod
+    def validate_interval(cls, value: str) -> str:
+        value = _single_line(value, "health_check_interval", 20)
+        if not re.fullmatch(r"\d+(?:ms|s|m|h|d)", value):
+            raise ValueError("health_check_interval must look like 500ms, 5s, 2m or 1h")
+        return value
+
+    @field_validator("ssl_server_name")
+    @classmethod
+    def validate_ssl_server_name(cls, value: str) -> str:
+        value = value.strip().lower().rstrip(".")
+        if value and not SERVER_NAME_RE.fullmatch(value):
+            raise ValueError("ssl_server_name must be a host name")
+        return value
+
+    @model_validator(mode="after")
+    def validate_ssl_verification(self):
+        if self.ssl_verify and not self.ssl_server_name:
+            for server in self.servers:
+                if (self.ssl_to_backend or server.ssl) and _is_ip_address(server.address):
+                    raise ValueError(
+                        f"server '{server.name}' is an IP address: ssl_server_name is "
+                        "required to verify its certificate"
+                    )
+        return self
+
+    @field_validator("health_check_uri")
+    @classmethod
+    def validate_health_uri(cls, value: str) -> str:
+        value = _single_line(value, "health_check_uri", 255)
+        if not value.startswith("/") or any(char.isspace() for char in value):
+            raise ValueError("health_check_uri must be a path without whitespace")
+        return value
+
+
+class BackendOut(BaseModel):
+    id: int
+    name: str
+    mode: str
+    balance: str
+    health_check: bool
+    health_check_interval: str
+    health_check_uri: str
+    ssl_to_backend: bool
+    ssl_verify: bool
+    ssl_server_name: str
+    sticky_sessions: bool
+    enabled: bool
+    extra_config: str
+    servers: list[ServerOut] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class RoutingRuleCreate(StrictModel):
+    backend_id: int
+    rule_type: Literal["sni", "host", "path", "path_prefix"]
+    match_value: str
+    priority: int = Field(default=0, ge=0, le=100_000)
+
+    @field_validator("match_value")
+    @classmethod
+    def validate_match_value(cls, value: str) -> str:
+        value = _single_line(value, "match_value", 255)
+        if any(char.isspace() for char in value):
+            raise ValueError("match_value must not contain whitespace")
+        return value
+
+
+class RoutingRuleOut(RoutingRuleCreate):
+    id: int
+    frontend_id: int
+
+    model_config = {"from_attributes": True}
+
+
+class FrontendCreate(StrictModel):
+    name: str
+    bind_address: str = "*"
+    bind_port: int = Field(ge=1, le=65535)
+    mode: Literal["http", "tcp"] = "http"
+    ssl_enabled: bool = False
+    ssl_cert_id: Optional[int] = None
+    ssl_crt_list: bool = False
+    ssl_certificate_set_id: Optional[int] = Field(default=None, gt=0)
+    ssl_certificate_ids: list[int] = Field(default_factory=list, max_length=100)
+    ssl_default_certificate_id: Optional[int] = None
+    ssl_strict_sni: bool = False
+    http_to_https: bool = False
+    default_backend_id: Optional[int] = None
+    maxconn: int = Field(default=10000, ge=1, le=10_000_000)
+    enabled: bool = True
+    extra_config: str = ""
+    routing_rules: list[RoutingRuleCreate] = Field(default_factory=list, max_length=1000)
+
+    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_extra = field_validator("extra_config")(_extra_config)
+
+    @field_validator("bind_address")
+    @classmethod
+    def validate_bind_address(cls, value: str) -> str:
+        value = _single_line(value, "bind_address", 255)
+        if any(char.isspace() for char in value):
+            raise ValueError("bind_address must not contain whitespace")
+        return value
+
+    @model_validator(mode="after")
+    def validate_ssl_configuration(self):
+        if len(set(self.ssl_certificate_ids)) != len(self.ssl_certificate_ids):
+            raise ValueError("ssl_certificate_ids must be unique")
+        if any(item <= 0 for item in self.ssl_certificate_ids):
+            raise ValueError("ssl_certificate_ids must contain positive integers")
+        if self.ssl_enabled:
+            if self.ssl_crt_list:
+                has_named_set = self.ssl_certificate_set_id is not None
+                has_inline_set = bool(self.ssl_certificate_ids)
+                if has_named_set == has_inline_set:
+                    raise ValueError(
+                        "Select exactly one named certificate set or one legacy inline set"
+                    )
+                if has_inline_set:
+                    if self.ssl_default_certificate_id is None:
+                        self.ssl_default_certificate_id = self.ssl_certificate_ids[0]
+                    if self.ssl_default_certificate_id not in self.ssl_certificate_ids:
+                        raise ValueError(
+                            "ssl_default_certificate_id must be part of ssl_certificate_ids"
+                        )
+            elif not self.ssl_cert_id:
+                raise ValueError("SSL frontend requires a certificate")
+        if not self.ssl_crt_list:
+            self.ssl_certificate_set_id = None
+            self.ssl_certificate_ids = []
+            self.ssl_default_certificate_id = None
+            self.ssl_strict_sni = False
+        elif self.ssl_certificate_set_id is not None:
+            self.ssl_certificate_ids = []
+            self.ssl_default_certificate_id = None
+        return self
+
+
+class FrontendOut(BaseModel):
+    id: int
+    name: str
+    bind_address: str
+    bind_port: int
+    mode: str
+    ssl_enabled: bool
+    ssl_cert_id: Optional[int] = None
+    ssl_crt_list: bool
+    ssl_certificate_set_id: Optional[int] = None
+    ssl_certificate_ids: list[int] = Field(default_factory=list)
+    ssl_default_certificate_id: Optional[int] = None
+    ssl_strict_sni: bool = False
+    http_to_https: bool
+    default_backend_id: Optional[int] = None
+    maxconn: int
+    enabled: bool
+    extra_config: str
+    routing_rules: list[RoutingRuleOut] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class FrontendEnabledUpdate(StrictModel):
+    enabled: bool
+
+
+class FrontendImport(StrictModel):
+    """Frontend fields accepted by config import.
+
+    Imported configurations carry certificate files that are not registered in
+    the database yet, so SSL frontends are accepted without a certificate
+    reference. The operator attaches certificates in the UI afterwards.
+    """
+
+    name: str
+    bind_address: str = "*"
+    bind_port: int = Field(ge=1, le=65535)
+    mode: Literal["http", "tcp"] = "http"
+    ssl_enabled: bool = False
+    ssl_crt_list: bool = False
+    ssl_strict_sni: bool = False
+    http_to_https: bool = False
+    maxconn: int = Field(default=10000, ge=1, le=10_000_000)
+    enabled: bool = True
+    extra_config: str = ""
+
+    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_extra = field_validator("extra_config")(_extra_config)
+
+    @field_validator("bind_address")
+    @classmethod
+    def validate_bind_address(cls, value: str) -> str:
+        value = _single_line(value, "bind_address", 255)
+        if any(char.isspace() for char in value):
+            raise ValueError("bind_address must not contain whitespace")
+        return value
+
+
+def _passthrough_target(value: str, field_name: str = "target_address") -> str:
+    value = _single_line(value, field_name, 255)
+    if any(char.isspace() for char in value):
+        raise ValueError(f"{field_name} must not contain whitespace")
+    normalized = value.lower().strip("[]")
+    if normalized == "localhost":
+        raise ValueError(f"{field_name} must not point back to HAProxy localhost")
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        if not re.fullmatch(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", value):
+            raise ValueError(f"{field_name} is not a valid IP address or hostname")
+    else:
+        if address.is_loopback or address.is_unspecified:
+            raise ValueError(f"{field_name} must not point back to HAProxy localhost")
+    return value
+
+
+class PassthroughRouteCreate(StrictModel):
+    name: str
+    frontend_id: int = Field(gt=0)
+    domains: list[str] = Field(min_length=1, max_length=100)
+    target_address: str
+    target_port: int = Field(default=443, ge=1, le=65535)
+    health_check: bool = True
+    forward_acme: bool = False
+    acme_address: Optional[str] = None
+    acme_port: int = Field(default=80, ge=1, le=65535)
+    enabled: bool = True
+
+    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_target = field_validator("target_address")(_passthrough_target)
+
+    @field_validator("acme_address")
+    @classmethod
+    def validate_acme_address(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return _passthrough_target(value, "acme_address")
+
+    @field_validator("domains")
+    @classmethod
+    def validate_domains(cls, values: list[str]) -> list[str]:
+        normalized = []
+        seen = set()
+        for value in values:
+            domain = _domain(value)
+            if domain in seen:
+                raise ValueError(f"duplicate domain '{domain}'")
+            seen.add(domain)
+            normalized.append(domain)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_acme_domains(self):
+        if self.forward_acme and any(domain.startswith("*.") for domain in self.domains):
+            raise ValueError("HTTP-01 forwarding cannot be enabled for wildcard domains")
+        return self
+
+
+class PassthroughRouteOut(PassthroughRouteCreate):
+    id: int
+    created_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class CertificateCreate(StrictModel):
+    domain: str
+    san_domains: str = ""
+    cert_type: Literal["self-signed", "letsencrypt"] = "self-signed"
+    auto_renew: bool = False
+    email: str = ""
+    challenge_type: Literal["http-01", "dns-01"] = "http-01"
+    dns_provider_id: Optional[int] = Field(default=None, gt=0)
+    propagation_seconds: int = Field(default=30, ge=10, le=300)
+
+    @field_validator("domain")
+    @classmethod
+    def validate_domain(cls, value: str) -> str:
+        return _domain(value)
+
+    @field_validator("san_domains")
+    @classmethod
+    def validate_sans(cls, value: str) -> str:
+        if not value:
+            return ""
+        domains = [_domain(item) for item in value.split(",") if item.strip()]
+        if len(domains) > 100:
+            raise ValueError("too many SAN domains")
+        return ",".join(dict.fromkeys(domains))
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        if not value:
+            return ""
+        value = _single_line(value, "email", 320)
+        if not EMAIL_RE.fullmatch(value):
+            raise ValueError("invalid email address")
+        return value
+
+    @model_validator(mode="after")
+    def validate_letsencrypt(self):
+        if self.cert_type == "letsencrypt":
+            _domain(self.domain, allow_wildcard=False)
+            for item in self.san_domains.split(","):
+                if item:
+                    _domain(item, allow_wildcard=self.challenge_type == "dns-01")
+            if self.challenge_type == "dns-01" and self.dns_provider_id is None:
+                raise ValueError("DNS-01 requires a DNS provider")
+            if self.challenge_type == "http-01" and self.dns_provider_id is not None:
+                raise ValueError("HTTP-01 must not specify a DNS provider")
+            self.auto_renew = True
+        elif self.dns_provider_id is not None:
+            raise ValueError("DNS providers are supported only for Let's Encrypt certificates")
+        return self
+
+
+class CertificateOut(BaseModel):
+    id: int
+    domain: str
+    san_domains: str
+    cert_type: str
+    cert_path: str
+    key_path: str
+    combined_path: str
+    expires_at: Optional[datetime] = None
+    auto_renew: bool
+    challenge_type: Optional[str] = None
+    dns_provider_id: Optional[int] = None
+    lineage_name: Optional[str] = None
+    propagation_seconds: int = 30
+    created_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class CertificateSetCreate(StrictModel):
+    name: str
+    description: str = Field(default="", max_length=2000)
+    certificate_ids: list[int] = Field(min_length=1, max_length=100)
+    default_certificate_id: int = Field(gt=0)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 100)
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        if any(ord(char) < 32 and char not in "\n\r\t" for char in value):
+            raise ValueError("description contains control characters")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def validate_certificates(self):
+        if len(set(self.certificate_ids)) != len(self.certificate_ids):
+            raise ValueError("certificate_ids must be unique")
+        if any(item <= 0 for item in self.certificate_ids):
+            raise ValueError("certificate_ids must contain positive integers")
+        if self.default_certificate_id not in self.certificate_ids:
+            raise ValueError("Default certificate must be part of the certificate set")
+        return self
+
+
+class CertificateSetOut(BaseModel):
+    id: int
+    name: str
+    description: str
+    certificate_ids: list[int] = Field(default_factory=list)
+    default_certificate_id: int
+    frontend_names: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CertUpload(StrictModel):
+    domain: str
+    cert_pem: str = Field(min_length=1, max_length=1_000_000)
+    key_pem: str = Field(min_length=1, max_length=1_000_000)
+
+    @field_validator("domain")
+    @classmethod
+    def validate_domain(cls, value: str) -> str:
+        return _domain(value)
+
+    @field_validator("cert_pem")
+    @classmethod
+    def validate_cert_pem(cls, value: str) -> str:
+        if "-----BEGIN CERTIFICATE-----" not in value:
+            raise ValueError("cert_pem does not contain a certificate")
+        return value
+
+    @field_validator("key_pem")
+    @classmethod
+    def validate_key_pem(cls, value: str) -> str:
+        if "-----BEGIN" not in value or "PRIVATE KEY-----" not in value:
+            raise ValueError("key_pem does not contain a private key")
+        return value
+
+
+class DNSProviderCreate(StrictModel):
+    name: str
+    zones: list[str] = Field(min_length=1, max_length=20)
+    api_token: str = Field(min_length=20, max_length=512)
+
+    _validate_name = field_validator("name")(_haproxy_name)
+
+    @field_validator("zones")
+    @classmethod
+    def validate_zones(cls, values: list[str]) -> list[str]:
+        normalized = [_domain(value, allow_wildcard=False) for value in values]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("zones must be unique")
+        return normalized
+
+    @field_validator("api_token")
+    @classmethod
+    def validate_api_token(cls, value: str) -> str:
+        value = _single_line(value, "api_token", 512)
+        if any(char.isspace() for char in value):
+            raise ValueError("api_token must not contain whitespace")
+        return value
+
+
+class DNSProviderTokenUpdate(StrictModel):
+    zones: list[str] = Field(min_length=1, max_length=20)
+    api_token: str = Field(min_length=20, max_length=512)
+
+    @field_validator("zones")
+    @classmethod
+    def validate_zones(cls, values: list[str]) -> list[str]:
+        normalized = [_domain(value, allow_wildcard=False) for value in values]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("zones must be unique")
+        return normalized
+
+    @field_validator("api_token")
+    @classmethod
+    def validate_api_token(cls, value: str) -> str:
+        value = _single_line(value, "api_token", 512)
+        if any(char.isspace() for char in value):
+            raise ValueError("api_token must not contain whitespace")
+        return value
+
+
+class DNSProviderPreflight(StrictModel):
+    domains: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator("domains")
+    @classmethod
+    def validate_domains(cls, values: list[str]) -> list[str]:
+        normalized = [_domain(value) for value in values]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("domains must be unique")
+        return normalized
+
+
+class DNSProviderOut(BaseModel):
+    id: int
+    name: str
+    provider: str
+    zones: list[str]
+    token_fingerprint: str
+    verified_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class SettingsUpdate(StrictModel):
+    global_maxconn: int = Field(ge=1, le=10_000_000)
+    timeout_connect: str
+    timeout_client: str
+    timeout_server: str
+    timeout_tunnel: str
+    stats_enabled: bool
+    stats_port: int = Field(ge=1, le=65535)
+    stats_user: str
+    stats_pass: Optional[str] = Field(default=None, min_length=8, max_length=256)
+    config_backup_limit: int = Field(default=50, ge=5, le=500)
+    global_extra: str = ""
+    defaults_extra: str = ""
+
+    _validate_global_extra = field_validator("global_extra")(_extra_config)
+    _validate_defaults_extra = field_validator("defaults_extra")(_extra_config)
+
+    @field_validator("timeout_connect", "timeout_client", "timeout_server", "timeout_tunnel")
+    @classmethod
+    def validate_timeout(cls, value: str) -> str:
+        value = _single_line(value, "timeout", 20)
+        if not re.fullmatch(r"\d+(?:ms|s|m|h|d)", value):
+            raise ValueError("timeout must look like 500ms, 5s, 2m or 1h")
+        return value
+
+    @field_validator("stats_user")
+    @classmethod
+    def validate_stats_user(cls, value: str) -> str:
+        value = _single_line(value, "stats_user", 100)
+        if ":" in value or any(char.isspace() for char in value):
+            raise ValueError("stats_user must not contain ':' or whitespace")
+        return value
+
+    @field_validator("stats_pass")
+    @classmethod
+    def validate_stats_pass(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = _single_line(value, "stats_pass", 256)
+        if ":" in value:
+            raise ValueError("stats_pass must not contain ':'")
+        return value
+
+
+class ConfigParseRequest(StrictModel):
+    config: str = Field(min_length=1, max_length=2_000_000)
+
+
+class ConfigImportRequest(ConfigParseRequest):
+    clear_existing: bool = False
+
+
+class BulkSelection(StrictModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+    @field_validator("ids")
+    @classmethod
+    def validate_ids(cls, value: list[int]) -> list[int]:
+        if any(item <= 0 for item in value):
+            raise ValueError("ids must be positive integers")
+        if len(set(value)) != len(value):
+            raise ValueError("ids must be unique")
+        return sorted(value)
+
+
+class BulkDeleteConfirm(StrictModel):
+    token: str = Field(min_length=20, max_length=16_384)
+    confirmation: str = Field(min_length=1, max_length=100)
+
+
+class ConfigValidation(BaseModel):
+    valid: bool
+    message: str
+    config: str = ""
+
+
+class HaproxyStatus(BaseModel):
+    running: bool
+    pid: Optional[int] = None
+    version: str = ""
+    uptime: str = ""
+    config_valid: bool = False
+
+
+class AuthModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LoginRequest(AuthModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class AuthState(BaseModel):
+    configured: bool
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    role: str
+    last_login_at: Optional[datetime] = None
+    password_changed_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class LoginResponse(BaseModel):
+    user: UserOut
+
+
+class ProfileUpdate(AuthModel):
+    display_name: str = Field(min_length=1, max_length=100)
+
+
+class PasswordChange(AuthModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=1, max_length=128)
+    revoke_other_sessions: bool = True
+
+
+class UserSessionOut(BaseModel):
+    id: int
+    created_at: datetime
+    last_seen_at: datetime
+    expires_at: datetime
+    ip_address: str
+    user_agent: str
+    current: bool = False

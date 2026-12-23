@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install dependencies
+        run: pip install -r requirements.lock
+      - name: Check shell scripts
+        run: bash -n bootstrap.sh install.sh run.sh scripts/haproxy-managerctl
+      - name: Check browser JavaScript
+        run: node tests/check_static_js.mjs
+      - name: Parse Python sources
+        run: |
+          python -m compileall -q app tests
+          python -c 'compile(open("scripts/haproxy-manager-privileged").read(), "helper", "exec")'
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh installation
+        run: sudo bash install.sh --non-interactive --yes --port 8888
+      - name: Service answers over HTTPS and runs unprivileged
+        run: |
+          curl -fsSk https://127.0.0.1:8888/healthz
+          test "$(systemctl show -p User --value haproxy-manager)" = haproxy-manager
+          sudo test -f /opt/haproxy-manager/data/tls/cert.pem
+      - name: Privileged helper works from the service account
+        run: |
+          sudo cat /etc/haproxy/haproxy.cfg | sudo -u haproxy-manager \
+            sudo -n /usr/local/sbin/haproxy-manager-privileged check
+          ! printf 'global\n lua-load /tmp/x.lua\n' | sudo -u haproxy-manager \
+            sudo -n /usr/local/sbin/haproxy-manager-privileged check
+      - name: Update keeps the mode and restarts
+        run: |
+          sudo bash install.sh --non-interactive --yes --port 8888
+          curl -fsSk https://127.0.0.1:8888/healthz
+          grep -x HPM_TLS=true /etc/default/haproxy-manager
+      - name: Switch to plain HTTP
+        run: |
+          sudo bash install.sh --non-interactive --yes --port 8888 --no-tls
+          curl -fsS http://127.0.0.1:8888/healthz
+      - name: Logs on failure
+        if: failure()
+        run: sudo journalctl -u haproxy-manager -u haproxy --no-pager -n 100
