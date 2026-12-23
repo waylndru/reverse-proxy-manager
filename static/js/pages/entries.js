@@ -5,7 +5,7 @@ import { kindOf } from '../map.js';
 
 const blank = () => ({
   name: '', bind_address: '*', bind_port: 443, mode: 'http', ssl_enabled: true, ssl_cert_id: null, ssl_crt_list: false, ssl_certificate_set_id: null,
-  ssl_certificate_ids: [], ssl_default_certificate_id: null, ssl_strict_sni: false, http_to_https: false, default_backend_id: null, maxconn: 10000, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '', routing_rules: [],
+  ssl_certificate_ids: [], ssl_default_certificate_id: null, ssl_strict_sni: false, http_to_https: false, http3: true, default_backend_id: null, maxconn: 10000, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '', routing_rules: [],
 });
 const editable = ({ id, created_at, ...rest }) => ({ ...rest, routing_rules: byPriority(rest.routing_rules).map(({ id: _id, frontend_id, priority, ...rule }) => rule) });
 const payload = value => ({
@@ -19,6 +19,9 @@ function Rules({ value, change }) {
   const services = store.backends.filter(backend => backend.mode === value.mode).map(backend => [backend.id, titleOf(backend)]);
   const set = (index, patch) => change({ routing_rules: rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
   const move = (from, to) => { if (to < 0 || to >= rules.length) return; const next = [...rules]; next.splice(to, 0, ...next.splice(from, 1)); change({ routing_rules: next }); };
+  const target = html`<${Field} label=${rules.length ? t('Everything else goes to') : value.mode === 'udp' ? t('All packets go to') : t('All visitors go to')}><${Select} value=${value.default_backend_id} onChange=${default_backend_id => change({ default_backend_id: default_backend_id || null })} options=${[['', value.mode === 'http' ? t('nowhere (error 503)') : t('nowhere')], ...services]} /><//>`;
+  if (value.mode === 'udp') return html`<fieldset><legend>${t('Where to send packets')}</legend><p class="field-hint">${t('UDP packets carry no host name, so one port leads to one service.')}</p>${target}
+    ${!services.length && html`<p class="muted">${t('There are no suitable services yet.')} <a href="#/services/port">${t('Open a port')}</a></p>`}</fieldset>`;
   const kinds = value.mode === 'tcp' ? [['sni', t('Host name (SNI)')]] : [['host', t('Host name')], ['path_prefix', t('Path begins with')], ['path', t('Exact path')]];
   return html`<fieldset><legend>${t('Where to send visitors')}</legend><p class="field-hint">${t('Rules are read from top to bottom, the first match wins.')}</p>
     <ol class="rules">${rules.map((rule, index) => html`<li key=${index} class=${dragged === index ? 'dragged' : ''} style=${lineStyle(find(store.backends, rule.backend_id))} onDragOver=${event => { if (dragged != null) { event.preventDefault(); if (dragged !== index) { move(dragged, index); setDragged(index); } } }}>
@@ -31,7 +34,7 @@ function Rules({ value, change }) {
       <button type="button" class="icon-button" aria-label=${t('Move down')} disabled=${index === rules.length - 1} onClick=${() => move(index, index + 1)}><${Icon} name="down" /></button>
       <button type="button" class="icon-button" aria-label=${t('Remove')} onClick=${() => change({ routing_rules: rules.filter((_, position) => position !== index) })}><${Icon} name="trash" /></button></span></li>`)}</ol>
     ${services.length ? html`<${Button} icon="plus" onClick=${() => change({ routing_rules: [...rules, { rule_type: kinds[0][0], match_value: '', match_host: '', backend_id: services[0][0] }] })}>${t('Add a rule')}<//>` : html`<p class="muted">${t('There are no suitable services yet.')}</p>`}
-    <${Field} label=${rules.length ? t('Everything else goes to') : t('All visitors go to')}><${Select} value=${value.default_backend_id} onChange=${default_backend_id => change({ default_backend_id: default_backend_id || null })} options=${[['', t('nowhere (error 503)')], ...services]} /><//></fieldset>`;
+    ${target}</fieldset>`;
 }
 
 function CertificateChoice({ value, change }) {
@@ -48,17 +51,21 @@ function CertificateChoice({ value, change }) {
 }
 
 function EntryForm({ value, change }) {
+  const udp = value.mode === 'udp';
+  const own = store.live?.engine === 'haproxy' ? udp && 'nginx' : store.live?.engine;
   return html`<div class="stack"><div class="form-grid">
       <${Field} label=${t('Name')}><${Text} value=${value.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
       <${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${value.bind_port} onInput=${bind_port => change({ bind_port })} required /><//>
       <${Field} label=${t('Listen on address')} hint=${t('* means every address of the server')}><${Text} class="mono" value=${value.bind_address} onInput=${bind_address => change({ bind_address })} required /><//>
-      <${Field} label=${t('Kind')}><${Select} value=${value.mode} onChange=${mode => change({ mode, http_to_https: false, routing_rules: [], default_backend_id: null })} options=${[['http', t('Websites (HTTP)')], ['tcp', t('Any other protocol (TCP)')]]} /><//></div>
-    <div class="form-grid"><${Switch} checked=${value.ssl_enabled} onChange=${ssl_enabled => change({ ssl_enabled, http_to_https: false })} label=${t('Encrypted (TLS)')} />
-      ${value.ssl_enabled ? html`<${CertificateChoice} value=${value} change=${change} />` : value.mode === 'http' && html`<${Switch} checked=${value.http_to_https} onChange=${http_to_https => change({ http_to_https })} label=${t('Send everyone to HTTPS')} />`}</div>
+      <${Field} label=${t('Kind')}><${Select} value=${value.mode} onChange=${mode => change({ mode, http_to_https: false, routing_rules: [], default_backend_id: null, ...(mode === 'udp' ? { ssl_enabled: false } : {}) })} options=${[['http', t('Websites (HTTP)')], ['tcp', t('Any other protocol (TCP)')], ['udp', t('Packets without connections (UDP)')]]} /><//></div>
+    ${udp ? html`${store.live?.engine === 'haproxy' && html`<${Note} kind=${store.live.udp ? 'info' : 'warn'}>${store.live.udp ? t('HAProxy cannot carry UDP. The manager runs nginx next to it for these ports.') : html`${t('HAProxy cannot carry UDP. Install nginx, and the manager will run it next to HAProxy for these ports.')} <a href="#/settings">${t('Open the settings')}</a>`}<//>`}`
+    : html`<div class="form-grid"><${Switch} checked=${value.ssl_enabled} onChange=${ssl_enabled => change({ ssl_enabled, http_to_https: false })} label=${t('Encrypted (TLS)')} />
+      ${value.ssl_enabled ? html`<${CertificateChoice} value=${value} change=${change} />` : value.mode === 'http' && html`<${Switch} checked=${value.http_to_https} onChange=${http_to_https => change({ http_to_https })} label=${t('Send everyone to HTTPS')} />`}
+      ${value.mode === 'http' && value.ssl_enabled && html`<${Switch} checked=${value.http3} onChange=${http3 => change({ http3 })} label=${t('HTTP/3 as well')} hint=${store.live && !store.live.http3 ? t('This build of {engine} cannot do it, so the switch waits for one that can') : t('Faster on phones and poor networks. Port {port} over UDP must be open on your router too, otherwise browsers stay with HTTP/2.', { port: value.bind_port })} />`}</div>`}
     ${!value.http_to_https && html`<${Rules} value=${value} change=${change} />`}
-    <details open=${Boolean(value.extra_config || value.extra_nginx || value.extra_caddy)}><summary>${t('Fine tuning')}</summary><div class="stack"><${Field} label=${t('Connection limit')}><${Num} min="1" value=${value.maxconn} onInput=${maxconn => change({ maxconn })} required /><//>
-      <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this frontend section as they are, after the rules; nginx and Caddy get a translation')}><${Area} class="mono" rows="5" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
-      ${['nginx', 'caddy'].includes(store.live?.engine) && html`<${Field} wide label=${t('Own directives for {engine}')} hint=${t('Added to this entry point; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${store.live.engine}`]} onInput=${text => change({ [`extra_${store.live.engine}`]: text })} /><//>`}</div></details>
+    <details open=${Boolean(value.extra_config || value.extra_nginx || value.extra_caddy)}><summary>${t('Fine tuning')}</summary><div class="stack">${!udp && html`<${Field} label=${t('Connection limit')}><${Num} min="1" value=${value.maxconn} onInput=${maxconn => change({ maxconn })} required /><//>
+      <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this frontend section as they are, after the rules; nginx and Caddy get a translation')}><${Area} class="mono" rows="5" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>`}
+      ${own && html`<${Field} wide label=${t('Own directives for {name}', { name: own === 'nginx' ? 'nginx' : 'Caddy' })} hint=${udp ? t('Added to this entry point as they are') : t('Added to this entry point; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${own}`]} onInput=${text => change({ [`extra_${own}`]: text })} /><//>`}</div></details>
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Entry point is switched on')} /></div>`;
 }
 
@@ -111,7 +118,7 @@ function Editor({ frontend }) {
     <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
     ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
-    ${frontend && html`<${History} metrics=${['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
+    ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
 }
 
 export function Entries({ target }) {
@@ -123,7 +130,7 @@ export function Entries({ target }) {
   const leads = frontend => [...new Set([...byPriority(frontend.routing_rules).map(rule => rule.backend_id), frontend.default_backend_id].filter(Boolean))].map(id => find(store.backends, id)).filter(Boolean);
   return html`<header class="page-head"><div><h1>${t('Entry points')}</h1><p>${t('An entry point is a port visitors connect to. Its rules decide which service answers.')}</p></div><a class="button primary" href="#/entries/new"><${Icon} name="plus" />${t('New entry point')}</a></header>
     ${list.length ? html`<ul class="gates">${list.map(frontend => { const sealed = store.passthrough.filter(route => route.frontend_id === frontend.id); return html`<li key=${frontend.id}><a href="#/entries/${frontend.id}"><span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>
-      <div><b>${frontend.name}</b>${!frontend.enabled ? html`<p class="muted">${t('Switched off')}</p>` : leads(frontend).length || sealed.length ? html`<p class="line-tags">${leads(frontend).map(backend => html`<span class="line-tag" key=${backend.id} style=${lineStyle(backend)}>${titleOf(backend)}</span>`)}${sealed.map(route => html`<span class="line-tag" style=${lineStyle(null)}>${route.name}</span>`)}</p>`
+      <div><b>${frontend.name}</b>${frontend.http3 && frontend.ssl_enabled && store.live?.http3 && html` <small class="muted">HTTP/3</small>`}${!frontend.enabled ? html`<p class="muted">${t('Switched off')}</p>` : leads(frontend).length || sealed.length ? html`<p class="line-tags">${leads(frontend).map(backend => html`<span class="line-tag" key=${backend.id} style=${lineStyle(backend)}>${titleOf(backend)}</span>`)}${sealed.map(route => html`<span class="line-tag" style=${lineStyle(null)}>${route.name}</span>`)}</p>`
         : html`<p class="muted">${frontend.http_to_https || /redirect scheme https/.test(frontend.extra_config) ? t('sends everyone to HTTPS') : t('leads nowhere')}</p>`}</div></a></li>`; })}</ul>`
       : html`<${Empty} title=${t('There are no entry points yet')}><a class="button primary" href="#/entries/new">${t('Create an entry point')}</a><//>`}`;
 }

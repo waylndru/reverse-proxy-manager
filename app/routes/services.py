@@ -11,6 +11,7 @@ from ..locks import FRONTEND_WRITE_LOCK
 from ..metrics import collector
 from ..privileged import PrivilegedOperationError
 from .common import _next_clone_name, protection_values
+from .frontends import _raise_bind_conflict
 
 router = APIRouter()
 
@@ -58,6 +59,10 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
             raise HTTPException(400, f"Service '{body.name}' already exists")
         if db.query(models.Backend).filter_by(name=base).first():
             base = _next_clone_name(db, models.Backend, base).replace("-copy", "-2", 1)
+        if db.query(models.Frontend).filter_by(name=base).first():
+            if body.name:
+                raise HTTPException(400, f"An entry point is already called '{base}'; give the service another name")
+            base = f"{base}-app"
         with_path = body.path != "/"
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
         for rule in rules:
@@ -99,13 +104,50 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
         return {"id": backend.id, "name": backend.name, "certificate_covered": covered}
 
 
+@router.post("/api/services/port")
+def publish_port(body: schemas.PortPublish, db: Session = Depends(get_db)):
+    """A service and its own entry point for a protocol without host names."""
+    protocols = ["tcp", "udp"] if body.protocol == "both" else [body.protocol]
+    with FRONTEND_WRITE_LOCK:
+        created = []
+        for protocol in protocols:
+            name = f"{body.name}-{protocol}" if len(protocols) > 1 else body.name
+            for kind, value in ((models.Backend, name), (models.Frontend, name),
+                                (models.Frontend, f"front-{name}"), (models.Backend, f"front-{name}")):
+                if db.query(kind).filter_by(name=value).first():
+                    raise HTTPException(400, f"The name '{value}' is already taken")
+            _raise_bind_conflict(db, "*", body.port, wanted={protocol})
+            try:
+                data = schemas.BackendCreate(
+                    name=name, mode=protocol, health_check=False, udp_timeout=body.udp_timeout,
+                    allow_networks=body.allow_networks,
+                    servers=[{"name": "main", "address": body.address, "port": body.target_port}],
+                )
+            except ValidationError as exc:
+                raise HTTPException(400, exc.errors()[0]["msg"]) from exc
+            backend = models.Backend(
+                **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
+                **protection_values(data, None),
+            )
+            backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+            db.add(backend)
+            db.flush()
+            db.add(models.Frontend(
+                name=f"front-{name}", bind_address="*", bind_port=body.port, mode=protocol,
+                default_backend_id=backend.id,
+            ))
+            created.append(backend)
+        db.commit()
+        return {"id": created[0].id, "names": [backend.name for backend in created]}
+
+
 @router.post("/api/routes", response_model=schemas.RoutingRuleOut)
 def add_route(body: schemas.RouteCreate, db: Session = Depends(get_db)):
     with FRONTEND_WRITE_LOCK:
         frontend = db.get(models.Frontend, body.frontend_id)
         if not frontend or not db.get(models.Backend, body.backend_id):
             raise HTTPException(404, "Entry point or service not found")
-        if (frontend.mode == "tcp") != (body.rule_type == "sni"):
+        if frontend.mode == "udp" or (frontend.mode == "tcp") != (body.rule_type == "sni"):
             raise HTTPException(400, "This kind of rule does not fit the entry point")
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
         for rule in rules:

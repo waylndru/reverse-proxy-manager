@@ -10,7 +10,7 @@ import re
 
 from .. import passes, protection
 from ..certificate_sets import certificate_names, dns_name_matches
-from ..haproxy import _internal_tls_port, _target
+from ..haproxy import _internal_tls_port, _target, alt_svc
 from .extras import ALWAYS, Answer, Condition, HeaderChange
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
 
@@ -67,6 +67,7 @@ class Writer:
         self.maps: list[str] = []
         self._variables: dict[object, str] = {}
         self.pages: dict[Answer, int] = {}
+        self.alt_svc = ""
 
     def _variable(self, key: object, lines) -> str:
         """Define a mapping once and return the variable that holds its result."""
@@ -133,6 +134,8 @@ class Writer:
             lines.append(f"    set $hpm_be {quote(owner)};")
         lines.append(f"    default_type {quote(answer.content_type)};")
         lines += [f"    add_header {name} {_expression(value)} always;" for name, value in answer.headers]
+        if answer.headers and self.alt_svc:
+            lines.append(f"    {self.alt_svc}")
         if answer.status == 0:
             return [*lines, "    return 444;", "}"]
         if answer.location:
@@ -158,7 +161,7 @@ class Writer:
         balance = "source" if backend.sticky_sessions and backend.mode == "http" else backend.balance
         lines = [f"upstream {service.name} {{", f"    zone {service.name} 64k;"]
         method = METHODS.get(balance)
-        if method and backend.mode == "tcp" and balance == "uri":
+        if method and backend.mode != "http" and balance == "uri":
             method = None
         if method:
             lines.append(f"    {method};")
@@ -271,6 +274,9 @@ class Writer:
                 values = {"Strict-Transport-Security": '"max-age=31536000"', **values}
             for name, value in values.items():
                 response += [f"proxy_hide_header {name};", f"add_header {name} {value} always;"]
+        if site.http3:
+            # A location with headers of its own does not inherit those of the server.
+            response += ["proxy_hide_header Alt-Svc;", self._alt_svc(site)]
         tls = self._tls_to_server(service)
         lines += [f"proxy_set_header {name} {value};" for name, value in headers.items()]
         lines += list(dict.fromkeys(response))
@@ -356,9 +362,19 @@ class Writer:
             ]
         return lines
 
+    @staticmethod
+    def _alt_svc(site: Site) -> str:
+        return f"add_header Alt-Svc {alt_svc(site.frontend.bind_port)} always;"
+
     def _server(self, site: Site, listen: str, names: list[str], certificate, host: str = "") -> list[str]:
         frontend = site.frontend
-        lines = [f"listen {listen};", f"server_name {' '.join(names) or '_'};"]
+        self.alt_svc = self._alt_svc(site) if site.http3 else ""
+        lines = [f"listen {listen};"]
+        if site.http3:
+            # One socket per worker keeps the packets of a connection together.
+            first = " reuseport default_server" if listen.endswith(" default_server") else ""
+            lines += [f"listen {self._stream_address(frontend)} quic{first};", self._alt_svc(site)]
+        lines += [f"server_name {' '.join(names) or '_'};"]
         if site.tls:
             if certificate is None:
                 lines.append("ssl_reject_handshake on;")
@@ -509,6 +525,21 @@ class Writer:
         ]
         return lines
 
+    def datagrams(self, stream: Stream) -> list[str]:
+        """A UDP entry. There is no name to choose by, so it leads to one service."""
+        frontend, service = stream.frontend, stream.default
+        if not service or not service.servers:
+            return []
+        networks = service.backend.networks
+        return [
+            *stream_log(frontend, service.name), "server {",
+            f"    listen {self._stream_address(frontend)} udp reuseport;",
+            *(f"    allow {network};" for network in networks), *(["    deny all;"] if networks else []),
+            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {service.name};",
+            f"    proxy_timeout {service.backend.udp_timeout}s;",
+            *(f"    {line}" for text in (service.native, stream.native) for line in text.splitlines()), "}", "",
+        ]
+
     def gates(self) -> list[str]:
         """TCP services that only some networks may reach."""
         lines = []
@@ -535,7 +566,7 @@ def _indent(lines: list[str]) -> list[str]:
 
 LOG_FORMAT = """log_format hpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$hpm_fe","be":"$hpm_be",'
     '"to":"$upstream_addr","tls":"$https","status":"$status","bytes":"$bytes_sent","time":"$request_time",'
-    '"wait":"$upstream_header_time","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
+    '"wait":"$upstream_header_time","http":"$server_protocol","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
     '"path":"$request_uri"}';""".splitlines()
 LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=hpm"
 ACCESS_LOG = f"access_log {LOG_TARGET} hpm;"
@@ -544,9 +575,9 @@ ACCESS_LOG = f"access_log {LOG_TARGET} hpm;"
 def stream_log(frontend, target: str) -> list[str]:
     """Each listener names its target itself: ``set`` runs before the name is known here."""
     return [
-        f"""log_format hpm_{frontend.id} escape=json '{{"type":"tcp","ip":"$remote_addr","fe":"{frontend.name}",'""",
+        f"""log_format hpm_{frontend.id} escape=json '{{"type":"{frontend.mode}","ip":"$remote_addr","fe":"{frontend.name}",'""",
         f"""    '"be":"{target}","to":"$upstream_addr","tls":"$ssl_protocol","status":"$status",'""",
-        """    '"bytes":"$bytes_sent","time":"$session_time","wait":"$upstream_connect_time"}';""",
+        """    '"bytes":"$bytes_sent","in":"$bytes_received","time":"$session_time","wait":"$upstream_connect_time"}';""",
     ]
 
 
@@ -592,9 +623,19 @@ def generate(plan: Plan) -> str:
     ]
     http += ["", *(line for service in http_services for line in writer.upstream(service)), *sites]
 
-    tcp = [service for service in plan.services.values() if service.backend.mode == "tcp"]
+    if any(site.http3 for site in plan.sites):
+        # With HTTP/3 the name only arrives as :authority, which leaves $http_host empty.
+        http = [line.replace("$http_host", "$hpm_host") for line in http] + [
+            "map $server_port $hpm_authority {", "    443 $host;", "    default $host:$server_port;", "}",
+            "map $http_host $hpm_host {", "    '' $hpm_authority;", "    default $http_host;", "}",
+        ]
+
+    streams = [service for service in plan.services.values() if service.backend.mode != "http"]
     dispatchers = [line for site in plan.sites if site.passthrough for line in writer.dispatcher(site)]
-    listeners = [line for stream in plan.streams for line in writer.stream(stream)]
+    listeners = [
+        line for stream in plan.streams
+        for line in (writer.datagrams(stream) if stream.udp else writer.stream(stream))
+    ]
     result = [
         "# Written by Reverse Proxy Manager. Changes made here are replaced by the next apply.",
         "user www-data;", "worker_processes auto;", f"worker_rlimit_nofile {connections * 2};",
@@ -607,11 +648,29 @@ def generate(plan: Plan) -> str:
             "stream {", *_indent([
                 "map_hash_bucket_size 256;", "ssl_protocols TLSv1.2 TLSv1.3;",
                 BLOCKED_STREAM, "",
-                *(line for service in tcp for line in writer.upstream(service)), *writer.gates(),
+                *(line for service in streams for line in writer.upstream(service)), *writer.gates(),
                 *dispatchers, *listeners,
             ]), "}", "",
         ]
     return "\n".join(result)
+
+
+def generate_datagrams(plan: Plan) -> str:
+    """A configuration with nothing but UDP entries; empty when there are none."""
+    writer = Writer(plan)
+    listeners = [line for stream in plan.streams for line in writer.datagrams(stream)]
+    if not listeners:
+        return ""
+    used = {stream.default.name: stream.default for stream in plan.streams if stream.default}
+    connections = min(MAX_WORKER_CONNECTIONS, 2 * int(plan.values.get("global_maxconn") or 50_000))
+    return "\n".join([
+        "user www-data;", "worker_processes auto;", f"worker_rlimit_nofile {connections * 2};",
+        "pid /run/reverse-proxy-udp.pid;", "error_log stderr warn;",
+        "events {", f"    worker_connections {connections};", "}",
+        "stream {", *_indent([
+            BLOCKED_STREAM, *(line for service in used.values() for line in writer.upstream(service)), *listeners,
+        ]), "}", "",
+    ])
 
 
 SERVER_LINE = re.compile(r"^(\s*server .+?)( down)?; # hpm:(\S+)$")

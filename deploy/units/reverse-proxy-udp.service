@@ -1,0 +1,27 @@
+[Unit]
+Description=nginx that carries UDP next to HAProxy
+Documentation=https://github.com/waylndru/reverse-proxy-manager
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+PartOf=haproxy.service
+ConditionPathExists=/etc/reverse-proxy-manager/udp/active.conf
+
+[Service]
+Type=forking
+PIDFile=/run/reverse-proxy-udp.pid
+ExecStart=/usr/sbin/nginx -c /etc/reverse-proxy-manager/udp/active.conf
+ExecReload=/usr/sbin/nginx -c /etc/reverse-proxy-manager/udp/active.conf -s reload
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillMode=mixed
+LimitNOFILE=1048576
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+# Comes and goes together with HAProxy.
+WantedBy=haproxy.service

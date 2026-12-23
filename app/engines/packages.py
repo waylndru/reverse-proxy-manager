@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .. import haproxy, journal
 from ..privileged import PrivilegedOperationError, run_helper
-from . import LABELS, NAMES, live, version
+from . import LABELS, NAMES, live, supports_http3, version
 
 CACHE = haproxy.DATA_DIR / "versions.json"
 SOURCES = Path("/etc/apt/sources.list.d")
@@ -162,7 +162,7 @@ def overview() -> dict:
             channel["newer"] = _newer(channel["version"], installed)
         servers.append({
             "name": name, "label": LABELS[name], "version": installed, "installed": bool(installed),
-            "source": source, "channels": channels, "live": name == live(),
+            "source": source, "channels": channels, "live": name == live(), "http3": supports_http3(name),
         })
     return {"servers": servers, "job": job, "checked": cache["checked"],
             "stale": time.time() - cache["checked"] > MAX_AGE}

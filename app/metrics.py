@@ -143,9 +143,9 @@ class Collector:
         if engines.live() != "haproxy":
             return "log", traffic.rows()
         try:
-            return "socket", parse_csv(_socket_command("show stat"))
+            return "socket", parse_csv(_socket_command("show stat")) + traffic.rows(only_udp=True)
         except (OSError, ValueError):
-            return "page", parse_csv(_stats_page())
+            return "page", parse_csv(_stats_page()) + traffic.rows(only_udp=True)
 
     def sample(self) -> None:
         now = time.time()
@@ -322,7 +322,7 @@ def _other_info() -> dict:
         except (OSError, ValueError, IndexError):
             pass
     _listening, ours, _theirs = connections()
-    ports = {row["bind_port"] for row in applied.tables().get("frontends", []) if row["enabled"]}
+    ports = {row["bind_port"] for row in applied.tables().get("frontends", []) if row["enabled"] and row["mode"] != "udp"}
     return {
         "engine": state["engine"], "version": state["version"], "uptime": uptime,
         "connections": sum(ours[port] for port in ports), "max_connections": None, "memory_mb": None,

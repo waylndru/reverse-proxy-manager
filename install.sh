@@ -241,6 +241,10 @@ install_system_files() {
     # Older versions, which an unsuccessful update puts back, do not have these.
     if [[ -d "$INSTALL_DIR/deploy/units" ]]; then
         install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/units/*.service /etc/systemd/system/
+        if [[ -f /etc/systemd/system/reverse-proxy-udp.service ]]; then
+            # Starts with HAProxy, and only when there are UDP entries.
+            systemctl enable --quiet reverse-proxy-udp.service
+        fi
         install -d -m 0755 -o root -g root "$SERVER_LIBRARY/keys"
         install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/keys/*.asc "$SERVER_LIBRARY/keys/"
     fi
@@ -351,7 +355,7 @@ if ! id "$SERVER_USER" >/dev/null 2>&1; then
 fi
 usermod --append --groups "$SERVER_USER" "$SERVICE_USER"
 
-install -d -m 0755 -o root -g root "$INSTALL_DIR" "$SERVER_ETC" "$SERVER_ETC/nginx" "$SERVER_ETC/caddy"
+install -d -m 0755 -o root -g root "$INSTALL_DIR" "$SERVER_ETC" "$SERVER_ETC/nginx" "$SERVER_ETC/caddy" "$SERVER_ETC/udp"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
     "$INSTALL_DIR/data" \
     "$INSTALL_DIR/data/certs" \

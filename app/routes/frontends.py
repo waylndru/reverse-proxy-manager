@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from .. import certificate_sets, models, schemas
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
-from ..safety import bind_addresses_overlap
+from ..safety import bind_addresses_overlap, protocols
 from .common import _frontend_passthrough_blockers
 from .common import _next_clone_name
 
@@ -18,6 +18,7 @@ def _frontend_bind_conflict(
     bind_address: str,
     bind_port: int,
     exclude_id: int | None = None,
+    wanted: set[str] = frozenset({"tcp"}),
 ) -> models.Frontend | None:
     query = db.query(models.Frontend).filter(
         models.Frontend.enabled == True,
@@ -26,7 +27,7 @@ def _frontend_bind_conflict(
     if exclude_id is not None:
         query = query.filter(models.Frontend.id != exclude_id)
     for frontend in query.all():
-        if bind_addresses_overlap(bind_address, frontend.bind_address):
+        if wanted & protocols(frontend) and bind_addresses_overlap(bind_address, frontend.bind_address):
             return frontend
     return None
 
@@ -36,8 +37,9 @@ def _raise_bind_conflict(
     bind_address: str,
     bind_port: int,
     exclude_id: int | None = None,
+    wanted: set[str] = frozenset({"tcp"}),
 ) -> None:
-    conflict = _frontend_bind_conflict(db, bind_address, bind_port, exclude_id)
+    conflict = _frontend_bind_conflict(db, bind_address, bind_port, exclude_id, wanted)
     if conflict:
         raise HTTPException(
             409,
@@ -123,11 +125,20 @@ def _frontend_certificates(
 
 def _validate_frontend_references(db: Session, data: schemas.FrontendCreate) -> None:
     if data.default_backend_id is not None:
-        if db.get(models.Backend, data.default_backend_id) is None:
+        backend = db.get(models.Backend, data.default_backend_id)
+        if backend is None:
             raise HTTPException(400, f"Backend '{data.default_backend_id}' not found")
+        if (backend.mode == "udp") != (data.mode == "udp"):
+            raise HTTPException(400, "A UDP entry and its service must both be UDP")
     for rule in data.routing_rules:
         if db.get(models.Backend, rule.backend_id) is None:
             raise HTTPException(400, f"Backend '{rule.backend_id}' not found")
+
+
+def _refuse_name_of_service(db: Session, name: str) -> None:
+    """HAProxy 3.3 no longer accepts an entry and a service with the same name."""
+    if db.query(models.Backend).filter_by(name=name).first():
+        raise HTTPException(400, f"A service is already called '{name}'; give the entry point another name")
 
 
 def _replace_frontend_certificate_links(
@@ -160,8 +171,9 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
         existing = db.query(models.Frontend).filter(models.Frontend.name == data.name).first()
         if existing:
             raise HTTPException(400, f"Frontend '{data.name}' already exists")
+        _refuse_name_of_service(db, data.name)
         if data.enabled:
-            _raise_bind_conflict(db, data.bind_address, data.bind_port)
+            _raise_bind_conflict(db, data.bind_address, data.bind_port, wanted=protocols(data))
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
 
@@ -173,7 +185,7 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
                 data.ssl_certificate_set_id if data.ssl_crt_list else None
             ),
             ssl_crt_list=data.ssl_crt_list, http_to_https=data.http_to_https,
-            ssl_strict_sni=data.ssl_strict_sni,
+            ssl_strict_sni=data.ssl_strict_sni, http3=data.http3,
             default_backend_id=data.default_backend_id, maxconn=data.maxconn,
             enabled=data.enabled, extra_config=data.extra_config,
             extra_nginx=data.extra_nginx, extra_caddy=data.extra_caddy,
@@ -203,13 +215,17 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
         ).first()
         if dup:
             raise HTTPException(400, f"Frontend '{data.name}' already exists")
+        if data.name != fe.name:
+            _refuse_name_of_service(db, data.name)
         if data.enabled:
-            _raise_bind_conflict(db, data.bind_address, data.bind_port, exclude_id=frontend_id)
+            _raise_bind_conflict(
+                db, data.bind_address, data.bind_port, exclude_id=frontend_id, wanted=protocols(data)
+            )
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
 
         for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
-                    "ssl_crt_list", "ssl_strict_sni", "http_to_https",
+                    "ssl_crt_list", "ssl_strict_sni", "http_to_https", "http3",
                     "default_backend_id", "maxconn", "enabled", "extra_config",
                     "extra_nginx", "extra_caddy"]:
             setattr(fe, key, getattr(data, key))
@@ -254,6 +270,7 @@ def set_frontend_enabled(
                 frontend.bind_address,
                 frontend.bind_port,
                 exclude_id=frontend_id,
+                wanted=protocols(frontend),
             )
         frontend.enabled = data.enabled
         db.commit()
@@ -285,11 +302,14 @@ def check_frontend_bind(
     bind_address: str,
     bind_port: int,
     exclude_id: int | None = None,
+    udp: bool = False,
     db: Session = Depends(get_db),
 ):
     if not 1 <= bind_port <= 65535:
         raise HTTPException(400, "Port must be between 1 and 65535")
-    conflict = _frontend_bind_conflict(db, bind_address, bind_port, exclude_id)
+    conflict = _frontend_bind_conflict(
+        db, bind_address, bind_port, exclude_id, {"udp"} if udp else {"tcp"}
+    )
     if not conflict:
         return {"available": True, "conflict": None}
     return {
@@ -320,6 +340,7 @@ def clone_frontend(frontend_id: int, db: Session = Depends(get_db)):
             certificate_set_id=source.certificate_set_id,
             ssl_strict_sni=source.ssl_strict_sni,
             http_to_https=source.http_to_https,
+            http3=source.http3,
             default_backend_id=source.default_backend_id,
             maxconn=source.maxconn,
             enabled=False,

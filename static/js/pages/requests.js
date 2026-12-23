@@ -6,7 +6,7 @@ const tone = status => (status >= 500 || status <= 0 ? 'bad' : status >= 400 ? '
 const serviceOf = name => store.backends.find(backend => backend.name === name);
 const serviceName = name => (name.startsWith('hpm_pt_tls_') ? store.passthrough.find(route => `hpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name === 'hpm_portal' ? t('Sign-in page') : serviceOf(name) ? titleOf(serviceOf(name)) : name.startsWith('hpm_') || store.frontends.some(item => item.name === name) ? '–' : name);
 const matches = (entry, { q, status, backend }) => (!status || (entry.type === 'http' && (status === '0' ? entry.status <= 0 : String(entry.status)[0] === status[0])))
-  && (!backend || entry.be === backend) && (!q || `${entry.ip} ${entry.host}${entry.path} ${entry.method} ${entry.be} ${entry.ua}`.toLowerCase().includes(q.toLowerCase()));
+  && (!backend || entry.be === backend) && (!q || `${entry.ip} ${entry.host}${entry.path} ${entry.method} ${entry.be} ${entry.ua} ${entry.http ? `HTTP/${entry.http}` : entry.type}`.toLowerCase().includes(q.toLowerCase()));
 
 function Bars({ rows, onPick, format = number }) {
   const top = Math.max(1, ...rows.map(row => row.value));
@@ -35,14 +35,15 @@ export function Requests({ query }) {
     <div class="columns requests-columns"><section class="plate flush log-frame">
       ${list.length ? html`<table class="table log"><thead><tr><th>${t('Time')}</th><th>${t('Code')}</th><th>${t('Address')}</th><th>${t('Service')}</th><th>${t('Client')}</th><th class="num">${t('Time taken')}</th><th class="num">${t('Size')}</th></tr></thead><tbody>
         ${list.map(entry => html`<tr key=${entry.id} class=${open === entry.id ? 'open' : ''} onClick=${() => setOpen(open === entry.id ? null : entry.id)}><td class="mono">${clock(entry.ts)}</td>
-          <td><b class="code ${entry.type === 'tcp' ? 'idle' : tone(entry.status)}">${entry.type === 'tcp' ? 'TCP' : entry.status > 0 ? entry.status : '×'}</b></td>
-          <td class="mono wrap">${entry.type === 'tcp' ? t('connection') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}</td>
+          <td><b class="code ${entry.type !== 'http' ? 'idle' : tone(entry.status)}">${entry.type !== 'http' ? entry.type.toUpperCase() : entry.status > 0 ? entry.status : '×'}</b></td>
+          <td class="mono wrap">${entry.type === 'tcp' ? t('connection') : entry.type === 'udp' ? t('packets') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}</td>
           <td><span class="line-mark" style=${lineStyle(serviceOf(entry.be))}>${serviceName(entry.be)}</span></td><td class="mono">${entry.ip}</td><td class="num">${milliseconds(entry.ms)}</td><td class="num">${bytes(entry.bytes)}</td></tr>
-          ${open === entry.id && html`<tr class="open more"><td colspan="7">${html`<dl class="request-detail"><dt>${t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd><dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd><dt>${t('How it ended')}</dt><dd>${entry.term}</dd></dl>
+          ${open === entry.id && html`<tr class="open more"><td colspan="7">${html`<dl class="request-detail">${entry.http && html`<dt>${t('Protocol')}</dt><dd>HTTP/${entry.http}</dd>`}<dt>${t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd><dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd><dt>${t('How it ended')}</dt><dd>${entry.term}</dd></dl>
               <div class="actions"><${Button} onClick=${() => change({ q: entry.ip })}>${t('Everything from {ip}', { ip: entry.ip })}<//>
               <${Action} kind="danger" onClick=${() => blockClient(entry.ip, 86400)}>${t('Block for a day')}<//><${Action} kind="danger" onClick=${() => blockClient(entry.ip)}>${t('Block forever')}<//></div>`}</td></tr>`}`)}</tbody></table>`
       : html`<${Empty} title=${t('No requests match')}><p>${t('New ones will appear here by themselves.')}</p><//>`}</section>
     ${data && html`<div class="stack"><section class="plate"><h2>${t('Clients')}</h2><${Bars} rows=${data.clients.slice(0, 7).map(item => ({ name: item.ip, value: item.count }))} onPick=${q => change({ q })} /></section>
       <section class="plate"><h2>${t('Popular pages')}</h2><${Bars} rows=${data.paths.slice(0, 7).map(([name, value]) => ({ name, value }))} onPick=${q => change({ q })} /></section>
-      <section class="plate"><h2>${t('Errors')}</h2><${Bars} rows=${data.errors.slice(0, 7).map(([name, value]) => ({ name, value, filter: name.slice(name.indexOf(' ') + 1) }))} onPick=${q => change({ q })} /></section></div>`}</div>`;
+      <section class="plate"><h2>${t('Errors')}</h2><${Bars} rows=${data.errors.slice(0, 7).map(([name, value]) => ({ name, value, filter: name.slice(name.indexOf(' ') + 1) }))} onPick=${q => change({ q })} /></section>
+      ${data.versions?.length > 0 && html`<section class="plate"><h2>${t('Protocol versions')}</h2><${Bars} rows=${data.versions.map(([name, value]) => ({ name, value }))} onPick=${q => change({ q })} /></section>`}</div>`}</div>`;
 }

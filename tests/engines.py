@@ -2,7 +2,8 @@
 
 Only for a machine or container that is thrown away afterwards:
     HPM_DISPOSABLE=yes python tests/engines.py [DATA_DIR]
-Without DATA_DIR a sample that uses every feature is created. The addresses of all
+Without DATA_DIR a sample that uses every feature is created. HTTP/3 is compared too
+when the package aioquic can be imported and the server supports it. The addresses of all
 servers are taken over by small stand-ins on the loopback interface.
 """
 
@@ -32,7 +33,7 @@ os.chdir(BASE)
 sys.path.insert(0, str(BASE))
 sys.dont_write_bytecode = True
 
-from app import accesslog, haproxy, models, passes, portal, protection, restore, sitecheck  # noqa: E402
+from app import accesslog, engines, haproxy, models, passes, portal, protection, restore, sitecheck  # noqa: E402
 from app.database import SessionLocal, init_db  # noqa: E402
 from app.engines import caddy, nginx, plan  # noqa: E402
 
@@ -97,6 +98,16 @@ class Line(socketserver.BaseRequestHandler):
             self.request.sendall(("%s:%s" % self.server.server_address[:2]).encode())
 
 
+class Udp(socketserver.ThreadingUDPServer):
+    allow_reuse_address = daemon_threads = True
+
+
+class Packet(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        data, answer = self.request
+        answer.sendto(("%s:%s got " % self.server.server_address[:2]).encode() + data, self.client_address)
+
+
 class Tcp(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
@@ -109,7 +120,10 @@ class Web(ThreadingHTTPServer):
         pass
 
 
-def serve(address: str, port: int, tls: bool, tcp: bool, certificate: str) -> None:
+def serve(address: str, port: int, tls: bool, tcp: bool, certificate: str, udp: bool = False) -> None:
+    if udp:
+        threading.Thread(target=Udp((address, port), Packet).serve_forever, daemon=True).start()
+        return
     server = Tcp((address, port), Line) if tcp else Web((address, port), Stand)
     if tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -135,16 +149,17 @@ def other_side(addresses: dict) -> None:
     outside = ["nsenter", f"--net=/proc/{os.getpid()}/ns/net", "ip"]
     sh(*outside, "address", "add", "169.254.9.1/30", "dev", "near")
     sh(*outside, "link", "set", "near", "up")
-    for address in {address for address, _port in addresses}:
+    for address in {address for address, _port, _udp in addresses}:
         sh("ip", "address", "add", f"{address}/32", "dev", "far")
         sh(*outside, "route", "add", f"{address}/32", "dev", "near")
-    for (address, port), (tls, tcp) in addresses.items():
-        serve(address, port, tls, tcp, "/tmp/stand/combined.pem")
+    for (address, port, udp), (tls, tcp) in addresses.items():
+        serve(address, port, tls, tcp, "/tmp/stand/combined.pem", udp)
     ready.set()
     threading.Event().wait()
 
 
 ready = threading.Event()
+companions: list[subprocess.Popen] = []  # the nginx that carries UDP for HAProxy
 
 
 def make_certificate(path: Path, *names: str) -> None:
@@ -210,7 +225,7 @@ def sample(db) -> None:
     api, exact, fallback = backend("api"), backend("exact"), backend("fallback")
     main = models.Frontend(
         name="https", bind_address="*", bind_port=443, mode="http", ssl_enabled=True, ssl_crt_list=True,
-        certificate_set_id=group.id, ssl_strict_sni=True, default_backend_id=fallback.id, extra_config=(
+        certificate_set_id=group.id, ssl_strict_sni=True, http3=True, default_backend_id=fallback.id, extra_config=(
             "acl office src 10.99.0.0/16\nacl admin path_beg /admin\n"
             "http-request deny if admin !office\n"
             "http-request redirect location https://app.example.com/new code 302 if { path /old }"
@@ -226,7 +241,12 @@ def sample(db) -> None:
     )
     raw = models.Frontend(name="raw", bind_address="*", bind_port=3390, mode="tcp", default_backend_id=desk.id)
     sni = models.Frontend(name="sni", bind_address="*", bind_port=3391, mode="tcp")
-    db.add_all([main, web, inside, rdp, raw, sni])
+    names = backend("names", 2, port=53, mode="udp", udp_timeout=5)
+    tunnel = backend("tunnel", port=51820, mode="udp", balance="source", allow_networks="10.99.0.0/16")
+    dns = models.Frontend(name="dns", bind_address="*", bind_port=5353, mode="udp", default_backend_id=names.id)
+    # The same port number as the TCP entry above.
+    vpn = models.Frontend(name="vpn", bind_address="*", bind_port=3390, mode="udp", default_backend_id=tunnel.id)
+    db.add_all([main, web, inside, rdp, raw, sni, dns, vpn])
     db.flush()
     rules = [
         (main, "path_prefix", "/api", api, "app.example.com"), (main, "path", "/Exact", exact, ""),
@@ -312,6 +332,104 @@ def talk(port: int, sni: str | None, source: str = "127.0.0.1") -> str:
         return "closed"
 
 
+def packets(port: int, source: str) -> str:
+    """Three packets of one client; each must be answered, by the same server."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(1.5)
+        client.bind((source, 0))
+        client.connect((source, port))
+        answers = []
+        try:
+            for index in range(3):
+                client.send(b"packet %d" % index)
+                answers.append(client.recv(1000).decode())
+        except OSError:
+            return f"silence after {len(answers)}"
+    servers = {answer.partition(" ")[0] for answer in answers}
+    ours = all(answer.endswith(f"got packet {index}") for index, answer in enumerate(answers))
+    return f"{servers.pop()} answers" if ours and len(servers) == 1 else str(answers)
+
+
+def ask3(port: int, host: str, path: str, method: str = "GET", body: bytes = b"") -> dict:
+    """The same as ask(), over HTTP/3."""
+    import asyncio
+
+    from aioquic.asyncio.client import connect as quic
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+
+    class Client(QuicConnectionProtocol):
+        def __init__(self, *arguments, **options):
+            super().__init__(*arguments, **options)
+            self.http, self.answer, self.data = H3Connection(self._quic), {}, b""
+            self.done = asyncio.get_running_loop().create_future()
+
+        def quic_event_received(self, event):
+            for item in self.http.handle_event(event):
+                if isinstance(item, HeadersReceived):
+                    self.answer |= {name.decode(): value.decode() for name, value in item.headers}
+                elif isinstance(item, DataReceived):
+                    self.data += item.data
+                if getattr(item, "stream_ended", False) and not self.done.done():
+                    self.done.set_result(True)
+
+    async def run() -> tuple[dict, bytes]:
+        options = QuicConfiguration(
+            is_client=True, alpn_protocols=["h3"], verify_mode=ssl.CERT_NONE, server_name=host,
+        )
+        async with quic("127.0.0.1", port, configuration=options, create_protocol=Client) as client:
+            stream = client._quic.get_next_available_stream_id()
+            authority = host if port == 443 else f"{host}:{port}"
+            client.http.send_headers(stream, [
+                (b":method", method.encode()), (b":scheme", b"https"), (b":authority", authority.encode()),
+                (b":path", path.encode()), *([(b"content-length", str(len(body)).encode())] if body else []),
+            ], end_stream=not body)
+            if body:
+                client.http.send_data(stream, body, end_stream=True)
+            client.transmit()
+            await asyncio.wait_for(client.done, 15)
+            return client.answer, client.data
+
+    try:
+        answer, data = asyncio.run(asyncio.wait_for(run(), 20))
+    except (OSError, TimeoutError) as exc:
+        return {"refused": True, "why": type(exc).__name__}
+    result: dict = {"status": int(answer[":status"]), "alt-svc": answer.get("alt-svc", "")}
+    try:
+        value = json.loads(data)
+        result |= {key: value[key] for key in ("server", "method", "path", "sha")}
+        result["seen"] = {name: value["headers"][name] for name in SEEN if name in value["headers"]}
+    except (ValueError, KeyError, TypeError):
+        pass
+    return result
+
+
+def http3(engine: str, port: int, hosts: list[str]) -> dict:
+    """Every site has to answer over HTTP/3 as it does over HTTP/2."""
+    try:
+        import aioquic  # noqa: F401
+    except ImportError:
+        return {}
+    if not engines.supports_http3(engine):
+        return {}
+    result, compared = {}, ("status", "server", "path", "seen")
+    for host in hosts:
+        for path in ("/", "/a/b?q=1"):
+            new, old = ask3(port, host, path), ask(port, host, path, keep=("Alt-Svc",))
+            same = {key: tidy(new.get(key)) for key in compared} == {key: tidy(old.get(key)) for key in compared}
+            same = same and f'h3=":{port}"' in old.get("alt-svc", "")
+            if not same:
+                result[f"h3 {host}{path}"] = {"h3": new, "h2": old}
+    body = os.urandom(300_000)
+    digest = ask3(port, "app.example.com", "/up", "POST", body).get("sha")
+    if "app.example.com" in hosts and digest != hashlib.sha256(body).hexdigest()[:12]:
+        result["h3 upload"] = digest
+    print(f"   {engine}: {2 * len(hosts)} answers compared over HTTP/3")
+    return result
+
+
 def websocket(port: int, host: str, headers: dict | None = None) -> str:
     try:
         with connect(port, host) as connection:
@@ -332,10 +450,14 @@ def websocket(port: int, host: str, headers: dict | None = None) -> str:
         return type(exc).__name__
 
 
-def battery(db, own_sample: bool, pass_cookie: str, other_cookie: str) -> dict:
+def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: str) -> dict:
     result: dict = {}
     for frontend in db.query(models.Frontend).filter_by(enabled=True):
         tls, port = bool(frontend.ssl_enabled), frontend.bind_port
+        if frontend.mode == "udp":
+            for source in ("127.0.0.1", OUTSIDE):
+                result[f"udp {port} from {source}"] = packets(port, source)
+            continue
         if frontend.mode == "tcp":
             names = [rule.match_value for rule in frontend.routing_rules]
             for name in [*names, "unknown.example.com"]:
@@ -361,6 +483,10 @@ def battery(db, own_sample: bool, pass_cookie: str, other_cookie: str) -> dict:
         for route in db.query(models.PassthroughRoute).filter_by(frontend_id=frontend.id, enabled=True):
             own = next((name for name in names if name), host)
             result[f"{port} other name on an open connection"] = ask(port, route.domains[0], tls=tls, sni=own)
+        if frontend.http3 and tls:
+            # Whole names that belong to another server are refused here, and browsers start again.
+            passed = {name for route in db.query(models.PassthroughRoute).filter_by(enabled=True) for name in route.domains}
+            result |= http3(engine, port, sorted(hosts - passed - {"limited.example.com"}))
         for host in sorted(hosts):
             result[f"{port} {host} websocket"] = websocket(port, host) if tls else ""
     if not own_sample:
@@ -405,6 +531,11 @@ def start(engine: str, db) -> tuple[subprocess.Popen, str]:
     if engine == "haproxy":
         text, path = haproxy.generate_config(db), "/tmp/haproxy.cfg"
         command = ["haproxy", "-db", "-f", path]
+        if companion := haproxy.companion_config(text):
+            module = Path("/usr/lib/nginx/modules/ngx_stream_module.so")
+            active = engines.activate("udp", companion, [], set())
+            Path("/tmp/udp.conf").write_text((f"load_module {module};\n" if module.exists() else "") + active)
+            companions.append(subprocess.Popen(["nginx", "-c", "/tmp/udp.conf", "-g", "daemon off;"]))
     elif engine == "nginx":
         built = plan.build(db, "nginx")
         text, path = nginx.generate(built), "/tmp/nginx.conf"
@@ -421,7 +552,7 @@ def start(engine: str, db) -> tuple[subprocess.Popen, str]:
     Path(path).write_text(text)
     log = open(f"/tmp/{engine}.log", "w")  # noqa: SIM115
     process = subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ, "HOME": "/tmp"})
-    ports = [row.bind_port for row in db.query(models.Frontend).filter_by(enabled=True)]
+    ports = [row.bind_port for row in db.query(models.Frontend).filter_by(enabled=True) if row.mode != "udp"]
     deadline, problem = time.monotonic() + 15, ""
     while time.monotonic() < deadline and process.poll() is None:
         try:
@@ -460,16 +591,16 @@ def main() -> None:
         sample(db)
     restore.record_applied_state(haproxy.generate_config(db), restore.export_state(db))
     make_certificate(Path("/tmp/stand"), "stand.example.com")
-    addresses: dict[tuple[str, int], tuple[bool, bool]] = {}
+    addresses: dict[tuple[str, int, bool], tuple[bool, bool]] = {}
     for backend in db.query(models.Backend):
         for server in backend.servers:
             tcp = backend.mode == "tcp"
             tls = bool(server.ssl or backend.ssl_to_backend) or tcp and server.port == 8443
-            addresses[server.address, server.port] = (tls, tcp)
+            addresses[server.address, server.port, backend.mode == "udp"] = (tls, tcp)
     for route in db.query(models.PassthroughRoute):
-        addresses[route.target_address, route.target_port] = (True, False)
+        addresses[route.target_address, route.target_port, False] = (True, False)
         if route.forward_acme:
-            addresses[route.acme_address or route.target_address, route.acme_port] = (False, False)
+            addresses[route.acme_address or route.target_address, route.acme_port, False] = (False, False)
     sh("ip", "link", "set", "lo", "up")
     sh("ip", "address", "add", f"{OUTSIDE}/32", "dev", "lo")
     network = threading.Thread(target=other_side, args=(addresses,), daemon=True)
@@ -501,10 +632,18 @@ def main() -> None:
     for engine in ("haproxy", "nginx", "caddy"):
         process, _text = start(engine, db)
         started = time.monotonic()
-        results[engine] = battery(db, not folder, *cookies)
+        results[engine] = battery(engine, db, not folder, *cookies)
         logged = len(receiver.entries)
         process.terminate()
         process.wait(20)
+        while companions:
+            beside = companions.pop()
+            beside.terminate()
+            beside.wait(20)
+        # Differences between HTTP/3 and HTTP/2 of one server.
+        for name in [name for name in results[engine] if name.startswith("h3 ")]:
+            failed = True
+            print(f"\n{engine}: {name}\n  {json.dumps(results[engine].pop(name))}")
         receiver.entries.clear()
         print(f"{engine}: {len(results[engine])} checks in {time.monotonic() - started:.1f} s, {logged} log entries")
     for engine in ("nginx", "caddy"):

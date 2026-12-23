@@ -23,7 +23,8 @@ closing = threading.Event()
 def _live_payload() -> dict:
     return {
         **collector.snapshot,
-        "engine": engines.live(),
+        "engine": engines.live(), "http3": engines.supports_http3(engines.live()),
+        "udp": engines.live() != "haproxy" or bool(engines.version("nginx")),
         "hosts": access_log.hosts(),
         "log": access_log.last_seen > 0,
         "trouble": site_watch.trouble,

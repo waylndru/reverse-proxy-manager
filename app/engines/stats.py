@@ -1,5 +1,7 @@
 """Statistics for nginx and Caddy in the shape of the HAProxy statistics table.
 
+UDP entries are counted here for HAProxy too, because it does not carry them.
+
 Requests and bytes are counted from the access log, open connections come from the
 kernel and the state of servers from our own checks.
 """
@@ -13,7 +15,7 @@ from . import applied
 from .health import prober
 
 NAMES = {"FRONTEND": "frontend", "BACKEND": "backend"}
-ESTABLISHED, LISTENING = "01", "0A"
+ESTABLISHED, LISTENING, UNCONNECTED = "01", "0A", "07"
 
 
 def _address(raw: str) -> tuple[str, int]:
@@ -27,16 +29,17 @@ def _address(raw: str) -> tuple[str, int]:
     return str(value), int(port, 16)
 
 
-def connections() -> tuple[set[int], Counter, Counter]:
+def connections(protocol: str = "tcp") -> tuple[set[int], Counter, Counter]:
     """Listening ports, open connections by our port and by the address of the other side."""
     listening, ours, theirs = set(), Counter(), Counter()
-    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    unbound = UNCONNECTED if protocol == "udp" else LISTENING
+    for name in (f"/proc/net/{protocol}", f"/proc/net/{protocol}6"):
         try:
             with open(name, encoding="ascii") as file:
                 next(file)
                 for line in file:
                     fields = line.split()
-                    if fields[3] == LISTENING:
+                    if fields[3] == unbound:
                         listening.add(int(fields[1].split(":")[1], 16))
                     elif fields[3] == ESTABLISHED:
                         ours[int(fields[1].split(":")[1], 16)] += 1
@@ -67,17 +70,25 @@ class Traffic:
                 counter = self._counters.setdefault(key, Counter())
                 counter["conn"] += 1
                 counter["bout"] += entry["bytes"]
+                counter["bin"] += entry.get("in", 0)
                 if entry["type"] == "http":
                     counter["req"] += 1
                     counter[f"s{max(0, entry['status']) // 100}"] += 1
                     before = self._latency.get(key, entry["ms"])
                     self._latency[key] = before + (entry["ms"] - before) / 20
 
-    def rows(self) -> list[dict]:
+    def rows(self, only_udp: bool = False) -> list[dict]:
         tables = applied.tables()
+        frontends = [
+            row for row in tables.get("frontends", []) if row["enabled"] and (row["mode"] == "udp" or not only_udp)
+        ]
+        if only_udp and not frontends:
+            return []
         listening, ours, theirs = connections()
-        frontends = [row for row in tables.get("frontends", []) if row["enabled"]]
-        if frontends and not any(row["bind_port"] in listening for row in frontends):
+        ports, _none, clients = connections("udp")
+        if not only_udp and frontends and not any(
+            row["bind_port"] in (ports if row["mode"] == "udp" else listening) for row in frontends
+        ):
             raise OSError("nothing listens on the ports of the entries")
         states, now, rows = prober.states, time.time(), []
 
@@ -109,7 +120,7 @@ class Traffic:
                 usable = status in {"UP", "no check"}
                 up += usable
                 known += state is not None and state["up"] is not None
-                sessions = theirs[host, port]
+                sessions = (clients if mode == "udp" else theirs)[host, port]
                 total += sessions
                 add(name, server, mode, status, address=f"{host}:{port}", sessions=sessions, active=int(usable),
                     since=round(now - state["since"]) if state else 0,
@@ -118,16 +129,22 @@ class Traffic:
             add(name, "BACKEND", mode, "UP" if up or not servers else "DOWN", active=up, sessions=total)
 
         for row in frontends:
+            if row["mode"] == "udp":
+                add(row["name"], "FRONTEND", "udp", "OPEN" if row["bind_port"] in ports else "DOWN", sessions=sum(
+                    clients[server["address"].strip("[]"), server["port"]] for server in tables.get("servers", [])
+                    if server["backend_id"] == row["default_backend_id"]
+                ))
+                continue
             add(row["name"], "FRONTEND", row["mode"], "OPEN", sessions=ours[row["bind_port"]],
                 refused=self.refused if row is frontends[0] else 0)
         for backend in tables.get("backends", []):
-            if backend["enabled"]:
+            if backend["enabled"] and (backend["mode"] == "udp" or not only_udp):
                 service(backend["name"], backend["mode"], [
                     (row["name"], row["address"].strip("[]"), row["port"])
                     for row in tables.get("servers", []) if row["backend_id"] == backend["id"] and row["enabled"]
                 ])
         for route in tables.get("passthrough_routes", []):
-            if route["enabled"]:
+            if route["enabled"] and not only_udp:
                 service(f"hpm_pt_tls_{route['id']}", "tcp",
                         [("passthrough_target", route["target_address"], route["target_port"])])
         return rows

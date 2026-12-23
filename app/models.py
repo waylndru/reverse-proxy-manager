@@ -14,7 +14,7 @@ class Frontend(Base):
     name = Column(String(100), unique=True, nullable=False)
     bind_address = Column(String(50), default="*")
     bind_port = Column(Integer, nullable=False)
-    mode = Column(String(10), nullable=False)  # http / tcp
+    mode = Column(String(10), nullable=False)  # http / tcp / udp
     ssl_enabled = Column(Boolean, default=False)
     ssl_cert_id = Column(Integer, ForeignKey("certificates.id"), nullable=True)
     ssl_crt_list = Column(Boolean, default=False)
@@ -25,6 +25,7 @@ class Frontend(Base):
     )
     ssl_strict_sni = Column(Boolean, nullable=False, default=False)
     http_to_https = Column(Boolean, default=False)
+    http3 = Column(Boolean, nullable=False, default=False, server_default="0")
     default_backend_id = Column(Integer, ForeignKey("backends.id"), nullable=True)
     maxconn = Column(Integer, default=10000)
     enabled = Column(Boolean, default=True)
@@ -73,7 +74,7 @@ class Backend(Base):
 
     id = Column(Integer, primary_key=True)
     name = Column(String(100), unique=True, nullable=False)
-    mode = Column(String(10), nullable=False)  # http / tcp
+    mode = Column(String(10), nullable=False)  # http / tcp / udp
     balance = Column(String(30), default="roundrobin")
     health_check = Column(Boolean, default=True)
     health_check_interval = Column(String(20), default="5s")
@@ -82,6 +83,8 @@ class Backend(Base):
     ssl_verify = Column(Boolean, nullable=False, default=False, server_default="0")
     ssl_server_name = Column(String(253), nullable=False, default="", server_default="")
     sticky_sessions = Column(Boolean, default=False)
+    # Seconds of silence after which a UDP client is forgotten.
+    udp_timeout = Column(Integer, nullable=False, default=60, server_default="60")
     enabled = Column(Boolean, default=True)
     extra_config = Column(Text, default="")
     # Own directives for the other servers; they replace the translation of extra_config.

@@ -71,6 +71,11 @@ ENGINES = {
         "config": ENGINE_DIR / "caddy" / "caddy.json", "active": ENGINE_DIR / "caddy" / "active.json",
     },
 }
+# HAProxy has no UDP. An nginx of its own carries it, described inside haproxy.cfg.
+COMPANION_UNIT = "reverse-proxy-udp.service"
+COMPANION = ENGINE_DIR / "udp" / "nginx.conf"
+COMPANION_ACTIVE = ENGINE_DIR / "udp" / "active.conf"
+COMPANION_PREFIX = "#udp "
 # Web servers that may be asked to give up their ports. Everything else is left alone.
 WEB_SERVERS = {"nginx.service", "caddy.service", "apache2.service", "haproxy.service", "lighttpd.service"}
 HAPROXY_BRANCH = "3.2"  # the current branch with long support
@@ -83,7 +88,7 @@ CADDY_ADMIN = {"listen": "unix//run/reverse-proxy-caddy/admin.sock", "config": {
 CADDY_LOG = {"output": "net", "address": f"udp/{ACCESS_LOG_ADDRESS}", "soft_start": True}
 BACKUP_RE = re.compile(r"(haproxy|nginx|caddy)_\d{8}_\d{6}(?:_\d{6})?\.(?:cfg|conf|json)")
 NGINX_FIXED = {
-    "user": [["www-data"]], "pid": [["/run/reverse-proxy-nginx.pid"]], "error_log": [["stderr", "warn"]],
+    "user": [["www-data"]], "pid": [["/run/reverse-proxy-nginx.pid"], ["/run/reverse-proxy-udp.pid"]], "error_log": [["stderr", "warn"]],
     "root": [["/var/empty"]],
     "proxy_ssl_trusted_certificate": [["/etc/ssl/certs/ca-certificates.crt"]],
 }
@@ -397,9 +402,9 @@ def _check_proxy(words: list[str]) -> None:
         raise HelperError("External checks are not allowed")
     if keyword == "bind":
         for address in (words[1] if len(words) > 1 else "").split(","):
-            bare = address.removeprefix("ipv4@").removeprefix("ipv6@")
+            bare = re.sub(r"^(ipv4|ipv6|quic4|quic6)@", "", address)
             if "@" in bare or bare.startswith("/"):
-                raise HelperError(f"bind address '{address}' is not a TCP address")
+                raise HelperError(f"bind address '{address}' is not a network address")
     paths = [
         words[index + 1]
         for index, word in enumerate(words[:-1])
@@ -494,6 +499,8 @@ def apply_config(reload_service: bool) -> None:
     check_policy(config_text)
 
     with exclusive_lock():
+        companion = test_companion(config_text) if reload_service else ""
+        refuse_foreign_datagrams(config_text)
         candidate = secure_temp_config(config_text)
         try:
             validate_config(candidate)
@@ -517,12 +524,21 @@ def apply_config(reload_service: bool) -> None:
                 restore_previous(previous)
                 run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
                 require_success(result, "HAProxy reload; previous configuration restored")
+            try:
+                run_companion(companion)
+            except HelperError:
+                restore_previous(previous)
+                run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+                raise
 
     print("Config applied and HAProxy reloaded" if reload_service else "Config applied successfully")
 
 
 def check_config() -> None:
-    check_policy(bounded_stdin(MAX_CONFIG_BYTES))
+    config_text = bounded_stdin(MAX_CONFIG_BYTES)
+    check_policy(config_text)
+    with exclusive_lock():
+        test_companion(config_text)
     print("Configuration policy check passed")
 
 
@@ -709,6 +725,7 @@ def test_engine(name: str, text: str) -> str:
             validate_config(candidate)
         finally:
             candidate.unlink(missing_ok=True)
+        test_companion(text)
         return text
     if not Path(ENGINES[name]["binary"]).is_file():
         raise HelperError(f"{ENGINES[name]['label']} is not installed yet")
@@ -736,6 +753,94 @@ def test_engine(name: str, text: str) -> str:
     return text
 
 
+def companion_text(config: str) -> str:
+    lines = [
+        line.removeprefix(COMPANION_PREFIX) for line in config.split("\n") if line.startswith(COMPANION_PREFIX)
+    ]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def test_companion(config: str) -> str:
+    """The nginx beside HAProxy: its part of haproxy.cfg, checked; empty without UDP."""
+    text = companion_text(config)
+    if text:
+        check_companion(text)
+    return text
+
+
+def check_companion(text: str) -> None:
+    if not Path(ENGINES["nginx"]["binary"]).is_file():
+        raise HelperError("UDP next to HAProxy needs nginx, which is not installed yet")
+    if any(words[0] == "http" for _context, words in nginx_directives(text)):
+        raise HelperError("The nginx beside HAProxy only carries UDP")
+    if ["pid", "/run/reverse-proxy-udp.pid"] not in [words for _context, words in nginx_directives(text)]:
+        raise HelperError("The nginx beside HAProxy needs its own process file")
+    check_nginx_policy(text)
+    candidate = COMPANION.with_name(f".candidate-{secrets.token_hex(6)}")
+    write_root_file(candidate, nginx_with_modules(text).encode("utf-8"), *file_access("nginx"))
+    try:
+        result = run([ENGINES["nginx"]["binary"], "-t", "-q", "-c", str(candidate)], timeout=30)
+        if result.returncode:
+            words = (result.stderr or result.stdout).replace(str(candidate), "configuration").strip()
+            raise HelperError(f"nginx refuses the UDP entries: {words[-1500:]}")
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def run_companion(text: str) -> None:
+    """Make the nginx beside HAProxy carry exactly this, or put back what it did."""
+    before = {path: path.read_bytes() if path.exists() else None for path in (COMPANION, COMPANION_ACTIVE)}
+    if not text:
+        if any(content is not None for content in before.values()) or is_active(COMPANION_UNIT):
+            run([SYSTEMCTL, "stop", COMPANION_UNIT], timeout=40)
+            for path in before:
+                path.unlink(missing_ok=True)
+        return
+    # Without a change the packets of nobody have to move to a new process.
+    if before[COMPANION] == text.encode("utf-8") and before[COMPANION_ACTIVE] and is_active(COMPANION_UNIT):
+        return
+    write_root_file(COMPANION, text.encode("utf-8"), *file_access("nginx"))
+    write_root_file(COMPANION_ACTIVE, nginx_with_modules(text).encode("utf-8"), *file_access("nginx"))
+    result = run([SYSTEMCTL, "reload" if is_active(COMPANION_UNIT) else "start", COMPANION_UNIT], timeout=40)
+    if result.returncode == 0 and is_active(COMPANION_UNIT):
+        return
+    problem = start_problem(COMPANION_UNIT)
+    for path, content in before.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_root_file(path, content, *file_access("nginx"))
+    if before[COMPANION_ACTIVE] is None:
+        run([SYSTEMCTL, "stop", COMPANION_UNIT], timeout=40)
+    else:
+        run([SYSTEMCTL, "restart", COMPANION_UNIT], timeout=40)
+    raise HelperError(f"The nginx that carries UDP did not start, the previous configuration is back: {problem}")
+
+
+def refuse_foreign_datagrams(config: str) -> None:
+    """A reload of nginx says nothing when a port is taken, so look before."""
+    wanted = {item for item in needed_sockets("haproxy", config) if item[0] == "udp"}
+    holders = foreign_holders("haproxy", wanted)
+    if holders:
+        raise HelperError(f"{port_names(holders)} is used by {', '.join(sorted({unit or name for name, unit in holders.values()}))}")
+
+
+def udp_runtime() -> None:
+    """Blocked clients and servers out of use for the nginx beside HAProxy."""
+    try:
+        text = json.loads(bounded_stdin(4 * MAX_CONFIG_BYTES))["active"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise HelperError(f"Invalid JSON input: {exc}") from exc
+    if live_engine() != "haproxy" or not isinstance(text, str) or not COMPANION.exists():
+        raise HelperError("No nginx runs beside HAProxy")
+    with exclusive_lock():
+        check_companion(text)
+        write_root_file(COMPANION_ACTIVE, nginx_with_modules(text).encode("utf-8"), *file_access("nginx"))
+        if is_active(COMPANION_UNIT):
+            require_success(run([SYSTEMCTL, "reload", COMPANION_UNIT], timeout=40), "Reload")
+    print("Applied")
+
+
 def engine_request() -> dict:
     try:
         request = json.loads(bounded_stdin(4 * MAX_CONFIG_BYTES))
@@ -757,54 +862,77 @@ def engine_check() -> None:
     print("The configuration is valid")
 
 
-def needed_ports(name: str, text: str) -> set[int]:
+def split_address(value: str) -> tuple[str, int]:
+    """"[::1]:53", "*:53", "127.0.0.53%lo:53" or "53" as address and port; 0 when there is no port."""
+    host, _, port = value.rpartition(":")
+    host = host.strip("[]").split("%")[0]
+    return ("" if host in {"*", "0.0.0.0", "::"} else host), int(port) if port.isdigit() else 0
+
+
+def needed_sockets(name: str, text: str) -> set[tuple[str, str, int]]:
+    """What a configuration listens on: (protocol, address or "" for all, port)."""
+    found = set()
     if name == "haproxy":
-        return {int(port) for port in re.findall(r"^\s*bind\s+\S*?:(\d+)", text, re.MULTILINE)}
-    if name == "nginx":
-        return {
-            int(words[1].rpartition(":")[2]) for _context, words in nginx_directives(text)
-            if words[0] == "listen" and words[1].rpartition(":")[2].isdigit()
-        }
-    apps = json.loads(text)["apps"]
-    addresses = [
-        address for app in ("http", "layer4") for server in apps.get(app, {}).get("servers", {}).values()
-        for address in server["listen"]
-    ]
-    return {int(address.rpartition(":")[2]) for address in addresses}
+        for addresses in re.findall(r"^\s*bind\s+(\S+)", text, re.MULTILINE):
+            for address in addresses.split(","):
+                family, _, rest = address.rpartition("@")
+                found.add(("udp" if family.startswith("quic") else "tcp", *split_address(rest)))
+        text = companion_text(text)
+    if name in {"haproxy", "nginx"}:
+        for _context, words in nginx_directives(text):
+            if words[0] == "listen":
+                found.add(("udp" if {"udp", "quic"} & set(words[2:]) else "tcp", *split_address(words[1])))
+    else:
+        apps = json.loads(text)["apps"]
+        for app in ("http", "layer4"):
+            for server in apps.get(app, {}).get("servers", {}).values():
+                for address in server["listen"]:
+                    network, _, rest = address.rpartition("/")
+                    found.add((network[:3], *split_address(rest)))
+                    if "h3" in server.get("protocols", ()):
+                        found.add(("udp", *split_address(rest)))
+    return {item for item in found if item[2]}
 
 
-def port_holders(ports: set[int]) -> dict[int, tuple[str, str]]:
-    """Which service of the system listens on a port: {port: (process, unit)}."""
-    output = require_success(run([SS, "-Hltnp"], timeout=10), "Port list")
+def port_holders(sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
+    """Who listens there already: {(protocol, port): (process, service)}."""
     holders = {}
-    for line in output.splitlines():
-        fields = line.split()
-        port = fields[3].rpartition(":")[2]
-        match = re.search(r'\("([^"]+)",pid=(\d+)', line)
-        if not port.isdigit() or int(port) not in ports or not match:
-            continue
-        try:
-            group = Path(f"/proc/{match[2]}/cgroup").read_text(encoding="ascii")
-        except OSError:
-            group = ""
-        unit = re.search(r"/([^/\n]+\.service)", group)
-        holders[int(port)] = (match[1], unit[1] if unit else "")
+    for protocol, option in (("tcp", "-Hltnp"), ("udp", "-Hlunp")):
+        output = require_success(run([SS, option], timeout=10), "Port list")
+        for line in output.splitlines():
+            address, port = split_address(line.split()[3])
+            match = re.search(r'\("([^"]+)",pid=(\d+)', line)
+            if not match or not any(
+                item[0] == protocol and item[2] == port and (not item[1] or not address or item[1] == address)
+                for item in sockets
+            ):
+                continue
+            try:
+                group = Path(f"/proc/{match[2]}/cgroup").read_text(encoding="ascii")
+            except OSError:
+                group = ""
+            unit = re.search(r"/([^/\n]+\.service)", group)
+            holders[protocol, port] = (match[1], unit[1] if unit else "")
     return holders
 
 
-def foreign_holders(name: str, ports: set[int]) -> dict[int, tuple[str, str]]:
-    own = {ENGINES[name]["unit"], ENGINES[live_engine()]["unit"]}
-    return {port: holder for port, holder in port_holders(ports).items() if holder[1] not in own}
+def port_names(holders: dict[tuple[str, int], tuple[str, str]]) -> str:
+    return "Port " + ", ".join(f"{port}{'/udp' if protocol == 'udp' else ''}" for protocol, port in sorted(holders))
+
+
+def foreign_holders(name: str, sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
+    own = {ENGINES[name]["unit"], ENGINES[live_engine()]["unit"], COMPANION_UNIT}
+    return {key: holder for key, holder in port_holders(sockets).items() if holder[1] not in own}
 
 
 def engine_conflicts() -> None:
     """Other programs on the ports this configuration needs."""
     request = engine_request()
-    holders = foreign_holders(request["engine"], needed_ports(request["engine"], request["config"]))
+    holders = foreign_holders(request["engine"], needed_sockets(request["engine"], request["config"]))
     # A web server of the distribution that is not ours may be stopped, nothing else.
     print(json.dumps([
-        {"port": port, "process": process, "unit": unit, "can_stop": unit in WEB_SERVERS}
-        for port, (process, unit) in sorted(holders.items())
+        {"port": port, "protocol": protocol, "process": process, "unit": unit, "can_stop": unit in WEB_SERVERS}
+        for (protocol, port), (process, unit) in sorted(holders.items())
     ]))
 
 
@@ -871,11 +999,10 @@ def engine_apply() -> None:
         active = test_engine(name, config if name == "haproxy" else request.get("active") or config)
         previous = live_engine()
         old_unit = ENGINES[previous]["unit"]
-        foreign = foreign_holders(name, needed_ports(name, config))
+        foreign = foreign_holders(name, needed_sockets(name, config))
         strangers = sorted({holder[1] or holder[0] for holder in foreign.values()})
         if strangers and (not request.get("take_over") or any(item not in WEB_SERVERS for item in strangers)):
-            ports = ", ".join(map(str, sorted(foreign)))
-            raise HelperError(f"Port {ports} is used by {', '.join(strangers)}")
+            raise HelperError(f"{port_names(foreign)} is used by {', '.join(strangers)}")
         make_backup()
         before = install_engine_files(name, config, active)
         if previous == name and not strangers:
@@ -893,10 +1020,19 @@ def engine_apply() -> None:
         was_running = is_active(old_unit)
         stopped = [item for item in {old_unit, *strangers} if item != unit]
         if stopped:
-            run([SYSTEMCTL, "stop", *stopped], timeout=40)
-        result = run([SYSTEMCTL, "restart", unit], timeout=40)
-        if result.returncode or not is_active(unit):
-            problem = start_problem(unit)
+            # The nginx beside HAProxy belongs to it and has to let go of its ports too.
+            beside = [COMPANION_UNIT] if name != "haproxy" else []
+            run([SYSTEMCTL, "stop", *stopped, *beside], timeout=40)
+        problem = ""
+        try:
+            result = run([SYSTEMCTL, "restart", unit], timeout=40)
+            if result.returncode or not is_active(unit):
+                problem = start_problem(unit) or "no reason given"
+            elif name == "haproxy":
+                run_companion(companion_text(config))
+        except HelperError as exc:
+            problem = str(exc)
+        if problem:
             run([SYSTEMCTL, "stop", unit], timeout=40)
             put_back(name, before)
             back = [*strangers, *([old_unit] if was_running else [])]
@@ -978,6 +1114,15 @@ def installed_version(package: str) -> str:
     return version if status == "installed" else ""
 
 
+def move_companion() -> None:
+    """The nginx beside HAProxy continues with the version that was just installed."""
+    active = re.sub(r"\Aload_module [^\n]*\n", "", COMPANION_ACTIVE.read_text(encoding="utf-8"))
+    check_companion(active)
+    write_root_file(COMPANION_ACTIVE, nginx_with_modules(active).encode("utf-8"), *file_access("nginx"))
+    if run([SYSTEMCTL, "restart", COMPANION_UNIT], timeout=40).returncode:
+        raise HelperError(f"The nginx that carries UDP did not start again: {start_problem(COMPANION_UNIT)}")
+
+
 def install_packages(name: str, channel: str) -> None:
     source = SOURCES / f"reverse-proxy-manager-{name}.list"
     before = source.read_bytes() if source.exists() else None
@@ -1020,6 +1165,8 @@ def install_packages(name: str, channel: str) -> None:
             if not active and is_active(own_service):
                 run([SYSTEMCTL, "stop", own_service], timeout=40)
     new = installed_version(name)
+    if name == "nginx" and new != old and is_active(COMPANION_UNIT):
+        move_companion()
     if not running or new == old:
         print(f"{ENGINES[name]['label']} {new}")
         return
@@ -1654,6 +1801,8 @@ def main() -> None:
         engine_apply()
     elif command == "engine-runtime":
         engine_runtime()
+    elif command == "udp-runtime":
+        udp_runtime()
     elif command == "engine-control":
         engine_control()
     elif command == "engine-refresh":

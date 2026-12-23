@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from .. import haproxy, models, protection
 from .extras import ALWAYS, Answer, Extras, Test, milliseconds, negate, translate
 
+CADDY_UDP_TIMEOUT = 30  # seconds; fixed in caddy-l4
 ACME_PREFIX = "/.well-known/acme-challenge/"
 ACME_ADDRESS = ("127.0.0.1", 8402)
 IS_ACME = ((Test("path", "beg", (ACME_PREFIX,)),),)
@@ -103,15 +104,20 @@ class Site:
     passthrough: list[models.PassthroughRoute]
     routes: list[Route]
     default: Service | None
+    quic: bool = False
 
     @property
     def tls(self) -> bool:
         return bool(self.frontend.ssl_enabled)
 
+    @property
+    def http3(self) -> bool:
+        return self.tls and bool(self.frontend.http3) and self.quic
+
 
 @dataclass
 class Stream:
-    """A TCP listener."""
+    """A TCP or UDP listener."""
 
     frontend: models.Frontend
     certificates: list[models.Certificate]
@@ -124,6 +130,10 @@ class Stream:
     @property
     def tls(self) -> bool:
         return bool(self.frontend.ssl_enabled)
+
+    @property
+    def udp(self) -> bool:
+        return self.frontend.mode == "udp"
 
     @property
     def services(self) -> list[Service]:
@@ -179,7 +189,26 @@ def _extras(plan: Plan, item, engine: str, *, tls: bool, mode: str, acls: dict |
     return extras, ""
 
 
+def datagrams(topology: haproxy.Topology, values: dict) -> Plan:
+    """Only the UDP entries, for the nginx beside HAProxy."""
+    plan = Plan(values, None, {
+        backend.id: Service(backend, Extras(), (backend.extra_nginx or "").strip())
+        for backend in topology.backends if backend.mode == "udp"
+    })
+    plan.streams = [
+        Stream(
+            frontend, [], None, Extras(), (frontend.extra_nginx or "").strip(), [],
+            plan.services.get(frontend.default_backend_id),
+        )
+        for frontend in topology.frontends if frontend.mode == "udp"
+    ]
+    return plan
+
+
 def build(db: Session, engine: str) -> Plan:
+    from . import supports_http3
+
+    quic = supports_http3(engine)
     topology = haproxy.collect(db)
     values = haproxy.get_global_defaults(db)
     portal = protection.portal_settings(values)
@@ -194,6 +223,8 @@ def build(db: Session, engine: str) -> Plan:
             )
         if backend.sticky_sessions and engine == "nginx":
             plan.note("different", "sticky", backend.name)
+        if backend.mode == "udp" and engine == "caddy" and backend.udp_timeout != CADDY_UDP_TIMEOUT:
+            plan.note("different", "udp_timeout", backend.name)
     for key in ("global_extra", "defaults_extra"):
         for line in (values.get(key) or "").splitlines():
             if line.strip():
@@ -207,7 +238,9 @@ def build(db: Session, engine: str) -> Plan:
         default_certificate = next((item for item in certificates if item.id == default_id), None)
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
         default = plan.services.get(frontend.default_backend_id)
-        if frontend.mode == "tcp":
+        if frontend.mode == "udp" and engine == "caddy" and frontend.bind_address in {"*", "0.0.0.0", "::"}:
+            plan.note("different", "udp_address", frontend.name)
+        if frontend.mode in {"tcp", "udp"}:
             extras, native = _extras(plan, frontend, engine, tls=tls, mode="tcp")
             routes = [
                 Route(plan.services[rule.backend_id], host=rule.match_value.lower())
@@ -217,6 +250,8 @@ def build(db: Session, engine: str) -> Plan:
                 frontend, certificates, default_certificate, extras, native, routes, default
             ))
             continue
+        if frontend.http3 and tls and not quic:
+            plan.note("ignored", "http3", frontend.name)
         acme = frontend.bind_port in (80, 443)
         extras, native = _extras(
             plan, frontend, engine, tls=tls, mode="http",
@@ -260,6 +295,6 @@ def build(db: Session, engine: str) -> Plan:
                 )
                 for rule in rules if rule.backend_id in plan.services
             ],
-            default=default,
+            default=default, quic=quic,
         ))
     return plan

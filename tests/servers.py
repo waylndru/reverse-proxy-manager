@@ -15,11 +15,14 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BASE = "https://127.0.0.1:8888"
 UNITS = {
     "haproxy": "haproxy.service", "nginx": "reverse-proxy-nginx.service", "caddy": "reverse-proxy-caddy.service",
 }
+COMPANION = "reverse-proxy-udp.service"  # the nginx that carries UDP for HAProxy
+carries_udp = False
 jar = http.cookiejar.CookieJar()
 context = ssl.create_default_context()
 context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
@@ -56,12 +59,41 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
+class Web(ThreadingHTTPServer):
+    def handle_error(self, *_arguments):
+        pass  # health checks hang up without reading the answer
+
+
 def echo() -> None:
     listener = socket.create_server(("127.0.0.1", 9001))
     while True:
         connection, _address = listener.accept()
         connection.sendall(b"tcp says " + connection.recv(100))
         connection.close()
+
+
+def packets() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 9002))
+        while True:
+            data, client = server.recvfrom(1000)
+            if data:
+                server.sendto(b"udp says " + data, client)
+
+
+def ask_udp(address: str = "127.0.0.1", port: int = 9300) -> bytes:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(2)
+        client.connect((address, port))
+        try:
+            client.send(b"hi")
+            return client.recv(100)
+        except OSError:
+            return b""
+
+
+def is_running(unit: str) -> bool:
+    return not subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode
 
 
 def page(host: str = "app.example.com", address: str = "127.0.0.1") -> tuple[int, str]:
@@ -81,6 +113,9 @@ def working(name: str) -> None:
     with socket.create_connection(("127.0.0.1", 9100), 5) as connection:
         connection.sendall(b"hi")
         assert connection.recv(100) == b"tcp says hi", name
+    if carries_udp:
+        assert ask_udp() == b"udp says hi", f"{name} does not carry UDP"
+    assert is_running(COMPANION) == (carries_udp and name == "haproxy"), name
     state = {
         server: [
             subprocess.run(["systemctl", question, unit], capture_output=True, text=True).stdout.strip()
@@ -93,7 +128,7 @@ def working(name: str) -> None:
     for question in ("is-active", "is-enabled"):
         assert subprocess.run(["systemctl", question, "--quiet", "nginx.service"]).returncode, (name, question)
     assert call("GET", "/api/status")["engine"] == name
-    print(f"   {name} {call('GET', '/api/status')['version']} serves HTTP and TCP", flush=True)
+    print(f"   {name} {call('GET', '/api/status')['version']} serves HTTP, TCP{' and UDP' if carries_udp else ''}", flush=True)
 
 
 def job() -> dict:
@@ -125,7 +160,7 @@ def switch(name: str, **options) -> None:
     assert result["ok"], result
 
 
-def manage(name: str) -> None:
+def manage(name: str, server: str = "") -> None:
     """Everyday work on the server that is in use."""
     extra = call("POST", "/api/backends", {
         "name": f"extra-{name}", "mode": "http", "balance": "roundrobin",
@@ -152,15 +187,71 @@ def manage(name: str) -> None:
     call("POST", "/api/guard/blocks", {"address": own})
     time.sleep(1)
     assert page(address=own)[0] in {0, 403}, f"{name} lets a blocked client in"
+    assert not ask_udp(own), f"{name} answers packets of a blocked client"
     call("DELETE", f"/api/guard/blocks/{own}")
     time.sleep(1)
     assert page(address=own)[0] == 200, f"{name} keeps the client out"
-    working(name)
+    assert bool(ask_udp(own)) == carries_udp, f"{name} still ignores packets of the client"
+    if carries_udp:
+        live = call("GET", "/api/live")["proxies"]
+        assert live["packets"]["servers"]["main"]["up"] is not False, live["packets"]
+        call("POST", "/api/runtime/server", {"backend": "packets", "server": "main", "state": "maint"})
+        time.sleep(1)
+        assert not ask_udp(), f"{name} uses a server that was stopped by hand"
+        call("POST", "/api/runtime/server", {"backend": "packets", "server": "main", "state": "ready"})
+        time.sleep(1)
+        assert ask_udp(), f"{name} does not use the server again"
+    working(server or name)
+
+
+def open_udp() -> None:
+    call("POST", "/api/services/port", {
+        "name": "packets", "protocol": "udp", "port": 9300, "address": "127.0.0.1", "target_port": 9002,
+    })
+
+
+def udp_beside_haproxy() -> None:
+    """HAProxy has no UDP, so an nginx of its own comes and goes with it."""
+    global carries_udp
+    print("UDP next to HAProxy", flush=True)
+    open_udp()
+    assert call("POST", "/api/changes/apply", {})["ok"]
+    carries_udp = True
+    working("haproxy")
+    manage("haproxy-udp", "haproxy")
+    for action, expected in (("restart", True), ("stop", False), ("start", True)):
+        subprocess.run(["systemctl", action, "haproxy.service"], check=True)
+        time.sleep(1)
+        assert is_running(COMPANION) == expected, action
+        assert bool(ask_udp()) == expected, action
+    # Without the entry point the second nginx is not needed any more.
+    entry = next(item for item in call("GET", "/api/frontends") if item["name"] == "front-packets")
+    call("PATCH", f"/api/frontends/{entry['id']}/enabled", {"enabled": False})
+    assert call("POST", "/api/changes/apply", {})["ok"]
+    assert not is_running(COMPANION) and not ask_udp()
+    call("PATCH", f"/api/frontends/{entry['id']}/enabled", {"enabled": True})
+    assert call("POST", "/api/changes/apply", {})["ok"]
+    working("haproxy")
+
+
+def taken_udp_port(name: str) -> None:
+    """A reload says nothing about a UDP port of another program, so it is looked up before."""
+    entry = next(item for item in call("GET", "/api/frontends") if item["name"] == "front-packets")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as foreign:
+        foreign.bind(("0.0.0.0", 9400))
+        call("PUT", f"/api/frontends/{entry['id']}", {
+            "name": "front-packets", "bind_address": "*", "bind_port": 9400, "mode": "udp",
+            "default_backend_id": entry["default_backend_id"],
+        })
+        call("POST", "/api/changes/apply", {}, expect=400)
+        working(name)
+    call("POST", "/api/changes/discard", {})
 
 
 def main() -> None:
-    threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9000), Site).serve_forever, daemon=True).start()
+    threading.Thread(target=Web(("127.0.0.1", 9000), Site).serve_forever, daemon=True).start()
     threading.Thread(target=echo, daemon=True).start()
+    threading.Thread(target=packets, daemon=True).start()
     call("POST", "/api/auth/login", {"username": sys.argv[1], "password": sys.argv[2]})
     app = call("POST", "/api/backends", {
         "name": "app", "mode": "http", "balance": "roundrobin",
@@ -183,6 +274,12 @@ def main() -> None:
     working("haproxy")
     manage("haproxy")
 
+    print("UDP needs nginx", flush=True)
+    open_udp()
+    call("POST", "/api/changes/apply", {}, expect=400)
+    working("haproxy")
+    call("POST", "/api/changes/discard", {})
+
     print("versions", flush=True)
     call("POST", "/api/engines/refresh")
     value = job()
@@ -190,16 +287,25 @@ def main() -> None:
     assert all(item["channels"][-1]["version"] for item in value["servers"]), value
     call("POST", "/api/engine", {"engine": "caddy"}, expect=409)
 
+    # Both ways of updating nginx, each on some of the systems.
+    beside = "ID=debian" in Path("/etc/os-release").read_text()
     for name, channel in (("nginx", "distribution"), ("caddy", "project")):
         print(f"install {name}", flush=True)
         install(name, channel)
         working("haproxy" if name == "nginx" else "nginx")
+        if name == "nginx":
+            udp_beside_haproxy()
+            if beside:
+                print("update nginx while it runs next to HAProxy", flush=True)
+                install(name, "project")
+                working("haproxy")
         switch(name)
         working(name)
         manage(name)
-        print(f"update {name} while it is in use", flush=True)
-        install(name, "project")
-        working(name)
+        if name != "nginx" or not beside:
+            print(f"update {name} while it is in use", flush=True)
+            install(name, "project")
+            working(name)
 
     print("a switch that nobody confirms is undone", flush=True)
     switch("nginx", confirm_seconds=10)
@@ -219,10 +325,12 @@ def main() -> None:
         call("POST", "/api/changes/apply", {}, expect=400)
         working("caddy")
     call("POST", "/api/changes/discard", {})
+    taken_udp_port("caddy")
 
     print("back to HAProxy and its own update", flush=True)
     switch("haproxy")
     working("haproxy")
+    taken_udp_port("haproxy")
     install("haproxy", "project")
     working("haproxy")
     manage_again = call("POST", "/api/changes/apply", {})

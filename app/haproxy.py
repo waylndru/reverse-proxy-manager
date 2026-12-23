@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from . import certificate_sets, models, protection
 from .privileged import PrivilegedOperationError, run_helper
-from .safety import bind_addresses_overlap, tls_domains_overlap
+from .safety import bind_addresses_overlap, protocols, tls_domains_overlap
 
 HAPROXY_CONFIG = "/etc/haproxy/haproxy.cfg"
 SERVICE_GROUP = "haproxy-manager"
@@ -247,6 +247,7 @@ def collect(db: Session) -> Topology:
         for other in frontends[index + 1:]:
             if (
                 frontend.bind_port == other.bind_port
+                and protocols(frontend) & protocols(other)
                 and bind_addresses_overlap(frontend.bind_address, other.bind_address)
             ):
                 raise ValueError(
@@ -267,6 +268,7 @@ def collect(db: Session) -> Topology:
                 continue
             if (
                 other.bind_port == internal_port
+                and other.mode != "udp"
                 and bind_addresses_overlap("127.0.0.1", other.bind_address)
             ):
                 raise ValueError(
@@ -305,6 +307,9 @@ def collect(db: Session) -> Topology:
     for fe in frontends:
         if fe.default_backend and not fe.default_backend.enabled:
             raise ValueError(f"Frontend '{fe.name}' references disabled backend '{fe.default_backend.name}'")
+        for backend in [fe.default_backend, *(rule.backend for rule in fe.routing_rules)]:
+            if backend and (backend.mode == "udp") != (fe.mode == "udp"):
+                raise ValueError(f"'{fe.name}' and '{backend.name}' must either both be UDP or neither of them")
         for rule in fe.routing_rules:
             if rule.backend and not rule.backend.enabled:
                 raise ValueError(f"Frontend '{fe.name}' references disabled backend '{rule.backend.name}'")
@@ -323,6 +328,8 @@ def collect(db: Session) -> Topology:
 def generate_config(db: Session) -> str:
     gc = get_global_defaults(db)
 
+    topology = collect(db)
+    http3 = any(fe.http3 and fe.mode == "http" and fe.ssl_enabled for fe in topology.frontends) and _has_quic()
     config_lines = []
 
     config_lines.append("global")
@@ -341,6 +348,9 @@ def generate_config(db: Session) -> str:
     config_lines.append(f"    daemon")
     config_lines.append(f"    maxconn {gc.get('global_maxconn', '50000')}")
     config_lines.extend(f"    {line}" for line in TLS_DEFAULTS)
+    if http3:
+        # Builds with the OpenSSL of the system only speak QUIC when told so.
+        config_lines.append("    limited-quic")
     if gc.get("global_extra"):
         config_lines.append(gc["global_extra"])
     config_lines.append("")
@@ -377,8 +387,9 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    stats auth {stats_user}:{stats_pass}")
         config_lines.append("")
 
-    topology = collect(db)
-    frontends, backends = topology.frontends, topology.backends
+    # HAProxy has no UDP: these entries are described at the end for the nginx beside it.
+    frontends = [item for item in topology.frontends if item.mode != "udp"]
+    backends = [item for item in topology.backends if item.mode != "udp"]
     passthrough_routes = topology.passthrough_routes
     routes_by_frontend = topology.routes_by_frontend
     acme_routes_by_frontend = topology.acme_routes_by_frontend
@@ -435,16 +446,23 @@ def generate_config(db: Session) -> str:
             bind_line += " accept-proxy"
         if fe.ssl_enabled:
             if fe.ssl_crt_list:
-                bind_line += f" ssl crt-list {_write_frontend_crt_list(fe)}"
+                tls_options = f" ssl crt-list {_write_frontend_crt_list(fe)}"
             else:
-                bind_line += f" ssl crt {fe.ssl_cert.combined_path}"
+                tls_options = f" ssl crt {fe.ssl_cert.combined_path}"
             if fe.ssl_strict_sni:
-                bind_line += " strict-sni"
+                tls_options += " strict-sni"
+            bind_line += tls_options
             if fe.mode == "http":
                 bind_line += " alpn h2,http/1.1"
         config_lines.append(bind_line)
+        with_http3 = http3 and fe.http3 and fe.mode == "http" and fe.ssl_enabled
+        if with_http3:
+            family = "quic6" if ":" in fe.bind_address else "quic4"
+            config_lines.append(f"    bind {family}@{fe.bind_address}:{fe.bind_port}{tls_options} alpn h3")
 
         config_lines.append(f"    mode {fe.mode}")
+        if with_http3:
+            config_lines.append(f"    http-after-response set-header alt-svc {alt_svc(fe.bind_port)}")
         if fe.maxconn:
             config_lines.append(f"    maxconn {fe.maxconn}")
         if not routes:
@@ -597,7 +615,45 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    server acme 127.0.0.1:8402")
         config_lines.append("")
 
+    config_lines.extend(_companion_lines(topology, gc))
     return "\n".join(config_lines)
+
+
+COMPANION_PREFIX = "#udp "
+
+
+def alt_svc(port: int) -> str:
+    """Tells browsers that the site also speaks HTTP/3. Remembered for an hour only,
+    so that switching it off does not leave them knocking for long."""
+    return f"'h3=\":{port}\"; ma=3600'"
+
+
+def _has_quic() -> bool:
+    from . import engines
+
+    return engines.supports_http3("haproxy")
+
+
+def _companion_lines(topology: Topology, values: dict) -> list[str]:
+    """What the nginx beside HAProxy does. It travels inside this file, so that
+    reviews, restore points and rollbacks cover it as well."""
+    from .engines import nginx, plan
+
+    text = nginx.generate_datagrams(plan.datagrams(topology, values))
+    if not text:
+        return []
+    return [
+        "# HAProxy cannot carry UDP. The manager runs nginx next to it with these lines:",
+        *(f"{COMPANION_PREFIX}{line}" for line in text.splitlines() if line.strip()), "",
+    ]
+
+
+def companion_config(config: str) -> str:
+    """The configuration of the nginx beside HAProxy; empty without UDP entries."""
+    lines = [
+        line.removeprefix(COMPANION_PREFIX) for line in config.split("\n") if line.startswith(COMPANION_PREFIX)
+    ]
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def validate_config(config_text: str) -> tuple[bool, str]:

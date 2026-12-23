@@ -8,6 +8,12 @@ from .common import _next_clone_name, protection_values
 router = APIRouter()
 
 
+def _refuse_name_of_entry(db: Session, name: str) -> None:
+    """HAProxy 3.3 no longer accepts an entry and a service with the same name."""
+    if db.query(models.Frontend).filter_by(name=name).first():
+        raise HTTPException(400, f"An entry point is already called '{name}'; give the service another name")
+
+
 @router.get("/api/backends", response_model=list[schemas.BackendOut])
 def list_backends(db: Session = Depends(get_db)):
     return db.query(models.Backend).all()
@@ -18,13 +24,14 @@ def create_backend(data: schemas.BackendCreate, db: Session = Depends(get_db)):
     existing = db.query(models.Backend).filter(models.Backend.name == data.name).first()
     if existing:
         raise HTTPException(400, f"Backend '{data.name}' already exists")
+    _refuse_name_of_entry(db, data.name)
 
     be = models.Backend(
         name=data.name, mode=data.mode, balance=data.balance,
         health_check=data.health_check, health_check_interval=data.health_check_interval,
         health_check_uri=data.health_check_uri, ssl_to_backend=data.ssl_to_backend,
         ssl_verify=data.ssl_verify, ssl_server_name=data.ssl_server_name,
-        sticky_sessions=data.sticky_sessions, enabled=data.enabled,
+        sticky_sessions=data.sticky_sessions, udp_timeout=data.udp_timeout, enabled=data.enabled,
         extra_config=data.extra_config, extra_nginx=data.extra_nginx, extra_caddy=data.extra_caddy,
         **protection_values(data, None),
     )
@@ -51,10 +58,12 @@ def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = D
     ).first()
     if dup:
         raise HTTPException(400, f"Backend '{data.name}' already exists")
+    if data.name != be.name:
+        _refuse_name_of_entry(db, data.name)
 
     for key in ["name", "mode", "balance", "health_check", "health_check_interval",
                 "health_check_uri", "ssl_to_backend", "ssl_verify", "ssl_server_name",
-                "sticky_sessions", "enabled", "extra_config",
+                "sticky_sessions", "udp_timeout", "enabled", "extra_config",
                 "extra_nginx", "extra_caddy"]:
         setattr(be, key, getattr(data, key))
     for key, value in protection_values(data, be).items():
@@ -101,7 +110,7 @@ def clone_backend(backend_id: int, db: Session = Depends(get_db)):
         ssl_to_backend=source.ssl_to_backend,
         ssl_verify=source.ssl_verify,
         ssl_server_name=source.ssl_server_name,
-        sticky_sessions=source.sticky_sessions,
+        sticky_sessions=source.sticky_sessions, udp_timeout=source.udp_timeout,
         enabled=False,
         extra_config=source.extra_config,
         extra_nginx=source.extra_nginx, extra_caddy=source.extra_caddy,
