@@ -308,7 +308,8 @@ class Writer:
     def _dial(self, service: Service) -> dict:
         upstreams = []
         for server in service.servers:
-            upstream: dict = {"dial": [_target(server.address, server.port)]}
+            network = "udp/" if service.backend.mode == "udp" else ""
+            upstream: dict = {"dial": [network + _target(server.address, server.port)]}
             if server.max_connections:
                 upstream["max_connections"] = server.max_connections
             if server.ssl or service.backend.ssl_to_backend:
@@ -321,10 +322,11 @@ class Writer:
 
     @staticmethod
     def _listen(frontend) -> str:
+        network = "udp" if frontend.mode == "udp" else "tcp"
         # Without a network of its own "0.0.0.0" would open the port on IPv6 as well.
         if frontend.bind_address in {"*", "0.0.0.0", ""}:
-            return f"tcp4/0.0.0.0:{frontend.bind_port}"
-        return f"tcp/{_target(frontend.bind_address.strip('[]'), frontend.bind_port)}"
+            return f"{network}4/0.0.0.0:{frontend.bind_port}"
+        return f"{network}/{_target(frontend.bind_address.strip('[]'), frontend.bind_port)}"
 
     def site(self, site: Site) -> dict:
         frontend = site.frontend
@@ -368,13 +370,15 @@ class Writer:
             routes.append(_route([{"handler": "subroute", "routes": self.service(site.default, site)}], None, True))
         routes.append(_route([{"handler": "static_response", "status_code": 503}]))
         server: dict = {
-            "listen": [self._listen(frontend)], "routes": routes, "protocols": ["h1", "h2"],
+            "listen": [self._listen(frontend)], "routes": routes, "protocols": ["h1", "h2", *(["h3"] if site.http3 else [])],
             "read_header_timeout": self.plan.timeout("client") * MILLISECOND,
             "idle_timeout": self.plan.timeout("client") * MILLISECOND,
             "automatic_https": {"disable": True}, "logs": {"default_logger_name": frontend.name},
         }
         if site.tls:
-            server["tls_connection_policies"] = self._policies(site, alpn=["h2", "http/1.1"])
+            server["tls_connection_policies"] = self._policies(
+                site, alpn=[*(["h3"] if site.http3 else []), "h2", "http/1.1"]
+            )
         if site.passthrough:
             server["listener_wrappers"] = [{"wrapper": "layer4", "routes": [
                 _route([

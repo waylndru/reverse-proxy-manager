@@ -1,4 +1,4 @@
-"""Checks servers for nginx and Caddy the way HAProxy does it by itself."""
+"""Checks servers for nginx and Caddy the way HAProxy does it by itself, and UDP servers for all."""
 
 import re
 import socket
@@ -23,8 +23,11 @@ def _seconds(value: str) -> float:
 
 def wanted() -> dict[str, dict]:
     """Everything the running configuration asks to check, by "service/server"."""
-    tables = applied.tables()
-    backends = {row["id"]: row for row in tables.get("backends", []) if row["enabled"]}
+    tables, checks_itself = applied.tables(), live() == "haproxy"
+    backends = {
+        row["id"]: row for row in tables.get("backends", [])
+        if row["enabled"] and (row["mode"] == "udp" or not checks_itself)
+    }
     result = {}
     for server in tables.get("servers", []):
         backend = backends.get(server["backend_id"])
@@ -33,10 +36,11 @@ def wanted() -> dict[str, dict]:
                 "address": server["address"].strip("[]"), "port": server["port"],
                 "every": _seconds(backend["health_check_interval"]),
                 "tls": bool(server["ssl"] or backend["ssl_to_backend"]),
+                "udp": backend["mode"] == "udp",
                 "path": backend["health_check_uri"] if backend["mode"] == "http" and backend["health_check"] else "",
             }
     for route in tables.get("passthrough_routes", []):
-        if route["enabled"] and route["health_check"]:
+        if route["enabled"] and route["health_check"] and not checks_itself:
             result[f"hpm_pt_tls_{route['id']}/passthrough_target"] = {
                 "address": route["target_address"], "port": route["target_port"], "every": 2.0,
                 "tls": False, "path": "",
@@ -44,9 +48,29 @@ def wanted() -> dict[str, dict]:
     return result
 
 
+def _datagram(address: str, port: int, timeout: float) -> tuple[bool, str, str]:
+    """There is no connection to try. A closed port is reported by the system of the
+    server; silence is normal, because most services ignore an empty packet."""
+    try:
+        family, _kind, _protocol, _name, target = socket.getaddrinfo(address, port, type=socket.SOCK_DGRAM)[0]
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(timeout)
+            probe.connect(target)
+            probe.send(b"")
+            probe.recv(1)
+    except TimeoutError:
+        pass
+    except OSError as exc:
+        return False, "L4CON", exc.strerror or str(exc)
+    return True, "L4OK", ""
+
+
 def look(item: dict) -> tuple[bool, str, str]:
     """Whether the server is fine, a code like the ones of HAProxy, and words."""
     timeout = min(TIMEOUT, item["every"])
+    if item.get("udp"):
+        # Long enough for the network to notice that the whole machine is gone.
+        return _datagram(item["address"], item["port"], min(4.0, timeout))
     if not item["path"]:
         try:
             socket.create_connection((item["address"], item["port"]), timeout).close()
@@ -84,9 +108,11 @@ class Prober:
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix="health") as pool:
             while True:
                 try:
-                    if live() == "haproxy":
-                        self.states = {}
-                        self._wake.wait(30)
+                    if not wanted():
+                        changed, self.states = bool(self.states), {}
+                        if changed:
+                            runtime.sync()
+                        self._wake.wait(30 if live() == "haproxy" else 5)
                     elif self.round(pool):
                         runtime.sync()
                 except Exception as exc:  # keep checking after any surprise

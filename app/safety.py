@@ -22,6 +22,13 @@ def bind_addresses_overlap(left: str, right: str) -> bool:
     return left == right or left in WILDCARD_BINDS or right in WILDCARD_BINDS
 
 
+def protocols(frontend) -> set[str]:
+    """What an entry listens for on its port. HTTP/3 comes over UDP."""
+    if frontend.mode == "udp":
+        return {"udp"}
+    return {"tcp", "udp"} if frontend.http3 and frontend.ssl_enabled else {"tcp"}
+
+
 def tls_domains_overlap(left: str, right: str) -> bool:
     left = left.lower().rstrip(".")
     right = right.lower().rstrip(".")

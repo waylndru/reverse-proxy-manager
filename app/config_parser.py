@@ -197,7 +197,7 @@ def _parse_global(lines: list[str], warnings: list[str]) -> dict:
     for line in lines:
         if re.fullmatch(r"maxconn \d+", line):
             values["global_maxconn"] = line.split()[1]
-        elif line in MANAGED_GLOBAL or line in TLS_DEFAULTS:
+        elif line in MANAGED_GLOBAL or line in TLS_DEFAULTS or line == "limited-quic":
             continue
         elif line.startswith(UNMANAGEABLE_GLOBAL):
             warnings.append(f"global: '{line}' is managed by Reverse Proxy Manager and was not imported")
@@ -234,10 +234,10 @@ def _merge_terminated(lines: list[str], terminated: dict[str, list[str]]) -> lis
     for line in lines:
         match = re.fullmatch(r"default_backend hpm_tls_terminate_(\d+)", line)
         if match and match[1] in terminated:
-            address = next(item.split()[1] for item in lines if item.startswith("bind "))
+            address = next(item.split()[1] for item in lines if item.startswith("bind ") and "quic" not in item)
             return [
                 " ".join(["bind", address, *(word for word in item.split()[2:] if word != "accept-proxy")])
-                if item.startswith("bind ")
+                if item.startswith("bind ") and "@" not in item.split()[1]
                 else item
                 for item in terminated[match[1]]
             ]
@@ -343,9 +343,12 @@ def _parse_frontend(
     maxconn = default_maxconn
     default_backend = None
     binds: list[dict] = []
+    quic_ports: set[int] = set()
     acls: dict[str, list[str]] = {}
     for line in lines:
-        if line.startswith("bind "):
+        if match := re.fullmatch(r"bind quic[46]@\S*:(\d+) ssl .*", line):
+            quic_ports.add(int(match[1]))
+        elif line.startswith("bind "):
             binds.extend(_parse_bind(line, name, warnings))
         elif line.startswith("mode "):
             mode = line.split()[1]
@@ -395,6 +398,8 @@ def _parse_frontend(
             "capture request header Host len 100", "capture request header User-Agent len 160",
         }:
             continue
+        elif quic_ports and re.match(r"http-(after-)?response set-header alt-svc ", line, re.IGNORECASE):
+            continue
         elif line == ("option httplog" if mode == "http" else "option tcplog"):
             continue
         else:
@@ -421,6 +426,7 @@ def _parse_frontend(
             "name": name if index == 0 else f"{name}_{index + 1}",
             "mode": mode,
             "http_to_https": http_to_https and not bind["ssl_enabled"],
+            "http3": bind["ssl_enabled"] and bind["bind_port"] in quic_ports,
             "maxconn": maxconn,
             "enabled": True,
             "default_backend_name": default_backend,

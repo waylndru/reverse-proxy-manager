@@ -58,7 +58,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
     if "://" not in url:
         url = f"https://{url}"
     parts = urlsplit(url)
-    if parts.scheme not in {"http", "https", "tcp"} or not parts.hostname:
+    if parts.scheme not in {"http", "https", "tcp", "udp"} or not parts.hostname:
         raise ValueError("Enter an address such as https://app.example.com/path")
     if source:
         ipaddress.ip_address(source)
@@ -77,11 +77,16 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         "steps": steps, "outcome": None, "backend": None, "frontend": None, "live": None,
     }
 
+    udp = parts.scheme == "udp"
     frontend = next((
         item for item in db.query(models.Frontend).filter_by(enabled=True, bind_port=port)
+        if (item.mode == "udp") == udp
     ), None)
     if not frontend:
-        disabled = db.query(models.Frontend).filter_by(enabled=False, bind_port=port).first()
+        disabled = next((
+            item for item in db.query(models.Frontend).filter_by(enabled=False, bind_port=port)
+            if (item.mode == "udp") == udp
+        ), None)
         step("no_listener", "fail", port=port, disabled=disabled.name if disabled else None)
         result["outcome"] = "refused"
         return result
@@ -143,6 +148,10 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         step("passthrough", name=passthrough.name,
              address=f"{passthrough.target_address}:{passthrough.target_port}")
         result["outcome"] = "passthrough"
+    elif udp:
+        if frontend.default_backend:
+            step("default", name=frontend.default_backend.name)
+        finish(frontend.default_backend)
     elif frontend.ssl_enabled and not tls:
         step("plain_on_tls", "fail")
         result["outcome"] = "400"

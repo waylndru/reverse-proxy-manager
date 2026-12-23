@@ -136,7 +136,9 @@ def start(db: Session, value: str) -> dict:
     known = {
         (server.address, server.port): server.backend.name for server in db.query(models.Server)
     }
-    own_ports = {port for (port,) in db.query(models.Frontend.bind_port).filter_by(enabled=True)}
+    own_ports = {port for (port,) in db.query(models.Frontend.bind_port).filter(
+        models.Frontend.enabled.is_(True), models.Frontend.mode != "udp"
+    )}
     stats = db.query(models.GlobalConfig).filter_by(key="stats_port").first()
     own_ports |= {int(os.environ.get("PORT", "8888")), int(stats.value) if stats else 8404}
     with _lock:

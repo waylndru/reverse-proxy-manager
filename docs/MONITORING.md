@@ -11,7 +11,7 @@
 nginx and Caddy have no such socket. For them requests and bytes are counted
 from the access log, open connections come from the system, and the manager
 checks the servers itself: three failures take a server out, two answers bring it
-back.
+back. UDP ports are counted and checked this way for HAProxy too.
 
 The socket has the `user` level: it can read statistics and nothing else.
 Draining or stopping a server goes through the privileged helper.

@@ -215,7 +215,7 @@ class ProtectionFields(StrictModel):
 
 class BackendCreate(ProtectionFields):
     name: str
-    mode: Literal["http", "tcp"] = "http"
+    mode: Literal["http", "tcp", "udp"] = "http"
     balance: Literal["roundrobin", "leastconn", "source", "uri", "first", "random"] = "roundrobin"
     health_check: bool = True
     health_check_interval: str = "5s"
@@ -224,6 +224,7 @@ class BackendCreate(ProtectionFields):
     ssl_verify: bool = False
     ssl_server_name: str = ""
     sticky_sessions: bool = False
+    udp_timeout: int = Field(default=60, ge=1, le=86_400)
     enabled: bool = True
     extra_config: str = ""
     extra_nginx: str = ""
@@ -249,6 +250,16 @@ class BackendCreate(ProtectionFields):
         if value and not SERVER_NAME_RE.fullmatch(value):
             raise ValueError("ssl_server_name must be a host name")
         return value
+
+    @model_validator(mode="after")
+    def validate_datagrams(self):
+        if self.mode == "udp":
+            # HAProxy never sees these packets, and there is no TLS over them to end.
+            self.extra_config = ""
+            self.ssl_to_backend = self.ssl_verify = self.sticky_sessions = False
+            for server in self.servers:
+                server.ssl = False
+        return self
 
     @model_validator(mode="after")
     def validate_ssl_verification(self):
@@ -281,6 +292,7 @@ class BackendOut(BaseModel):
     ssl_to_backend: bool
     ssl_verify: bool
     ssl_server_name: str
+    udp_timeout: int = 60
     sticky_sessions: bool
     enabled: bool
     extra_config: str
@@ -346,7 +358,7 @@ class FrontendCreate(StrictModel):
     name: str
     bind_address: str = "*"
     bind_port: int = Field(ge=1, le=65535)
-    mode: Literal["http", "tcp"] = "http"
+    mode: Literal["http", "tcp", "udp"] = "http"
     ssl_enabled: bool = False
     ssl_cert_id: Optional[int] = None
     ssl_crt_list: bool = False
@@ -355,6 +367,7 @@ class FrontendCreate(StrictModel):
     ssl_default_certificate_id: Optional[int] = None
     ssl_strict_sni: bool = False
     http_to_https: bool = False
+    http3: bool = False
     default_backend_id: Optional[int] = None
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
@@ -377,6 +390,13 @@ class FrontendCreate(StrictModel):
 
     @model_validator(mode="after")
     def validate_ssl_configuration(self):
+        if self.mode == "udp":
+            if self.routing_rules:
+                raise ValueError("A UDP entry has no names to choose by: it leads to one service")
+            self.ssl_enabled = self.ssl_crt_list = self.http_to_https = False
+            self.ssl_cert_id = None
+            self.extra_config = ""
+        self.http3 = self.http3 and self.mode == "http" and self.ssl_enabled
         if len(set(self.ssl_certificate_ids)) != len(self.ssl_certificate_ids):
             raise ValueError("ssl_certificate_ids must be unique")
         if any(item <= 0 for item in self.ssl_certificate_ids):
@@ -423,6 +443,7 @@ class FrontendOut(BaseModel):
     ssl_default_certificate_id: Optional[int] = None
     ssl_strict_sni: bool = False
     http_to_https: bool
+    http3: bool = False
     default_backend_id: Optional[int] = None
     maxconn: int
     enabled: bool
@@ -455,6 +476,7 @@ class FrontendImport(StrictModel):
     ssl_crt_list: bool = False
     ssl_strict_sni: bool = False
     http_to_https: bool = False
+    http3: bool = False
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
     extra_config: str = ""
@@ -910,6 +932,20 @@ class ServicePublish(ProtectionFields):
         if not value.startswith("/") or any(char.isspace() for char in value) or len(value) > 255:
             raise ValueError("path must start with / and contain no spaces")
         return value
+
+
+class PortPublish(StrictModel):
+    """A TCP or UDP port that leads to one server, in one step."""
+
+    name: str
+    protocol: Literal["tcp", "udp", "both"] = "udp"
+    port: int = Field(ge=1, le=65535)
+    address: str
+    target_port: int = Field(ge=1, le=65535)
+    udp_timeout: int = Field(default=60, ge=1, le=86_400)
+    allow_networks: str = Field(default="", max_length=1200)
+
+    _validate_name = field_validator("name")(_haproxy_name)
 
 
 EngineName = Literal["haproxy", "nginx", "caddy"]

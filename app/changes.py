@@ -18,6 +18,7 @@ IGNORED_FIELDS = {
     "id", "created_at", "updated_at", "frontend_id", "backend_id", "priority",
     "title", "status_page",
 }
+NEW_FIELDS = {"udp_timeout": 60}
 SECRET_FIELDS = {"stats_pass", "auth_users"}
 SETTLE_SECONDS = 1.5
 
@@ -106,7 +107,7 @@ def compare_states(before: dict, after: dict) -> list[dict]:
             if left == right:
                 continue
             # Columns introduced by an update are absent from older snapshots.
-            if field not in old[key] and not right:
+            if field not in old[key] and (not right or NEW_FIELDS.get(field) == right):
                 continue
             secret = field in SECRET_FIELDS or name in SECRET_FIELDS
             fields.append({

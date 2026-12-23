@@ -43,9 +43,9 @@ class GeneratedConfigTests(ServiceFixture):
         nginx, caddy = engines.generate(self.db, "nginx"), engines.generate(self.db, "caddy")
         helper.check_nginx_policy(nginx)
         helper.check_caddy_policy(caddy)
-        self.assertEqual(helper.needed_ports("nginx", nginx), {80})
-        self.assertEqual(helper.needed_ports("caddy", caddy), {80})
-        self.assertIn(80, helper.needed_ports("haproxy", engines.generate(self.db, "haproxy")))
+        self.assertEqual(helper.needed_sockets("nginx", nginx), {("tcp", "", 80)})
+        self.assertEqual(helper.needed_sockets("caddy", caddy), {("tcp", "", 80)})
+        self.assertIn(("tcp", "", 80), helper.needed_sockets("haproxy", engines.generate(self.db, "haproxy")))
 
     def test_an_empty_manager_is_valid_too(self):
         self.db.query(models.RoutingRule).delete()
@@ -168,6 +168,7 @@ class HealthTests(unittest.TestCase):
         seen = []
         with (
             patch.object(health.applied, "tables", return_value={**TABLES, "servers": TABLES["servers"][:1]}),
+            patch.object(health, "live", return_value="nginx"),
             patch.object(health, "look", side_effect=lambda item: (next(answers), "L7OK", "200")),
             health.ThreadPoolExecutor(1) as pool,
         ):

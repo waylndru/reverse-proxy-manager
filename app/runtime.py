@@ -67,6 +67,11 @@ def _load_chosen() -> None:
 _load_chosen()
 
 
+def forget_chosen() -> None:
+    _chosen.clear()
+    CHOSEN_PATH.unlink(missing_ok=True)
+
+
 def server_state(backend: str, server: str) -> str:
     return _chosen.get(f"{backend}/{server}", "ready")
 
@@ -93,14 +98,18 @@ def active_config(name: str, config: str, fresh: bool = False) -> str:
     with SessionLocal() as db:
         blocked = sorted(_network(address) for address in blocked_addresses(db))
     if fresh:
-        _chosen.clear()
-        CHOSEN_PATH.unlink(missing_ok=True)
+        forget_chosen()
     return engines.activate(name, config, blocked, set() if fresh else _out_of_use())
 
 
 def _push(name: str) -> bool:
-    """Give the server the current lists if they differ from what it runs."""
+    """Give the server the current lists if they differ from what it runs.
+
+    "udp" is the nginx beside HAProxy, which only exists when there are UDP entries.
+    """
     config = engines.read_live()
+    if name == "udp" and not (config := haproxy.companion_config(config)):
+        return True
     if not config:
         return False
     active = active_config(name, config)
@@ -111,13 +120,30 @@ def _push(name: str) -> bool:
             return True
     except OSError:
         pass
+    if name == "udp":
+        run_helper("udp-runtime", json_input={"active": active}, timeout=40)
+        return True
     run_helper("engine-runtime", json_input={"engine": name, "active": active}, timeout=40)
     return True
+
+
+def _is_datagram(backend: str) -> bool:
+    return any(row["name"] == backend and row["mode"] == "udp" for row in applied.tables().get("backends", []))
+
+
+def _push_datagrams() -> bool:
+    try:
+        return _push("udp")
+    except (PrivilegedOperationError, subprocess.TimeoutExpired, ValueError) as exc:
+        print(f"UDP next to HAProxy: {exc}", flush=True)
+        return False
 
 
 def set_server(backend: str, server: str, state: str) -> str:
     """Drain, stop or resume one server until the next apply."""
     name = engines.live()
+    if name == "haproxy" and _is_datagram(backend):
+        name = "udp"
     if name == "haproxy":
         return run_helper(
             "server-state", json_input={"backend": backend, "server": server, "state": state}, timeout=10
@@ -143,6 +169,9 @@ def update(table: str, *, add: list[str] = (), remove: list[str] = ()) -> bool:
         except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
             print(f"blocked clients: {exc}", flush=True)
             return False
+    if table == protection.BLOCKED_TABLE:
+        with _lock:
+            _push_datagrams()
     try:
         run_helper("runtime-table", json_input={
             "table": table, "set": list(add), "clear": list(remove), "reset": False,
@@ -156,6 +185,8 @@ def update(table: str, *, add: list[str] = (), remove: list[str] = ()) -> bool:
 def sync(force: bool = False) -> bool:
     """Refill every table whose size differs; returns whether blocking works."""
     global enforced
+    if force:
+        prober.wake()  # there may be new servers to look at
     with _lock, SessionLocal() as db:
         now = auth.utcnow()
         db.query(models.RevokedPortalSession).filter(
@@ -174,6 +205,7 @@ def sync(force: bool = False) -> bool:
                 print(f"runtime state: {exc}", flush=True)
                 enforced = False
             return enforced
+        _push_datagrams()
         try:
             sizes = table_sizes()
         except (OSError, ValueError):

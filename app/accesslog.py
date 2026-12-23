@@ -49,6 +49,7 @@ def parse_line(line: str) -> dict | None:
             "status": int(match["status"]), "bytes": int(match["bytes"]),
             "ms": max(0, int(match["ta"])), "wait": int(match["tr"]), "term": match["term"],
             "host": host, "ua": _decode(captures[1]) if len(captures) > 1 else "",
+            "http": logs.http_version(request[2] if len(request) > 2 else ""),
             "method": method, "path": _decode(path.partition("?")[0])[:300],
         }
     match = TCP_RE.search(line)
@@ -128,7 +129,7 @@ class AccessLog:
             if backend and entry["be"] != backend:
                 continue
             if text and text not in (
-                f"{entry['ip']} {entry['host']}{entry['path']} {entry['method']} "
+                f"{entry['ip']} {entry['host']}{entry['path']} {entry['method']} http/{entry.get('http')} "
                 f"{entry['be']} {entry['ua']}".lower()
             ):
                 continue
@@ -174,6 +175,7 @@ class AccessLog:
         errors: Counter = Counter()
         agents: Counter = Counter()
         statuses: Counter = Counter()
+        versions: Counter = Counter()
         for entry in entries:
             client = clients.setdefault(entry["ip"], {"count": 0, "bytes": 0, "errors": 0})
             client["count"] += 1
@@ -182,6 +184,8 @@ class AccessLog:
             if entry["type"] != "http":
                 continue
             statuses[f"{entry['status'] // 100}xx" if entry["status"] > 0 else "aborted"] += 1
+            if entry.get("http"):
+                versions[f"HTTP/{entry['http']}"] += 1
             paths[f"{entry['host']}{entry['path']}"] += 1
             if entry["status"] >= 400:
                 errors[f"{entry['status']} {entry['host']}{entry['path']}"] += 1
@@ -197,7 +201,7 @@ class AccessLog:
             "paths": paths.most_common(10),
             "errors": errors.most_common(10),
             "agents": agents.most_common(8),
-            "statuses": dict(statuses),
+            "statuses": dict(statuses), "versions": versions.most_common(),
         }
 
 

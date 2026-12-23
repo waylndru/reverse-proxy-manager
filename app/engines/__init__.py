@@ -25,7 +25,12 @@ ETC = Path("/etc/reverse-proxy-manager")
 # What the manager wrote, compared with the saved state to find changes.
 CONFIGS = {"nginx": ETC / "nginx" / "nginx.conf", "caddy": ETC / "caddy" / "caddy.json"}
 # What the server reads: the same with blocked clients and servers taken out of use.
-ACTIVE = {"nginx": ETC / "nginx" / "active.conf", "caddy": ETC / "caddy" / "active.json"}
+ACTIVE = {
+    "nginx": ETC / "nginx" / "active.conf", "caddy": ETC / "caddy" / "active.json",
+    # The nginx that carries UDP next to HAProxy.
+    "udp": ETC / "udp" / "active.conf",
+}
+NGINX = "/usr/sbin/nginx"
 WANTED = Path("/etc/systemd/system/multi-user.target.wants")
 
 
@@ -73,7 +78,13 @@ def _module(name: str):
 def generate(db: Session, name: str | None = None) -> str:
     name = name or selected(db)
     if name == "haproxy":
-        return haproxy.generate_config(db)
+        config = haproxy.generate_config(db)
+        if haproxy.companion_config(config) and not Path(NGINX).is_file():
+            raise ValueError(
+                "HAProxy cannot carry UDP by itself. Install nginx in Settings, Web server: "
+                "it will run next to HAProxy for the UDP entry points only"
+            )
+        return config
     from . import plan
 
     return _module(name).generate(plan.build(db, name))
@@ -83,10 +94,14 @@ def notes(db: Session, name: str) -> list[dict]:
     """What would not be carried over to this server exactly."""
     if name == "haproxy":
         return [
+            {"kind": "ignored", "code": "http3", "name": item.name, "text": ""}
+            for item in db.query(models.Frontend).filter_by(enabled=True, http3=True)
+            if not supports_http3(name)
+        ] + [
             {"kind": "ignored", "code": "native", "name": item.name, "text": ""}
             for model in (models.Frontend, models.Backend)
             for item in db.query(model).filter_by(enabled=True)
-            if (item.extra_nginx or item.extra_caddy) and not item.extra_config
+            if (item.extra_nginx or item.extra_caddy) and not item.extra_config and item.mode != "udp"
         ]
     from . import plan
 
@@ -100,7 +115,7 @@ def notes(db: Session, name: str) -> list[dict]:
 
 
 def activate(name: str, config: str, blocked: list[str], down: set[str]) -> str:
-    return _module(name).activate(config, blocked, down)
+    return _module("nginx" if name == "udp" else name).activate(config, blocked, down)
 
 
 def _run(command: str, **options) -> tuple[bool, str]:
@@ -126,6 +141,8 @@ def apply(name: str, config: str, reload_service: bool, take_over: bool = False)
     from .. import runtime
 
     if name == "haproxy" and live() == "haproxy" and not take_over:
+        # Like the servers of HAProxy itself, UDP servers are all in use again.
+        runtime.forget_chosen()
         operation = haproxy.apply_and_reload_config if reload_service else haproxy.apply_config
         return operation(config)
     if live() != name:
@@ -173,6 +190,26 @@ def version(name: str) -> str:
         return ""
     match = re.search(r"\d+\.\d+(?:\.\d+)*", result.stdout + result.stderr)
     return match[0] if match else ""
+
+
+_builds: dict[str, tuple[float, bool]] = {}
+
+
+def supports_http3(name: str) -> bool:
+    """Whether the installed build can speak QUIC."""
+    if name == "caddy":
+        return True
+    binary, option, mark = {
+        "haproxy": ("/usr/sbin/haproxy", "-vv", "+QUIC "), "nginx": (NGINX, "-V", "http_v3_module"),
+    }[name]
+    try:
+        changed = Path(binary).stat().st_mtime
+        if _builds.get(name, (0, False))[0] != changed:
+            result = subprocess.run([binary, option], capture_output=True, text=True, timeout=10, check=False)
+            _builds[name] = (changed, mark in result.stdout + result.stderr)
+        return _builds[name][1]
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def uses_file(path: str) -> bool:

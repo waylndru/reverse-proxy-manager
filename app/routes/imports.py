@@ -9,6 +9,7 @@ from .. import haproxy, models, schemas
 from ..config_parser import parse_haproxy_config, read_current_config
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
+from ..safety import protocols
 from .frontends import _frontend_bind_conflict
 
 router = APIRouter()
@@ -143,7 +144,9 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
                     f"Frontend '{data.name}' was imported as disabled: select its certificate "
                     f"(was {item['ssl_cert_path'] or 'not specified'}) and enable it"
                 )
-            if frontend.enabled and _frontend_bind_conflict(db, data.bind_address, data.bind_port):
+            if frontend.enabled and _frontend_bind_conflict(
+                db, data.bind_address, data.bind_port, wanted=protocols(data)
+            ):
                 frontend.enabled = False
                 warnings.append(
                     f"Frontend '{data.name}' was imported as disabled: its bind address is in use"

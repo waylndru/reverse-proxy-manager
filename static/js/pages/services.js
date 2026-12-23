@@ -11,7 +11,7 @@ const PROTECTION = {
 };
 export const newBackend = () => ({
   name: '', mode: 'http', balance: 'roundrobin', health_check: true, health_check_interval: '5s', health_check_uri: '/',
-  ssl_to_backend: false, ssl_verify: true, ssl_server_name: '', sticky_sessions: false, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '',
+  ssl_to_backend: false, ssl_verify: true, ssl_server_name: '', sticky_sessions: false, udp_timeout: 60, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '',
   ...PROTECTION, servers: [{ name: 'main', address: '', port: 80, weight: 100, max_connections: 0, check: true, ssl: false, enabled: true }],
 });
 const LOCAL = '10.0.0.0/8 172.16.0.0/12 192.168.0.0/16';
@@ -32,7 +32,7 @@ function ProtectionFields({ value, change, http = true }) {
         hint=${portal?.host ? t('Visitors sign in once at {host} and then open every service they are allowed to.', { host: portal.host }) : html`${t('The sign-in page has no address yet.')} <a href="#/people">${t('Set it up')}</a>`} />
       ${value.sso && html`<div class="form-grid"><div class="field"><span class="field-label">${t('Who may enter')}</span><${People} value=${value.sso_users} change=${sso_users => change({ sso_users })} users=${portal?.users || []} /></div>
         <${Field} label=${t('Open without signing in')} hint=${t('Paths for programs and phones that cannot sign in, separated with spaces')}><${Text} class="mono" value=${value.sso_open_paths} onInput=${sso_open_paths => change({ sso_open_paths })} placeholder="/api/ /webhook" /><//></div>`}</fieldset>`}
-    <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Everyone else gets error 403. Leave empty to let everyone in.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}>
+    <${Field} label=${t('Only these networks may enter')} hint=${html`${http ? t('Everyone else gets error 403. Leave empty to let everyone in.') : t('Everyone else is refused. Leave empty to let everyone in.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}>
       <${Text} class="mono" value=${value.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
     ${http && html`<fieldset><legend>${t('Password at the door')}</legend><p class="field-hint">${t('The browser asks for it before the application is reached.')}</p>
       ${users.map((user, index) => html`<div class="user-row" key=${index}><${Text} aria-label=${t('User name')} placeholder=${t('User name')} value=${user.username} onInput=${username => setUser(index, { username })} />
@@ -53,11 +53,13 @@ const CHECKS = {
 export function BackendForm({ value, change }) {
   const setServer = (index, patch) => change({ servers: value.servers.map((server, position) => (position === index ? { ...server, ...patch } : server)) });
   const http = value.mode === 'http';
+  const udp = value.mode === 'udp';
+  const own = store.live?.engine === 'haproxy' ? udp && 'nginx' : store.live?.engine;
   const tls = value.ssl_to_backend || value.servers.some(server => server.ssl);
   return html`<div class="stack">
     <div class="form-grid"><${Field} label=${t('Name')} hint=${t('Latin letters, digits, dot, dash')}><${Text} value=${value.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
       <${Field} label=${t('Name for people')} hint=${t('On the map, the sign-in page and the status page')}><${Text} value=${value.title} onInput=${title => change({ title })} maxlength="80" placeholder=${value.name} /><//>
-      <${Field} label=${t('Kind')}><${Select} value=${value.mode} onChange=${mode => change({ mode })} options=${[['http', t('Website or API (HTTP)')], ['tcp', t('Any other protocol (TCP)')]]} /><//></div>
+      <${Field} label=${t('Kind')}><${Select} value=${value.mode} onChange=${mode => change({ mode })} options=${[['http', t('Website or API (HTTP)')], ['tcp', t('Any other protocol (TCP)')], ['udp', t('Packets without connections (UDP)')]]} /><//></div>
     <fieldset><legend>${t('Servers')}</legend>
       ${value.servers.map((server, index) => html`<div class="server-row" key=${index}>
         <${Field} label=${t('Name')}><${Text} value=${server.name} onInput=${name => setServer(index, { name })} required /><//>
@@ -74,12 +76,14 @@ export function BackendForm({ value, change }) {
       ${http && html`<${Switch} checked=${value.sticky_sessions} onChange=${sticky_sessions => change({ sticky_sessions })} label=${t('Keep a visitor on one server')} />`}</div>`}
     <div class="form-grid">${http && html`<${Switch} checked=${value.health_check} onChange=${health_check => change({ health_check })} label=${t('Check with an HTTP request')} hint=${t('Otherwise only the connection is checked')} />
       ${value.health_check && html`<${Field} label=${t('Page to request')}><${Text} class="mono" value=${value.health_check_uri} onInput=${health_check_uri => change({ health_check_uri })} /><//>`}`}
-      <${Field} label=${t('Check every')}><${Text} class="mono" value=${value.health_check_interval} onInput=${health_check_interval => change({ health_check_interval })} /><//></div>
-    <div class="form-grid"><${Switch} checked=${value.ssl_to_backend} onChange=${ssl_to_backend => change({ ssl_to_backend })} label=${t('The servers expect HTTPS')} />
+      <${Field} label=${t('Check every')}><${Text} class="mono" value=${value.health_check_interval} onInput=${health_check_interval => change({ health_check_interval })} /><//>
+      ${udp && html`<${Field} label=${t('Forget a silent client after, seconds')} hint=${store.live?.engine === 'caddy' ? t('Caddy always waits 30 seconds') : t('Short for DNS, longer for VPN and games')}><${Num} min="1" max="86400" value=${value.udp_timeout} onInput=${udp_timeout => change({ udp_timeout })} required /><//>`}</div>
+    ${udp && html`<p class="field-hint">${t('A check notices only a closed port or a missing machine: most UDP programs do not answer strangers.')}</p>`}
+    ${!udp && html`<div class="form-grid"><${Switch} checked=${value.ssl_to_backend} onChange=${ssl_to_backend => change({ ssl_to_backend })} label=${t('The servers expect HTTPS')} />
       ${tls && html`<${Switch} checked=${value.ssl_verify} onChange=${ssl_verify => change({ ssl_verify })} label=${t('Verify their certificate')} hint=${t('Turn off for self-signed certificates')} />
         ${value.ssl_verify && html`<${Field} label=${t('Name in the certificate')} hint=${t('Required when servers are IP addresses')}><${Text} class="mono" value=${value.ssl_server_name} onInput=${ssl_server_name => change({ ssl_server_name })} placeholder="app.example.com" /><//>`}`}</div>
-    <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are; nginx and Caddy get a translation')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>
-    ${['nginx', 'caddy'].includes(store.live?.engine) && html`<${Field} wide label=${t('Own directives for {engine}')} hint=${t('Added to this service; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${store.live.engine}`]} onInput=${text => change({ [`extra_${store.live.engine}`]: text })} /><//>`}
+    <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are; nginx and Caddy get a translation')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>`}
+    ${own && html`<${Field} wide label=${t('Own directives for {name}', { name: own === 'nginx' ? 'nginx' : 'Caddy' })} hint=${udp ? t('Added to this service as they are') : t('Added to this service; when filled, they replace the translation of the HAProxy directives')}><${Area} class="mono" rows="4" value=${value[`extra_${own}`]} onInput=${text => change({ [`extra_${own}`]: text })} /><//>`}
     ${http && html`<${Switch} checked=${value.status_page} onChange=${status_page => change({ status_page })} label=${t('Show on the public status page')} />`}
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Service is switched on')} /></div>`;
 }
@@ -93,7 +97,7 @@ export const payload = value => cleanProtection(value);
 function Addresses({ backend }) {
   const { data: sites, reload } = useLoad(() => api('/sites'), []);
   useEffect(() => { const timer = setInterval(reload, 30000); return () => clearInterval(timer); }, []);
-  const entries = store.frontends.filter(frontend => (frontend.mode === 'http') === (backend.mode === 'http'));
+  const entries = store.frontends.filter(frontend => frontend.mode === backend.mode && frontend.mode !== 'udp');
   const [form, setForm] = useState({ frontend_id: (entries.find(item => item.ssl_enabled) || entries[0])?.id, host: '', path: '' });
   const list = addressesOf(backend);
   const add = async () => {
@@ -105,9 +109,9 @@ function Addresses({ backend }) {
   const remove = async rule => { if (await attempt(() => api(`/routes/${rule.id}`, 'DELETE'), t('Address removed'))) await refresh(); };
   return html`<section><h2>${t('Addresses')}</h2>
     ${list.length ? html`<ul class="stops">${list.map(({ frontend, rule }) => {
-      const scheme = frontend.mode === 'tcp' ? 'tcp' : frontend.ssl_enabled ? 'https' : 'http';
+      const scheme = frontend.mode !== 'http' ? frontend.mode : frontend.ssl_enabled ? 'https' : 'http';
       const usual = frontend.bind_port === (scheme === 'https' ? 443 : 80) ? '' : `:${frontend.bind_port}`;
-      const url = rule && scheme !== 'tcp' && (rule.rule_type === 'host' || rule.match_host) ? `${scheme}://${rule.match_host || rule.match_value}${usual}${rule.rule_type === 'host' ? '' : rule.match_value}` : '';
+      const url = rule && frontend.mode === 'http' && (rule.rule_type === 'host' || rule.match_host) ? `${scheme}://${rule.match_host || rule.match_value}${usual}${rule.rule_type === 'host' ? '' : rule.match_value}` : '';
       const site = rule && sites?.find(item => item.host === (rule.match_host || rule.match_value) && item.backend === backend.name && item.port === frontend.bind_port);
       return html`<li key=${rule?.id || `d${frontend.id}`} class=${site && !site.ok ? 'bad' : ''}><div>${url ? html`<a class="stop-title" href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)}</a>` : html`<b class="stop-title">${rule ? ruleLabel(rule) : t('everything else')}</b>`}
           <small>${t('through')} <a href="#/entries/${frontend.id}">${frontend.name}, ${kindOf(frontend)} ${frontend.bind_port}</a></small></div>
@@ -128,7 +132,7 @@ function Servers({ backend }) {
       const state = states[server.name];
       const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready';
       const tone = mode === 'maint' || mode === 'drain' ? 'warn' : state?.up === false ? 'bad' : '';
-      return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${server.address}:${server.port}</b><small>${server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
+      return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${server.address}:${server.port}</b><small>${server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(backend.mode === 'udp' && state.check_code === 'L4OK' ? t('The port is not closed') : CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
         <span class="stop-state">${state && mode === 'ready' && state.up !== false ? html`${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}<small>${milliseconds(state.latency)}</small>` : ''}</span>
         <span class="actions">${state && (mode === 'ready' ? html`<${Action} onClick=${() => setState(server.name, 'drain')} title=${t('No new visitors, current ones finish')}>${t('Drain')}<//><${Action} onClick=${() => setState(server.name, 'maint')}>${t('Stop')}<//>`
         : html`<${Action} onClick=${() => setState(server.name, 'ready')}>${t('Return to work')}<//>`)}</span></li>`; })}</ul>
@@ -230,6 +234,32 @@ function commonDomain() {
   return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
 }
 
+const USUAL = [['WireGuard', 'udp', 51820, 180], ['OpenVPN', 'udp', 1194, 180], ['DNS', 'both', 53, 5], ['Minecraft', 'tcp', 25565], ['Minecraft Bedrock', 'udp', 19132, 60], ['RDP', 'tcp', 3389]];
+
+/** A port for programs that are not websites: one step instead of a service and an entry point. */
+function OpenPort() {
+  const [form, setForm] = useState({ name: '', protocol: 'udp', port: '', address: '', target_port: '', udp_timeout: 60, allow_networks: '' });
+  const change = patch => setForm(value => ({ ...value, ...patch }));
+  const pick = ([name, protocol, port, udp_timeout = 60]) => { change({ name: name.toLowerCase().replace(' ', '-'), protocol, port, target_port: port, udp_timeout }); document.getElementById('port-address')?.focus(); };
+  const create = async () => {
+    const result = await attempt(() => api('/services/port', 'POST', { ...form, target_port: form.target_port || form.port }), t('Saved. Apply the changes to put them to work.'));
+    if (result) { await refresh(); location.hash = `#/services/${result.id}`; }
+  };
+  const packets = form.protocol !== 'tcp';
+  return html`<header class="page-head"><h1>${t('Open a port')}</h1><p>${t('For programs that are not websites: VPN, DNS, games, remote desktops.')}</p></header>
+    <form class="stack plate narrow" onSubmit=${async event => { event.preventDefault(); await create(); }}>
+      <p class="examples">${USUAL.map(item => html`<button type="button" class="link" key=${item[0]} onClick=${() => pick(item)}>${item[0]}</button>`)}</p>
+      <div class="field"><span class="field-label">${t('Protocol')}</span><${Segmented} label=${t('Protocol')} value=${form.protocol} onChange=${protocol => change({ protocol })} options=${[['udp', 'UDP'], ['tcp', 'TCP'], ['both', t('Both')]]} /></div>
+      <div class="form-grid"><${Field} label=${t('Port for visitors')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} placeholder="51820" required /><//>
+        <${Field} label=${t('Name')} hint=${t('Latin letters, digits, dot, dash')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder="wireguard" required pattern="[A-Za-z0-9_.\\-]+" /><//></div>
+      <div class="form-grid"><${Field} label=${t('Where the program runs')}><${Text} id="port-address" class="mono" value=${form.address} onInput=${address => change({ address })} placeholder="10.0.0.5" required /><//>
+        <${Field} label=${t('Its port')} hint=${t('The same one when empty')}><${Num} min="1" max="65535" value=${form.target_port} onInput=${target_port => change({ target_port })} placeholder=${form.port || '51820'} /><//></div>
+      <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Everyone else is refused. Leave empty to let everyone in.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}><${Text} class="mono" value=${form.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
+      ${packets && store.live?.engine === 'haproxy' && html`<${Note} kind=${store.live.udp ? 'info' : 'warn'}>${store.live.udp ? t('HAProxy cannot carry UDP. The manager runs nginx next to it for these ports.') : html`${t('HAProxy cannot carry UDP. Install nginx, and the manager will run it next to HAProxy for these ports.')} <a href="#/settings">${t('Open the settings')}</a>`}<//>`}
+      ${packets && html`<p class="field-hint">${t('The program behind sees the address of this server instead of the visitor.')}</p>`}
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form>`;
+}
+
 function CreateManually() {
   const [form, setForm] = useState(newBackend);
   const create = async () => { const result = await attempt(() => api('/backends', 'POST', payload(form)), t('Saved. Apply the changes to put them to work.')); if (result) { await refresh(); location.hash = `#/services/${result.id}`; } };
@@ -243,6 +273,7 @@ export function Services({ target }) {
   store.portal = portal.data;
   const back = html`<a class="back" href="#/services">${t('All services')}</a>`;
   if (target === 'new') return html`${back}<${Publish} />`;
+  if (target === 'port') return html`${back}<${OpenPort} />`;
   if (target === 'manual') return html`${back}<${CreateManually} />`;
   const selected = target && find(store.backends, target);
   if (selected) return html`${back}<${Detail} key=${selected.id} backend=${selected} availability=${availability?.[selected.name]} />`;
@@ -255,7 +286,7 @@ function Fleet({ availability }) {
   const list = store.backends.filter(backend => `${backend.name} ${backend.title} ${addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).join(' ')} ${backend.servers.map(server => server.address).join(' ')}`.toLowerCase().includes(filter.toLowerCase()))
     .sort((a, b) => (rank[serviceState(a)] ?? 3) - (rank[serviceState(b)] ?? 3) || titleOf(a).localeCompare(titleOf(b)));
   return html`<header class="page-head"><h1>${t('Services')}</h1><div class="actions">${store.backends.length > 6 && html`<${Text} type="search" aria-label=${t('Find a service')} placeholder=${t('Find a service')} value=${filter} onInput=${setFilter} />`}
-      <a class="button" href="#/services/manual">${t('Create without an address')}</a><a class="button primary" href="#/services/new"><${Icon} name="plus" />${t('Publish a service')}</a></div></header>
+      <a class="button" href="#/services/port">${t('Open a port')}</a><a class="button" href="#/services/manual">${t('Create without an address')}</a><a class="button primary" href="#/services/new"><${Icon} name="plus" />${t('Publish a service')}</a></div></header>
     ${!store.backends.length ? html`<${Empty} title=${t('No services yet')}><p>${t('Publish the first one: you need its address on your network and a host name.')}</p><//>` : html`<ul class="fleet">
     ${list.map(backend => { const stats = store.live?.proxies[backend.name]?.backend; const state = serviceState(backend); const list = addressesOf(backend).map(item => (item.rule ? ruleLabel(item.rule) : t('everything else'))); return html`<li key=${backend.id} style=${lineStyle(backend)} class=${state}><a href="#/services/${backend.id}">
       <span class="fleet-name"><b>${titleOf(backend)}</b></span><span class="fleet-where">${list[0] || t('no address')}${list.length > 1 ? ` +${list.length - 1}` : ''}<small>${backend.servers.map(server => `${server.address}:${server.port}`).slice(0, 2).join(', ')}</small></span>

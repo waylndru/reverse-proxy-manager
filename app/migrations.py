@@ -284,6 +284,13 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE backends ADD COLUMN extra_caddy TEXT NOT NULL DEFAULT ''",
         ),
     ),
+    (
+        9,
+        (
+            "ALTER TABLE frontends ADD COLUMN http3 BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE backends ADD COLUMN udp_timeout INTEGER NOT NULL DEFAULT 60",
+        ),
+    ),
 )
 
 

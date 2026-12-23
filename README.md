@@ -68,13 +68,13 @@ a phone.
 ![Choosing, updating and changing the web server](docs/images/server.png)
 
 - **One setup, three servers.** Install, update and change the web server from
-  the browser. Plain TCP, SNI routing and TLS passthrough work on all of them.
+  the browser. TCP, UDP, HTTP/3, SNI routing and TLS passthrough work on all of them.
   See [what differs](docs/SERVERS.md).
 - **Publish a service**: enter where it runs and its public address, or let the
   manager **find applications in your network** and pick one.
 - **Servers**: load balancing, health checks, sticky visitors, draining and
   stopping a server without a reload.
-- **Entry points**: HTTP and TCP, ordered rules by host, path, host with path,
+- **Entry points**: HTTP, TCP and UDP, HTTP/3, ordered rules by host, path, host with path,
   or SNI, and TLS passthrough for selected names on a shared port.
 - **Certificates**: Let’s Encrypt over HTTP-01 or Cloudflare DNS-01, wildcards,
   uploads, sets for one port, automatic renewal.
@@ -90,6 +90,7 @@ a phone.
 ![The map at a past moment](docs/images/look-back.png)
 ![Dark theme](docs/images/overview-dark.png)
 ![Services](docs/images/services.png)
+![Opening a port for a VPN, a game or DNS](docs/images/port.png)
 ![Requests](docs/images/requests.png)
 ![People and what they may open](docs/images/people.png)
 ![Route check](docs/images/route.png)
@@ -186,7 +187,7 @@ To install a certain release, branch or commit, name it in `HPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo HPM_REF=v3.0.1 bash
+  | sudo HPM_REF=v3.1.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -434,7 +435,7 @@ node tests/check_static_js.mjs
 CI also takes clean Ubuntu and Debian systems, installs an older release with the
 one-line command, updates it, breaks an update on purpose and checks that
 nothing was lost (`tests/install.sh`). There the sites then move from HAProxy to
-nginx, to Caddy and back through the API (`tests/servers.py`), and 161 requests of
+nginx, to Caddy and back through the API (`tests/servers.py`), and 165 requests of
 every kind must get the same answers from all three (`tests/engines.py`).
 
 ## Ports used

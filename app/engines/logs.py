@@ -36,7 +36,7 @@ def _entry(kind: str, ip: str, frontend: str, backend: str, address: str, **valu
         "type": kind, "ip": ip.removeprefix("::ffff:"), "fe": frontend, "tls": False,
         "be": backend or frontend, "srv": server_name(backend, address) if backend else NO_SERVER,
         "status": 0, "bytes": 0, "ms": 0, "wait": 0, "term": "", "host": "", "ua": "",
-        "method": "TCP" if kind == "tcp" else "", "path": "", **values,
+        "method": "" if kind == "http" else kind.upper(), "path": "", "http": "", **values,
     }
 
 
@@ -46,21 +46,28 @@ def _path(uri: str) -> str:
     return uri.partition("?")[0][:300]
 
 
+def http_version(protocol: str) -> str:
+    """"HTTP/2.0" as "2", "HTTP/1.1" as "1.1"."""
+    return protocol.partition("/")[2].removesuffix(".0") if protocol.startswith("HTTP/") else ""
+
+
 def nginx(value: dict) -> dict | None:
     common = {
         "bytes": int(value["bytes"] or 0), "ms": _milliseconds(value["time"]), "wait": _milliseconds(value["wait"]),
         "tls": bool(value["tls"]),
     }
-    if value["type"] == "tcp":
+    if value["type"] != "http":
         if value["be"].startswith("hpm_tls_terminate_"):
             return None  # the decrypted half is logged as requests
         backend = "" if ":" in value["be"] else value["be"]
-        return _entry("tcp", value["ip"], value["fe"], backend, value["to"], **common)
+        return _entry(
+            value["type"], value["ip"], value["fe"], backend, value["to"], **common, **{"in": int(value.get("in") or 0)}
+        )
     status = int(value["status"] or 0)
     # 444 is nginx closing the connection without an answer.
     return _entry(
         "http", value["ip"], value["fe"], value["be"], value["to"], **common,
-        status=-1 if status in {444, 499} else status, host=value["host"].lower(), ua=value["ua"],
+        http=http_version(value.get("http", "")), status=-1 if status in {444, 499} else status, host=value["host"].lower(), ua=value["ua"],
         method=value["method"], path=_path(value["path"]) if value["method"] else "<BADREQ>",
         term="PR--" if status == 444 else "",
     )
@@ -92,7 +99,7 @@ class Caddy:
         agent = request.get("headers", {}).get("User-Agent") or [""]
         return _entry(
             "http", request["remote_ip"], frontend, value.get("be") or "", value.get("to") or "",
-            tls="tls" in request, status=status or -1, bytes=int(value.get("size") or 0),
+            tls="tls" in request, http=http_version(request.get("proto", "")), status=status or -1, bytes=int(value.get("size") or 0),
             ms=round(value.get("duration", 0) * 1000), wait=round(float(value.get("wait") or 0)),
             host=request["host"].lower(), ua=agent[0], method=request["method"], path=_path(request["uri"]),
             term="" if status else "PR--",
@@ -100,6 +107,7 @@ class Caddy:
 
     def _connection(self, value: dict) -> dict | None:
         upstream = self._dials.pop(value["remote"], "")
+        udp = value.get("network") == "udp"
         port = value.get("local", "").rpartition(":")[2]
         if not port and not upstream:
             return None  # an ordinary site; its requests are logged one by one
@@ -107,7 +115,7 @@ class Caddy:
         frontend, backend = "", ""
         if port:
             row = next((
-                row for row in tables.get("frontends", []) if str(row["bind_port"]) == port and row["enabled"]
+                row for row in tables.get("frontends", []) if str(row["bind_port"]) == port and row["enabled"] and (row["mode"] == "udp") == udp
             ), {})
             frontend = row.get("name", port)
             names = {item["id"]: item["name"] for item in tables.get("backends", [])}
@@ -125,8 +133,8 @@ class Caddy:
                         (row["name"] for row in tables["frontends"] if row["id"] == route["frontend_id"]), ""
                     )
         return _entry(
-            "tcp", value["remote"].rpartition(":")[0].strip("[]"), frontend, backend, upstream,
-            bytes=int(value.get("written") or 0), ms=round(value.get("duration", 0) * 1000),
+            "udp" if udp else "tcp", value["remote"].rpartition(":")[0].strip("[]"), frontend, backend, upstream,
+            bytes=int(value.get("written") or 0), **{"in": int(value.get("read") or 0)}, ms=round(value.get("duration", 0) * 1000),
         )
 
 

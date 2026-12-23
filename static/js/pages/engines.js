@@ -14,6 +14,9 @@ const NOTES = {
   stats_page: 'The built-in statistics page exists only in HAProxy; this interface keeps counting',
   acme_wildcard: 'Certificate checks of names under an asterisk go to this server only when the exact name is listed',
   stream_certificates: 'One certificate is used for all names of this TCP port',
+  http3: 'The installed build cannot do HTTP/3, visitors keep using HTTP/2',
+  udp_timeout: 'Silent UDP clients are forgotten after 30 seconds, this cannot be changed',
+  udp_address: 'UDP answers leave from the main address of this server; if clients use another one, enter it in the entry point',
   error: 'This cannot be translated',
 };
 const KINDS = { blocking: 'Stands in the way', different: 'Works differently', ignored: 'Will be left out' };
@@ -25,7 +28,7 @@ export function NoteList({ notes }) {
       <ul>${list.map(note => html`<li>${note.name && html`<b>${note.name}</b>${': '}`}${t(NOTES[note.code] || note.code)}${note.text && html`<br /><code>${note.text}</code>`}</li>`)}</ul><//>`;
   })}`;
 }
-export const conflictText = conflict => t(conflict.can_stop ? 'Port {port} is used by {name}. It can be stopped when you apply the changes.' : 'Port {port} is used by {name}. Free it first: the manager does not touch this program.', { port: conflict.port, name: conflict.unit || conflict.process });
+export const conflictText = conflict => t(conflict.can_stop ? 'Port {port} is used by {name}. It can be stopped when you apply the changes.' : 'Port {port} is used by {name}. Free it first: the manager does not touch this program.', { port: `${conflict.port}${conflict.protocol === 'udp' ? '/udp' : ''}`, name: conflict.unit || conflict.process });
 
 function Switching({ server, onClose }) {
   const { data, error } = useLoad(() => api(`/engines/${server.name}/preview`), [server.name]);
