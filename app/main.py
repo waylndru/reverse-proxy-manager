@@ -35,7 +35,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="HAProxy Manager", version="2.3.0")
+app = FastAPI(title="Reverse Proxy Manager", version="3.0.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)

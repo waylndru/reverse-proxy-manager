@@ -25,7 +25,7 @@ MIN_PYTHON="3.10"
 
 usage() {
     cat <<'EOF'
-HAProxy Manager installer
+Reverse Proxy Manager installer
 
 Usage:
   sudo bash install.sh [PORT]
@@ -108,7 +108,7 @@ required_files=(
     scripts/haproxy-managerctl
     deploy/haproxy-manager.service deploy/haproxy-manager.sudoers
     README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
-    docs/STORAGE.md docs/MONITORING.md docs/ACCESS.md
+    docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md
 )
 for file in "${required_files[@]}"; do
     [[ -f "$SOURCE_DIR/$file" ]] || die "installation source is incomplete: missing $SOURCE_DIR/$file"
@@ -118,7 +118,7 @@ if [[ "$SOURCE_DIR" != "$INSTALL_DIR" &&
       -d "$INSTALL_DIR" &&
       -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" &&
       ! -f "$INSTALL_DIR/app/main.py" ]]; then
-    die "$INSTALL_DIR is not empty and is not a recognized HAProxy Manager installation"
+    die "$INSTALL_DIR is not empty and is not a recognized installation of this manager"
 fi
 
 EXISTING_PORT=""
@@ -137,7 +137,7 @@ TLS="${TLS_ARG:-$EXISTING_TLS}"
 
 if [[ "$NON_INTERACTIVE" == false ]] &&
    { [[ -t 0 ]] || [[ -t 1 ]] || [[ -t 2 ]]; }; then
-    printf 'HAProxy Manager %s\n\n' "${ACTION,,}" > /dev/tty
+    printf 'Reverse Proxy Manager %s\n\n' "${ACTION,,}" > /dev/tty
     printf 'Web UI port [%s]: ' "$PORT" > /dev/tty
     IFS= read -r selected_port < /dev/tty || true
     PORT="${selected_port:-$PORT}"
@@ -180,7 +180,7 @@ if [[ "$CURRENT_MANAGER_PORT" == false ]] && command -v ss >/dev/null 2>&1; then
     fi
 fi
 
-echo "=== HAProxy Manager Installer ==="
+echo "=== Reverse Proxy Manager installer ==="
 echo "Action:      $ACTION"
 echo "Install dir: $INSTALL_DIR"
 echo "Web UI:      $SCHEME, port $PORT"
@@ -232,6 +232,12 @@ install_system_files() {
     install -o root -g root -m 0644 \
         "$INSTALL_DIR/deploy/haproxy-manager.service" \
         /etc/systemd/system/haproxy-manager.service
+    # Before systemd 254 these options also forbid sudo, and with it the helper.
+    if systemd-run --quiet --collect --wait --pipe -p User="$SERVICE_USER" -p LockPersonality=yes \
+        grep -Eq '^NoNewPrivs:\s+1' /proc/self/status 2>/dev/null; then
+        sed -Ei '/^(PrivateDevices|ProtectHostname|ProtectClock|ProtectKernel[A-Za-z]*|RestrictRealtime|LockPersonality|MemoryDenyWriteExecute|RestrictAddressFamilies|SystemCallArchitectures)=/d' \
+            /etc/systemd/system/haproxy-manager.service
+    fi
     # Older versions, which an unsuccessful update puts back, do not have these.
     if [[ -d "$INSTALL_DIR/deploy/units" ]]; then
         install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/units/*.service /etc/systemd/system/
@@ -302,7 +308,7 @@ echo "[1/9] Checking system packages..."
 export DEBIAN_FRONTEND=noninteractive
 packages=(
     ca-certificates curl python3 python3-venv openssl openssh-client certbot
-    python3-certbot-dns-cloudflare sudo rsync iproute2
+    python3-certbot-dns-cloudflare sudo rsync iproute2 procps
 )
 # Whoever runs another server already does not need HAProxy.
 [[ "$ACTION" == "Update" || "${SERVER_ARG:-haproxy}" != haproxy ]] || packages+=(haproxy)
@@ -514,7 +520,7 @@ SERVER_IP="${SERVER_IP:-127.0.0.1}"
 
 echo
 echo "=== $ACTION complete ==="
-echo "HAProxy Manager: $SCHEME://$SERVER_IP:$PORT"
+echo "Reverse Proxy Manager: $SCHEME://$SERVER_IP:$PORT"
 if [[ "$TLS" == true && -n "$(setting HPM_TLS_CERT)" ]]; then
     echo "Certificate: $(setting HPM_TLS_CERT)"
 elif [[ "$TLS" == true ]]; then
@@ -528,7 +534,7 @@ if [[ "$ACTION" == "Update" ]]; then
     echo "Pre-update backup: $BACKUP_DIR"
     echo "All backups in $BACKUP_ROOT use $(du -sh "$BACKUP_ROOT" | cut -f1); remove the ones you no longer need."
     echo
-    echo "HAProxy still runs its previous configuration. Open Changes in the Web UI:"
+    echo "The web server still runs its previous configuration. Open Changes in the Web UI:"
     echo "if this version generates something new, it is shown there and waits for Apply."
 fi
 if [[ "$AUTH_CONFIGURED" == false ]]; then

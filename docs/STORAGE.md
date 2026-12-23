@@ -1,6 +1,6 @@
 # Storage and backups
 
-HAProxy Manager separates desired state, the currently applied HAProxy
+Reverse Proxy Manager separates desired state, the currently applied HAProxy
 configuration, configuration backups, certificate material and installer
 backups. Saving an object in the UI changes desired state only. HAProxy is
 changed only by **Apply** on the **Changes** page.
@@ -11,6 +11,7 @@ changed only by **Apply** on the **Changes** page.
 | --- | --- |
 | `/opt/haproxy-manager/data/haproxy_manager.db` | Desired configuration, settings, accounts, sessions and security events |
 | `/etc/haproxy/haproxy.cfg` | Currently applied HAProxy configuration |
+| `/etc/reverse-proxy-manager/` | The same for [nginx and Caddy](SERVERS.md#files-and-services) |
 | `/opt/haproxy-manager/data/backups/` | Live-config snapshot made immediately before each successful Apply operation |
 | `/opt/haproxy-manager/data/certs/` | Managed certificate and combined PEM files |
 | `/opt/haproxy-manager/data/certs/crt-lists/` | Generated immutable certificate-list versions |
@@ -42,7 +43,7 @@ remain in `data/certs/<domain>/` and are renewed there.
 
 ## Configuration backup retention
 
-**Settings, HAProxy, Earlier configurations to keep** controls how many
+**Settings, Web server, Earlier configurations to keep** controls how many
 configuration backups are retained. The default is `50`; accepted values are `5` through
 `500`. Lowering the limit prunes the oldest excess snapshots immediately.
 Apply also enforces the selected limit after creating its new backup.
@@ -69,7 +70,7 @@ timestamp:
 /opt/haproxy-manager/data/backups/haproxy_YYYYMMDD_HHMMSS_microseconds.certs/
 ```
 
-- `.cfg` is the live HAProxy configuration as it was before the Apply.
+- `.cfg`, `.conf` or `.json` is the live configuration of HAProxy, nginx or Caddy as it was before the Apply.
 - `.state.json` is the state **that produced this `.cfg`**, not the edits being
   applied. It is recorded in `data/applied/` when a configuration is applied and
   moved to the backup when that configuration is replaced. It covers the tables (`frontends`,

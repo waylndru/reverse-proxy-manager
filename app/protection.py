@@ -139,6 +139,8 @@ def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
 def _hide_pass_lines() -> list[str]:
     """Applications must never see the pass that opens all the others."""
     return [
+        # HAProxy 3.2 answers 500 when a replacement leaves nothing of the header.
+        f"    http-request del-header Cookie if {{ req.fhdr(cookie) -m reg ^\\ *{passes.COOKIE}=[^;]*$ }}",
         f"    http-request replace-header Cookie (^|.*;\\ *){passes.COOKIE}=[^;]*(;\\ *(.*))?$ \\1\\3",
         "    http-request del-header Cookie if { req.hdr(cookie) -m len 0 }",
     ]

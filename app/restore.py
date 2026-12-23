@@ -1,4 +1,4 @@
-"""Restore points: snapshot and restore of the HAProxy Manager desired state.
+"""Restore points: snapshot and restore of the Reverse Proxy Manager desired state.
 
 The database holds the *desired* state, which is normally ahead of the live
 configuration: by the time a user presses Apply, the edits being applied are

@@ -113,9 +113,32 @@ sudo haproxy-managerctl copy restore FILE
 ```
 
 Asks for the passphrase, stops the manager, replaces its data with the copy and
-starts it again. HAProxy keeps running with its current configuration until you
+starts it again. The web server keeps running with its current configuration until you
 sign in and apply the restored one. A wrong passphrase or a damaged file changes
 nothing. See [copies on another machine](STORAGE.md#copies-on-another-machine).
+
+## Server commands
+
+### `server status`
+
+```bash
+sudo haproxy-managerctl server status
+```
+
+Shows the versions of HAProxy, nginx and Caddy and marks the one in use.
+
+### `server use`
+
+```bash
+sudo haproxy-managerctl server use haproxy|nginx|caddy [--take-over]
+```
+
+Installs the server when it is missing and hands the saved configuration over to
+it. Every site is opened before and after; when one stops answering, or the new
+server does not start, the previous one returns and the command fails.
+`--take-over` also stops an nginx, Caddy, Apache or HAProxy service that is not
+run by the manager and holds the ports. See
+[HAProxy, nginx and Caddy](SERVERS.md).
 
 ## Session commands
 

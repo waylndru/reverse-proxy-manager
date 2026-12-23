@@ -1,6 +1,6 @@
 # Logging and diagnostics
 
-HAProxy Manager uses several log destinations because the Web application,
+Reverse Proxy Manager uses several log destinations because the Web application,
 HAProxy and Certbot are separate processes. There is no single combined log
 file.
 
@@ -32,14 +32,14 @@ sudo tail -n 200 /var/log/letsencrypt/letsencrypt.log
 
 | Component | Primary destination | Contains |
 | --- | --- | --- |
-| HAProxy Manager / Uvicorn | systemd journal, unit `haproxy-manager` | Startup, shutdown, Python exceptions, API method/path/status, ACME mini-server output |
+| Reverse Proxy Manager / Uvicorn | systemd journal, unit `haproxy-manager` | Startup, shutdown, Python exceptions, API method/path/status, ACME mini-server output |
 | HAProxy service lifecycle | systemd journal, unit `haproxy` | Start/reload failures, parser errors, service crashes |
 | HAProxy traffic | `/var/log/haproxy.log` when rsyslog HAProxy routing is installed | HTTP/TCP connections, frontend/backend/server selection, timings, status and termination flags |
 | Authentication audit | SQLite `security_events`; read with `haproxy-managerctl audit list` | Login, logout, password, profile, unlock and session-revocation events |
 | Certbot | `/var/log/letsencrypt/letsencrypt.log` and journal unit `certbot` | ACME orders, challenges, renewal and certificate errors |
 | Installer | Interactive terminal; failures may also be visible in the invoking shell or automation log | Package installation, backup path, service health check |
 
-## HAProxy Manager journal
+## Reverse Proxy Manager journal
 
 The systemd unit sends stdout and stderr to journald. Uvicorn's normal access
 log records the client address, HTTP method, path and response status.
@@ -114,7 +114,7 @@ For the event catalogue and lock behavior, see
 
 ## HAProxy service and traffic logs
 
-HAProxy Manager generates:
+Reverse Proxy Manager generates:
 
 ```text
 global
@@ -193,7 +193,7 @@ sudo systemctl list-timers certbot.timer
 sudo certbot certificates
 ```
 
-HAProxy Manager's local HTTP-01 mini-server runs inside the
+Reverse Proxy Manager's local HTTP-01 mini-server runs inside the
 `haproxy-manager` service on localhost port `8402`; its errors therefore appear
 in the manager journal. Requests that reach HAProxy first appear in
 `/var/log/haproxy.log`.

@@ -34,7 +34,7 @@ def matching_step(secret: str, code: str, now: float | None = None) -> int | Non
     return None
 
 
-def address(secret: str, username: str, issuer: str = "HAProxy Manager") -> str:
+def address(secret: str, username: str, issuer: str = "Reverse Proxy Manager") -> str:
     return f"otpauth://totp/{quote(f'{issuer}:{username}')}?secret={secret}&issuer={quote(issuer)}"
 
 

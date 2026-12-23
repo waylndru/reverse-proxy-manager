@@ -103,6 +103,16 @@ def job() -> dict:
     raise AssertionError("the installation takes too long")
 
 
+def install(name: str, channel: str) -> None:
+    offered = {
+        item["id"]: item["version"] for server in call("GET", "/api/engines")["servers"]
+        if server["name"] == name for item in server["channels"]
+    }
+    call("POST", f"/api/engines/{name}/install", {"channel": channel})
+    found = next(server["version"] for server in job()["servers"] if server["name"] == name)
+    assert found == offered[channel], f"{name}: {found} instead of {offered[channel]}"
+
+
 def switch(name: str, **options) -> None:
     preview = call("GET", f"/api/engines/{name}/preview")
     assert not preview["error"] and not [note for note in preview["notes"] if note["kind"] == "blocking"], preview
@@ -179,15 +189,13 @@ def main() -> None:
 
     for name, channel in (("nginx", "distribution"), ("caddy", "project")):
         print(f"install {name}", flush=True)
-        call("POST", f"/api/engines/{name}/install", {"channel": channel})
-        job()
+        install(name, channel)
         working("haproxy" if name == "nginx" else "nginx")
         switch(name)
         working(name)
         manage(name)
         print(f"update {name} while it is in use", flush=True)
-        call("POST", f"/api/engines/{name}/install", {"channel": "project"})
-        job()
+        install(name, "project")
         working(name)
 
     print("a switch that nobody confirms is undone", flush=True)
@@ -212,8 +220,7 @@ def main() -> None:
     print("back to HAProxy and its own update", flush=True)
     switch("haproxy")
     working("haproxy")
-    call("POST", "/api/engines/haproxy/install", {"channel": "project"})
-    job()
+    install("haproxy", "project")
     working("haproxy")
     manage_again = call("POST", "/api/changes/apply", {})
     assert manage_again["ok"], manage_again

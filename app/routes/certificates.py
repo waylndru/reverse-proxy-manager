@@ -160,7 +160,7 @@ def _run_certificate_job(job_id: str, data: schemas.CertificateCreate) -> None:
         status="completed",
         stage="Certificate issued successfully",
         detail=(
-            "The certificate is stored in HAProxy Manager. Attach it to a frontend "
+            "The certificate is stored in Reverse Proxy Manager. Attach it to a frontend "
             "and apply the configuration manually when ready."
         ),
         progress=100,

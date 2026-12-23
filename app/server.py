@@ -65,7 +65,7 @@ def ensure_certificate() -> tuple[Path, Path]:
         new_cert, new_key = Path(directory) / "cert.pem", Path(directory) / "key.pem"
         result = ssl_manager._openssl(
             "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-days", str(VALIDITY_DAYS), "-subj", "/CN=HAProxy Manager",
+            "-nodes", "-days", str(VALIDITY_DAYS), "-subj", "/CN=Reverse Proxy Manager",
             "-addext", f"subjectAltName={','.join(_subject_names())}",
             "-addext", "extendedKeyUsage=serverAuth",
             "-keyout", str(new_key), "-out", str(new_cert),

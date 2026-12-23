@@ -991,6 +991,9 @@ def install_packages(name: str, channel: str) -> None:
         result = apt("update", timeout=180)
         if result.returncode == 0:
             packages = [name]
+            if name == "haproxy" and release().get("ID") == "debian" and (channel == "project" or before):
+                # An archive of backports is only used when it is named.
+                packages = ["-t", f"{release()['VERSION_CODENAME']}-backports-{HAPROXY_BRANCH}", name]
             if name == "nginx" and channel != "project" and "nginx.org" not in (before or b"").decode():
                 packages.append("libnginx-mod-stream")
             result = apt("install", "-y", "--no-install-recommends", "-o", "Dpkg::Options::=--force-confold", *packages)

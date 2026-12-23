@@ -313,7 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="haproxy-managerctl",
         description=(
-            "Root-only administration CLI for HAProxy Manager accounts, "
+            "Root-only administration CLI for Reverse Proxy Manager accounts, "
             "sessions and security events."
         ),
         epilog=(
@@ -330,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     user = groups.add_parser(
         "user",
         help="Create, inspect and recover administrator accounts",
-        description="Manage HAProxy Manager administrator accounts.",
+        description="Manage Reverse Proxy Manager administrator accounts.",
     )
     user_actions = user.add_subparsers(dest="action", required=True)
     create = user_actions.add_parser(
@@ -432,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
         "audit",
         help="Read the authentication security-event log",
         description=(
-            "Read security events stored in the HAProxy Manager database. "
+            "Read security events stored in the Reverse Proxy Manager database. "
             "Newest events are returned first."
         ),
     )
