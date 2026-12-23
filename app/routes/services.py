@@ -141,6 +141,46 @@ def publish_port(body: schemas.PortPublish, db: Session = Depends(get_db)):
         return {"id": created[0].id, "names": [backend.name for backend in created]}
 
 
+@router.post("/api/services/rdp")
+def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db)):
+    """A computer for Remote Desktop, chosen by name behind a port shared by all of them."""
+    with FRONTEND_WRITE_LOCK:
+        entry = db.query(models.Frontend).filter_by(rdp=True, bind_port=body.port, enabled=True).first()
+        for rule in entry.routing_rules if entry else ():
+            if rule.match_value.lower() == body.hostname:
+                raise HTTPException(409, f"'{body.hostname}' already leads to '{rule.backend.name}'")
+        taken = {row.name for kind in (models.Backend, models.Frontend) for row in db.query(kind)}
+
+        def free(base: str) -> str:
+            return next(name for name in (base, *(f"{base}-{number}" for number in range(2, 10_000))) if name not in taken)
+
+        try:
+            data = schemas.BackendCreate(
+                name=free(f"rdp-{body.hostname.split('.')[0]}"), mode="tcp", health_check=False,
+                health_check_interval="30s", allow_networks=body.allow_networks,
+                servers=[{"name": "main", "address": body.address, "port": body.target_port}],
+            )
+        except ValidationError as exc:
+            raise HTTPException(400, exc.errors()[0]["msg"]) from exc
+        if not entry:
+            _raise_bind_conflict(db, "*", body.port)
+            entry = models.Frontend(name=free("front-rdp"), bind_address="*", bind_port=body.port, mode="tcp", rdp=True)
+            db.add(entry)
+        backend = models.Backend(
+            **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
+            **protection_values(data, None),
+        )
+        backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+        db.add(backend)
+        db.flush()
+        last = max((rule.priority for rule in entry.routing_rules), default=-10)
+        db.add(models.RoutingRule(
+            frontend_id=entry.id, backend_id=backend.id, rule_type="sni", match_value=body.hostname, priority=last + 10,
+        ))
+        db.commit()
+        return {"id": backend.id, "name": backend.name, "frontend_id": entry.id}
+
+
 @router.post("/api/routes", response_model=schemas.RoutingRuleOut)
 def add_route(body: schemas.RouteCreate, db: Session = Depends(get_db)):
     with FRONTEND_WRITE_LOCK:

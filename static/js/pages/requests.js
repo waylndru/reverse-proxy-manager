@@ -2,6 +2,13 @@ import { html, useState, useEffect, Button, Action, Text, Select, Segmented, use
 import { t, tn, store, api, number, bytes, milliseconds, clock, lineStyle, titleOf } from '../core.js';
 import { blockClient } from './guard.js';
 
+const REASONS = {
+  'not RDP': 'It was not a Remote Desktop program', 'closed by the client': 'The visitor hung up at once', 'closed early': 'The visitor hung up at once', 'no TLS greeting': 'The visitor did not encrypt the connection',
+  'no rule for this name': 'No computer has this name', 'the client gave no name': 'The visitor connected by IP address, and there is no computer for that',
+  'the web server does not take it': 'The web server did not pass it on', 'the computer does not answer': 'The computer did not answer', 'the client went silent': 'The visitor went silent',
+  'the computer refused this kind of security': 'The computer refused this kind of sign-in', 'the computer uses another kind of security, try once more': 'The computers differ in the kind of sign-in; the next attempt works',
+  'this network may not enter': 'This network may not enter', 'the client offers no security that is known here': 'The program of the visitor is too unusual',
+};
 const tone = status => (status >= 500 || status <= 0 ? 'bad' : status >= 400 ? 'warn' : status >= 300 ? 'idle' : 'ok');
 const serviceOf = name => store.backends.find(backend => backend.name === name);
 const serviceName = name => (name.startsWith('hpm_pt_tls_') ? store.passthrough.find(route => `hpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name === 'hpm_portal' ? t('Sign-in page') : serviceOf(name) ? titleOf(serviceOf(name)) : name.startsWith('hpm_') || store.frontends.some(item => item.name === name) ? '–' : name);
@@ -35,10 +42,10 @@ export function Requests({ query }) {
     <div class="columns requests-columns"><section class="plate flush log-frame">
       ${list.length ? html`<table class="table log"><thead><tr><th>${t('Time')}</th><th>${t('Code')}</th><th>${t('Address')}</th><th>${t('Service')}</th><th>${t('Client')}</th><th class="num">${t('Time taken')}</th><th class="num">${t('Size')}</th></tr></thead><tbody>
         ${list.map(entry => html`<tr key=${entry.id} class=${open === entry.id ? 'open' : ''} onClick=${() => setOpen(open === entry.id ? null : entry.id)}><td class="mono">${clock(entry.ts)}</td>
-          <td><b class="code ${entry.type !== 'http' ? 'idle' : tone(entry.status)}">${entry.type !== 'http' ? entry.type.toUpperCase() : entry.status > 0 ? entry.status : '×'}</b></td>
-          <td class="mono wrap">${entry.type === 'tcp' ? t('connection') : entry.type === 'udp' ? t('packets') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}</td>
+          <td><b class="code ${entry.type === 'rdp' && entry.term ? 'warn' : entry.type !== 'http' ? 'idle' : tone(entry.status)}">${entry.type !== 'http' ? entry.type.toUpperCase() : entry.status > 0 ? entry.status : '×'}</b></td>
+          <td class="mono wrap">${entry.type === 'rdp' ? entry.host || t('no name') : entry.type === 'tcp' ? t('connection') : entry.type === 'udp' ? t('packets') : html`<span class="muted">${entry.method}</span> ${entry.host}${entry.path}`}</td>
           <td><span class="line-mark" style=${lineStyle(serviceOf(entry.be))}>${serviceName(entry.be)}</span></td><td class="mono">${entry.ip}</td><td class="num">${milliseconds(entry.ms)}</td><td class="num">${bytes(entry.bytes)}</td></tr>
-          ${open === entry.id && html`<tr class="open more"><td colspan="7">${html`<dl class="request-detail">${entry.http && html`<dt>${t('Protocol')}</dt><dd>HTTP/${entry.http}</dd>`}<dt>${t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd><dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd><dt>${t('How it ended')}</dt><dd>${entry.term}</dd></dl>
+          ${open === entry.id && html`<tr class="open more"><td colspan="7">${html`<dl class="request-detail">${entry.http && html`<dt>${t('Protocol')}</dt><dd>HTTP/${entry.http}</dd>`}<dt>${entry.type === 'rdp' ? t('User') : t('Program')}</dt><dd>${entry.ua || '–'}</dd><dt>${t('Server')}</dt><dd>${entry.srv === '<NOSRV>' ? t('none was available or needed') : entry.srv}</dd>${entry.type !== 'rdp' && html`<dt>${t('Waited for the server')}</dt><dd>${milliseconds(Math.max(0, entry.wait))}</dd>`}<dt>${t('How it ended')}</dt><dd>${entry.type !== 'rdp' ? entry.term : entry.term ? t(REASONS[entry.term] || entry.term) : t('The session was closed')}</dd></dl>
               <div class="actions"><${Button} onClick=${() => change({ q: entry.ip })}>${t('Everything from {ip}', { ip: entry.ip })}<//>
               <${Action} kind="danger" onClick=${() => blockClient(entry.ip, 86400)}>${t('Block for a day')}<//><${Action} kind="danger" onClick=${() => blockClient(entry.ip)}>${t('Block forever')}<//></div>`}</td></tr>`}`)}</tbody></table>`
       : html`<${Empty} title=${t('No requests match')}><p>${t('New ones will appear here by themselves.')}</p><//>`}</section>

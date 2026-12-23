@@ -31,7 +31,7 @@ class MigrationTests(unittest.TestCase):
                 versions = connection.execute(
                     text("SELECT version FROM schema_migrations ORDER BY version")
                 ).scalars().all()
-            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
             engine.dispose()
 
     def test_dns_migration_backfills_existing_letsencrypt_certificate(self):

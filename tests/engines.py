@@ -33,7 +33,7 @@ os.chdir(BASE)
 sys.path.insert(0, str(BASE))
 sys.dont_write_bytecode = True
 
-from app import accesslog, engines, haproxy, models, passes, portal, protection, restore, sitecheck  # noqa: E402
+from app import accesslog, engines, haproxy, models, passes, portal, protection, rdp, restore, sitecheck  # noqa: E402
 from app.database import SessionLocal, init_db  # noqa: E402
 from app.engines import caddy, nginx, plan  # noqa: E402
 
@@ -108,6 +108,33 @@ class Packet(socketserver.BaseRequestHandler):
         answer.sendto(("%s:%s got " % self.server.server_address[:2]).encode() + data, self.client_address)
 
 
+class Computer(socketserver.BaseRequestHandler):
+    """Remote Desktop up to the encrypted part, which then says who answered."""
+
+    def handle(self) -> None:
+        first = self.request.recv(1000)
+        wanted, _user = rdp.read_request(first)
+        address, port = self.server.server_address[:2]
+        chosen = rdp.offer(rdp.TLS if port == OLD_COMPUTER else rdp.NLA_PLUS, wanted)
+        if not chosen:
+            self.request.sendall(bytes.fromhex("030000130ed000001234000300080005000000"))
+            return
+        self.request.sendall(rdp.answer(chosen, 0x1F))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("/tmp/stand/combined.pem")
+        with context.wrap_socket(self.request, server_side=True) as session:
+            if session.recv(4) == b"much":
+                for _ in range(BIG):
+                    session.sendall(bytes(1 << 20))
+            else:
+                digest = hashlib.sha256(first).hexdigest()[:8]
+                session.sendall(f"{address}:{port} chose {chosen} after {digest}".encode())
+
+
+OLD_COMPUTER = 3398  # knows TLS only
+BIG = 64  # megabytes
+
+
 class Tcp(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
@@ -123,6 +150,9 @@ class Web(ThreadingHTTPServer):
 def serve(address: str, port: int, tls: bool, tcp: bool, certificate: str, udp: bool = False) -> None:
     if udp:
         threading.Thread(target=Udp((address, port), Packet).serve_forever, daemon=True).start()
+        return
+    if (address, port) in computers:
+        threading.Thread(target=Tcp((address, port), Computer).serve_forever, daemon=True).start()
         return
     server = Tcp((address, port), Line) if tcp else Web((address, port), Stand)
     if tls:
@@ -159,6 +189,7 @@ def other_side(addresses: dict) -> None:
 
 
 ready = threading.Event()
+computers: set[tuple[str, int]] = set()  # servers that RDP entries lead to
 companions: list[subprocess.Popen] = []  # the nginx that carries UDP for HAProxy
 
 
@@ -246,7 +277,14 @@ def sample(db) -> None:
     dns = models.Frontend(name="dns", bind_address="*", bind_port=5353, mode="udp", default_backend_id=names.id)
     # The same port number as the TCP entry above.
     vpn = models.Frontend(name="vpn", bind_address="*", bind_port=3390, mode="udp", default_backend_id=tunnel.id)
-    db.add_all([main, web, inside, rdp, raw, sni, dns, vpn])
+    pc, farm = backend("pc", port=3389, mode="tcp"), backend("farm", 2, port=3389, mode="tcp", balance="leastconn")
+    vault = backend("vault", port=3389, mode="tcp", allow_networks="10.99.0.0/16")
+    old = backend("old", port=OLD_COMPUTER, mode="tcp")
+    computers_only = models.Frontend(name="desktops", bind_address="*", bind_port=3395, mode="tcp", rdp=True)
+    with_default = models.Frontend(
+        name="desktops-too", bind_address="*", bind_port=3396, mode="tcp", rdp=True, default_backend_id=pc.id,
+    )
+    db.add_all([main, web, inside, rdp, raw, sni, dns, vpn, computers_only, with_default])
     db.flush()
     rules = [
         (main, "path_prefix", "/api", api, "app.example.com"), (main, "path", "/Exact", exact, ""),
@@ -256,6 +294,9 @@ def sample(db) -> None:
     ]
     tls_echo = backend("tls-echo", port=8443, mode="tcp")
     rules.append((sni, "sni", "echo.example.com", tls_echo, ""))
+    rules += [
+        (computers_only, "sni", f"{item.name}.example.com", item, "") for item in (pc, farm, vault, old)
+    ] + [(with_default, "sni", "farm.example.com", farm, "")]
     db.add_all(
         models.RoutingRule(frontend_id=item.id, rule_type=kind, match_value=value, backend_id=target.id,
                            match_host=host, priority=index * 10)
@@ -330,6 +371,53 @@ def talk(port: int, sni: str | None, source: str = "127.0.0.1") -> str:
             return connection.recv(1000).decode() or "closed"
     except OSError:
         return "closed"
+
+
+def desktop(port: int, name: str | None, source: str, wanted: int = rdp.EVERYTHING, say: bytes = b"who?") -> str:
+    """What a Remote Desktop client gets; the first packet has to arrive unchanged."""
+    first = rdp.request(wanted)
+    first = first[:3] + bytes([len(first) + 24, first[4] + 24]) + first[5:11] + b"Cookie: mstshash=owner\r\n" + first[11:]
+    try:
+        with socket.create_connection(("127.0.0.1", port), 5, (source, 0)) as plain:
+            plain.settimeout(12)
+            plain.sendall(first[:9])
+            time.sleep(0.01)
+            plain.sendall(first[9:])
+            found = rdp.read_answer(plain.recv(100))
+            if not found:
+                return "refused in clear"
+            context = ssl.create_default_context()
+            context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+            with context.wrap_socket(plain, server_hostname=name) as session:
+                session.sendall(say)
+                if say == b"much":
+                    size, buffer = 0, bytearray(1 << 18)
+                    while got := session.recv_into(buffer):
+                        size += got
+                    return f"{size >> 20} MB"
+                answer = session.recv(1000).decode()
+                ours = f"chose {found[0]} after {hashlib.sha256(first).hexdigest()[:8]}"
+                return answer.partition(" ")[0] if answer.endswith(ours) else f"wrong: {answer}, {ours}"
+    except OSError:
+        return "refused"
+
+
+def desktops(frontend) -> dict:
+    result, port = {}, frontend.bind_port
+    names = [rule.match_value for rule in frontend.routing_rules]
+    for name in [*names, "unknown.example.com", None]:
+        for source in ("127.0.0.1", OUTSIDE):
+            for wanted in (rdp.EVERYTHING, rdp.NLA | rdp.TLS, rdp.TLS, 0):
+                # Computers of different kinds behind one port are told apart after the first attempt.
+                desktop(port, name, source, wanted)
+                result[f"rdp {port} {name} from {source} wants {wanted}"] = desktop(port, name, source, wanted)
+    if names:
+        desktop(port, names[0], OUTSIDE)
+        started = time.monotonic()
+        result[f"rdp {port} much"] = desktop(port, names[0], OUTSIDE, say=b"much")
+        if result[f"rdp {port} much"] == f"{BIG} MB":
+            print(f"   {BIG / (time.monotonic() - started):.0f} MB/s through {frontend.name}")
+    return result
 
 
 def packets(port: int, source: str) -> str:
@@ -457,6 +545,9 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
         if frontend.mode == "udp":
             for source in ("127.0.0.1", OUTSIDE):
                 result[f"udp {port} from {source}"] = packets(port, source)
+            continue
+        if frontend.rdp:
+            result |= desktops(frontend)
             continue
         if frontend.mode == "tcp":
             names = [rule.match_value for rule in frontend.routing_rules]
@@ -601,6 +692,10 @@ def main() -> None:
         addresses[route.target_address, route.target_port, False] = (True, False)
         if route.forward_acme:
             addresses[route.acme_address or route.target_address, route.acme_port, False] = (False, False)
+    computers.update(
+        (server.address, server.port) for frontend in db.query(models.Frontend).filter_by(rdp=True, enabled=True)
+        for _port, _name, backend in haproxy.rdp_ways(frontend) for server in backend.servers
+    )
     sh("ip", "link", "set", "lo", "up")
     sh("ip", "address", "add", f"{OUTSIDE}/32", "dev", "lo")
     network = threading.Thread(target=other_side, args=(addresses,), daemon=True)
@@ -628,8 +723,15 @@ def main() -> None:
         receiver.feed = lambda line: (print("RAW", line, flush=True), feed(line))
     receiver.start()
 
+    choice = db.query(models.GlobalConfig).filter_by(key="engine").first() or models.GlobalConfig(key="engine", value="")
+    db.add(choice)
+    db.commit()
+    dispatcher = subprocess.Popen([sys.executable, "-I", "-B", str(BASE / "app" / "rdp.py")])
     results, failed = {}, False
     for engine in ("haproxy", "nginx", "caddy"):
+        choice.value = engine
+        db.commit()
+        restore.record_applied_state(haproxy.generate_config(db), restore.export_state(db))
         process, _text = start(engine, db)
         started = time.monotonic()
         results[engine] = battery(engine, db, not folder, *cookies)
@@ -644,8 +746,16 @@ def main() -> None:
         for name in [name for name in results[engine] if name.startswith("h3 ")]:
             failed = True
             print(f"\n{engine}: {name}\n  {json.dumps(results[engine].pop(name))}")
+        if computers:
+            seen = {(item["host"], item["be"], item["ip"], item["ua"]) for item in receiver.entries if item["type"] == "rdp"}
+            if not folder and ("pc.example.com", "pc", OUTSIDE, "owner") not in seen or any(
+                item["type"] == "tcp" and "hpm_rdp" in item["fe"] + item["be"] for item in receiver.entries
+            ):
+                failed = True
+                print(f"\n{engine}: RDP sessions are not in the log as they should be: {sorted(seen)}")
         receiver.entries.clear()
         print(f"{engine}: {len(results[engine])} checks in {time.monotonic() - started:.1f} s, {logged} log entries")
+    dispatcher.terminate()
     for engine in ("nginx", "caddy"):
         if engine == "caddy" and "untouched header" in results[engine]:
             # Caddy never passes on what a visitor claims about the way of the request.

@@ -368,6 +368,7 @@ class FrontendCreate(StrictModel):
     ssl_strict_sni: bool = False
     http_to_https: bool = False
     http3: bool = False
+    rdp: bool = False
     default_backend_id: Optional[int] = None
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
@@ -396,6 +397,11 @@ class FrontendCreate(StrictModel):
             self.ssl_enabled = self.ssl_crt_list = self.http_to_https = False
             self.ssl_cert_id = None
             self.extra_config = ""
+        self.rdp = self.rdp and self.mode == "tcp"
+        if self.rdp:
+            # The computers encrypt by themselves, with their own certificates.
+            self.ssl_enabled = self.ssl_crt_list = self.http_to_https = False
+            self.ssl_cert_id = None
         self.http3 = self.http3 and self.mode == "http" and self.ssl_enabled
         if len(set(self.ssl_certificate_ids)) != len(self.ssl_certificate_ids):
             raise ValueError("ssl_certificate_ids must be unique")
@@ -444,6 +450,7 @@ class FrontendOut(BaseModel):
     ssl_strict_sni: bool = False
     http_to_https: bool
     http3: bool = False
+    rdp: bool = False
     default_backend_id: Optional[int] = None
     maxconn: int
     enabled: bool
@@ -477,6 +484,7 @@ class FrontendImport(StrictModel):
     ssl_strict_sni: bool = False
     http_to_https: bool = False
     http3: bool = False
+    rdp: bool = False
     maxconn: int = Field(default=10000, ge=1, le=10_000_000)
     enabled: bool = True
     extra_config: str = ""
@@ -946,6 +954,24 @@ class PortPublish(StrictModel):
     allow_networks: str = Field(default="", max_length=1200)
 
     _validate_name = field_validator("name")(_haproxy_name)
+
+
+class ComputerPublish(StrictModel):
+    """A computer for Remote Desktop behind a shared port, chosen by its name."""
+
+    hostname: str
+    address: str
+    target_port: int = Field(default=3389, ge=1, le=65535)
+    port: int = Field(default=3389, ge=1, le=65535)
+    allow_networks: str = Field(default="", max_length=1200)
+
+    @field_validator("hostname")
+    @classmethod
+    def validate_hostname(cls, value: str) -> str:
+        value = _host_or_empty(value)
+        if not value:
+            raise ValueError("enter a host name such as pc.example.com")
+        return value
 
 
 EngineName = Literal["haproxy", "nginx", "caddy"]

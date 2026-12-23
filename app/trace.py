@@ -58,13 +58,13 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
     if "://" not in url:
         url = f"https://{url}"
     parts = urlsplit(url)
-    if parts.scheme not in {"http", "https", "tcp", "udp"} or not parts.hostname:
+    if parts.scheme not in {"http", "https", "tcp", "udp", "rdp"} or not parts.hostname:
         raise ValueError("Enter an address such as https://app.example.com/path")
     if source:
         ipaddress.ip_address(source)
     host = parts.hostname.lower()
     tls = parts.scheme == "https"
-    port = parts.port or (443 if tls else 80)
+    port = parts.port or {"https": 443, "rdp": 3389}.get(parts.scheme, 80)
     path = parts.path or "/"
 
     steps: list[dict] = []
@@ -93,15 +93,19 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
     result["frontend"] = {"id": frontend.id, "name": frontend.name}
     step("listener", name=frontend.name, bind=f"{frontend.bind_address}:{port}", mode=frontend.mode)
 
+    def no(status: str) -> str:
+        """Only websites answer with an error; other connections just end."""
+        return status if frontend.mode == "http" else "refused"
+
     def finish(backend: models.Backend | None) -> None:
         if backend is None:
             step("no_route", "fail")
-            result["outcome"] = "503"
+            result["outcome"] = no("503")
             return
         result["backend"] = {"id": backend.id, "name": backend.name}
         if not backend.enabled:
             step("backend_disabled", "fail", name=backend.name)
-            result["outcome"] = "503"
+            result["outcome"] = no("503")
             return
         step("backend", name=backend.name, mode=backend.mode, balance=backend.balance)
         allowed = _source_allowed(backend, source)
@@ -109,7 +113,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
             step("networks", {True: "ok", False: "fail", None: "info"}[allowed],
                  networks=backend.networks, source=source)
             if allowed is False:
-                result["outcome"] = "403"
+                result["outcome"] = no("403")
                 return
         if backend.mode == "http":
             if backend.rate_limit:
@@ -120,7 +124,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
                 step("password", "info", users=[item["username"] for item in backend.auth_credentials])
             if backend.maintenance:
                 step("maintenance", "fail")
-                result["outcome"] = "503"
+                result["outcome"] = no("503")
                 return
         states = collector.snapshot["proxies"].get(backend.name, {}).get("servers", {})
         servers = [server for server in backend.servers if server.enabled]
@@ -133,7 +137,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
                  status=states.get(server.name, {}).get("status", ""))
         if servers and not alive or not servers and not backend.extra_config:
             step("no_servers", "fail")
-            result["outcome"] = "503"
+            result["outcome"] = no("503")
         else:
             result["outcome"] = "backend"
 
@@ -152,6 +156,9 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         if frontend.default_backend:
             step("default", name=frontend.default_backend.name)
         finish(frontend.default_backend)
+    elif frontend.rdp != (parts.scheme == "rdp"):
+        step("not_rdp" if parts.scheme == "rdp" else "only_rdp", "fail")
+        result["outcome"] = "refused"
     elif frontend.ssl_enabled and not tls:
         step("plain_on_tls", "fail")
         result["outcome"] = "400"
@@ -205,7 +212,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
                 step("extra_applies", "info", lines=certain[:5])
             chosen = None
             for rule in sorted(frontend.routing_rules, key=lambda item: (item.priority, item.id)):
-                matched = rule_matches(rule, host, path, host if tls else "")
+                matched = rule_matches(rule, host, path, host if tls or frontend.rdp else "")
                 step("rule", "ok" if matched else "skip", rule_type=rule.rule_type,
                      value=rule.match_value, host=rule.match_host, backend=rule.backend.name)
                 if matched:
@@ -228,4 +235,6 @@ def _with_live(
             sitecheck.local_address(frontend.bind_address), port,
             tls=tls, host=host, path=path, certificate=tls, timeout=5,
         )
+    elif live and frontend.rdp and result["outcome"] == "backend":
+        result["live"] = sitecheck.probe_computer(sitecheck.local_address(frontend.bind_address), port, host)
     return result

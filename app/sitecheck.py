@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy.orm import Session
 
-from . import models
+from . import models, rdp
 
 TIMEOUT = 3.0
 # Random, so a visitor cannot pass for one of our own checks in the log.
@@ -92,6 +92,30 @@ def probe(
             server=response.getheader("Server"),
         )
     except (OSError, http.client.HTTPException, ValueError) as exc:
+        result["error"] = "timeout" if isinstance(exc, TimeoutError) else (str(exc) or type(exc).__name__)
+    finally:
+        if connection is not None:
+            connection.close()
+    result["ms"] = round((time.monotonic() - started) * 1000)
+    return result
+
+
+def probe_computer(address: str, port: int, host: str, timeout: float = 8.0) -> dict:
+    """Begin a Remote Desktop session the way a client does, up to the certificate."""
+    result: dict = {"computer": False, "ms": None, "error": None}
+    started = time.monotonic()
+    connection = None
+    try:
+        connection = socket.create_connection((address, port), timeout=timeout)
+        connection.sendall(rdp.request(rdp.EVERYTHING))
+        found = rdp.read_answer(connection.recv(100))
+        if not found:
+            raise OSError("the answer is not RDP")
+        connection = _tls_context().wrap_socket(connection, server_hostname=host)
+        result.update(computer=True, nla=found[0] != rdp.TLS)
+        der = connection.getpeercert(binary_form=True)
+        result["certificate"] = describe_certificate(der) if der else None
+    except (OSError, ValueError) as exc:
         result["error"] = "timeout" if isinstance(exc, TimeoutError) else (str(exc) or type(exc).__name__)
     finally:
         if connection is not None:

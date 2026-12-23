@@ -1,5 +1,5 @@
 import { html, useState, useEffect, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Dialog } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, find, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
+import { t, tn, store, api, attempt, refresh, find, byPriority, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
 import { AvailabilityBars } from '../charts.js';
 import { stateWord, stateTone, kindOf } from '../map.js';
 import { Discovery } from './discovery.js';
@@ -94,11 +94,21 @@ export const editable = backend => {
 };
 export const payload = value => cleanProtection(value);
 
+/** A file that the Remote Desktop programs of Windows, macOS, iOS and Android open. */
+function saveConnection(host, port) {
+  const link = document.createElement('a');
+  const lines = [`full address:s:${host}${port === 3389 ? '' : `:${port}`}`, 'prompt for credentials:i:1', 'authentication level:i:2', 'redirectclipboard:i:1'];
+  link.href = URL.createObjectURL(new Blob([`${lines.join('\r\n')}\r\n`], { type: 'application/x-rdp' }));
+  link.download = `${host}.rdp`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 function Addresses({ backend }) {
   const { data: sites, reload } = useLoad(() => api('/sites'), []);
   useEffect(() => { const timer = setInterval(reload, 30000); return () => clearInterval(timer); }, []);
   const entries = store.frontends.filter(frontend => frontend.mode === backend.mode && frontend.mode !== 'udp');
-  const [form, setForm] = useState({ frontend_id: (entries.find(item => item.ssl_enabled) || entries[0])?.id, host: '', path: '' });
+  const [form, setForm] = useState({ frontend_id: (entries.find(item => item.rdp) || entries.find(item => item.ssl_enabled) || entries[0])?.id, host: '', path: '' });
   const list = addressesOf(backend);
   const add = async () => {
     const path = form.path.trim() && form.path.trim() !== '/' ? form.path.trim() : '';
@@ -116,9 +126,10 @@ function Addresses({ backend }) {
       return html`<li key=${rule?.id || `d${frontend.id}`} class=${site && !site.ok ? 'bad' : ''}><div>${url ? html`<a class="stop-title" href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)}</a>` : html`<b class="stop-title">${rule ? ruleLabel(rule) : t('everything else')}</b>`}
           <small>${t('through')} <a href="#/entries/${frontend.id}">${frontend.name}, ${kindOf(frontend)} ${frontend.bind_port}</a></small></div>
         <span class="stop-state">${site ? (site.ok ? t('opens in {time}', { time: milliseconds(site.ms) }) : html`<b class="bad-text">${site.status > 0 ? t('error {code}', { code: site.status }) : t('does not open')}</b>`) : ''}</span>
+        ${rule && frontend.rdp && html`<button type="button" class="link" onClick=${() => saveConnection(rule.match_value, frontend.bind_port)} title=${t('Opens the connection in the Remote Desktop program')}>${t('Download {name}', { name: '.rdp' })}</button>`}
         ${rule ? html`<button type="button" class="icon-button" aria-label=${t('Remove address {name}', { name: ruleLabel(rule) })} onClick=${() => remove(rule)}><${Icon} name="close" /></button>` : html`<span></span>`}</li>`; })}</ul>` : html`<p class="muted">${t('Nothing leads to this service yet.')}</p>`}
     ${entries.length > 0 && html`<form class="address-form" onSubmit=${event => { event.preventDefault(); add(); }}>
-      <${Text} class="mono" aria-label=${t('Host name')} placeholder="app.example.com" value=${form.host} onInput=${host => setForm({ ...form, host })} required />
+      <${Text} class="mono" aria-label=${t('Host name')} placeholder=${find(entries, form.frontend_id)?.rdp ? 'pc.example.com' : 'app.example.com'} value=${form.host} onInput=${host => setForm({ ...form, host })} required />
       ${backend.mode === 'http' && html`<${Text} class="mono" aria-label=${t('Path')} placeholder=${t('/path, if needed')} value=${form.path} onInput=${path => setForm({ ...form, path })} />`}
       <${Select} aria-label=${t('Entry point')} value=${form.frontend_id} onChange=${frontend_id => setForm({ ...form, frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} />
       <button class="button" type="submit">${t('Add address')}</button></form>`}</section>`;
@@ -234,7 +245,7 @@ function commonDomain() {
   return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
 }
 
-const USUAL = [['WireGuard', 'udp', 51820, 180], ['OpenVPN', 'udp', 1194, 180], ['DNS', 'both', 53, 5], ['Minecraft', 'tcp', 25565], ['Minecraft Bedrock', 'udp', 19132, 60], ['RDP', 'tcp', 3389]];
+const USUAL = [['WireGuard', 'udp', 51820, 180], ['OpenVPN', 'udp', 1194, 180], ['DNS', 'both', 53, 5], ['Minecraft', 'tcp', 25565], ['Minecraft Bedrock', 'udp', 19132, 60]];
 
 /** A port for programs that are not websites: one step instead of a service and an entry point. */
 function OpenPort() {
@@ -248,7 +259,7 @@ function OpenPort() {
   const packets = form.protocol !== 'tcp';
   return html`<header class="page-head"><h1>${t('Open a port')}</h1><p>${t('For programs that are not websites: VPN, DNS, games, remote desktops.')}</p></header>
     <form class="stack plate narrow" onSubmit=${async event => { event.preventDefault(); await create(); }}>
-      <p class="examples">${USUAL.map(item => html`<button type="button" class="link" key=${item[0]} onClick=${() => pick(item)}>${item[0]}</button>`)}</p>
+      <p class="examples">${USUAL.map(item => html`<button type="button" class="link" key=${item[0]} onClick=${() => pick(item)}>${item[0]}</button>`)}<a href="#/services/rdp">${t('Remote desktop (RDP)')}</a></p>
       <div class="field"><span class="field-label">${t('Protocol')}</span><${Segmented} label=${t('Protocol')} value=${form.protocol} onChange=${protocol => change({ protocol })} options=${[['udp', 'UDP'], ['tcp', 'TCP'], ['both', t('Both')]]} /></div>
       <div class="form-grid"><${Field} label=${t('Port for visitors')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} placeholder="51820" required /><//>
         <${Field} label=${t('Name')} hint=${t('Latin letters, digits, dot, dash')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder="wireguard" required pattern="[A-Za-z0-9_.\\-]+" /><//></div>
@@ -258,6 +269,28 @@ function OpenPort() {
       ${packets && store.live?.engine === 'haproxy' && html`<${Note} kind=${store.live.udp ? 'info' : 'warn'}>${store.live.udp ? t('HAProxy cannot carry UDP. The manager runs nginx next to it for these ports.') : html`${t('HAProxy cannot carry UDP. Install nginx, and the manager will run it next to HAProxy for these ports.')} <a href="#/settings">${t('Open the settings')}</a>`}<//>`}
       ${packets && html`<p class="field-hint">${t('The program behind sees the address of this server instead of the visitor.')}</p>`}
       <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form>`;
+}
+
+/** Computers share one port: the name entered in the Remote Desktop program picks one. */
+function RemoteDesktop() {
+  const entry = store.frontends.filter(item => item.rdp && item.enabled).sort((a, b) => a.bind_port - b.bind_port)[0];
+  const [form, setForm] = useState({ hostname: '', address: '', target_port: 3389, port: entry?.bind_port || 3389, allow_networks: '' });
+  const change = patch => setForm(value => ({ ...value, ...patch }));
+  const computers = entry ? byPriority(entry.routing_rules) : [];
+  const create = async () => {
+    const result = await attempt(() => api('/services/rdp', 'POST', form), t('Saved. Apply the changes to put them to work.'));
+    if (result) { await refresh(); location.hash = `#/services/${result.id}`; }
+  };
+  return html`<header class="page-head"><h1>${t('Remote desktop')}</h1><p>${t('Any number of Windows computers behind one port. The name you enter in the Remote Desktop program decides which one opens.')}</p></header>
+    <form class="stack plate narrow" onSubmit=${async event => { event.preventDefault(); await create(); }}>
+      ${computers.length > 0 && html`<p class="muted">${t('Already behind port {port}:', { port: entry.bind_port })} ${computers.map((rule, index) => html`${index ? ', ' : ''}<a class="mono" href="#/services/${rule.backend_id}">${rule.match_value}</a>`)}</p>`}
+      <${Field} label=${t('Name for connecting')} hint=${t('It has to lead to this server in DNS')}><${Text} class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="pc.example.com" autofocus required /><//>
+      <div class="form-grid"><${Field} label=${t('Address of the computer')} hint=${t('On your network')}><${Text} class="mono" value=${form.address} onInput=${address => change({ address })} placeholder="192.168.1.20" required /><//>
+        <${Field} label=${t('Its port')}><${Num} min="1" max="65535" value=${form.target_port} onInput=${target_port => change({ target_port })} required /><//></div>
+      <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Passwords of open remote desktops are guessed day and night, so it is wise to name your networks.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}><${Text} class="mono" value=${form.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
+      ${!entry && html`<${Field} label=${t('Port for visitors')} hint=${t('Another one than 3389 is added to the name when connecting: pc.example.com:3390')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} required /><//>`}
+      <p class="field-hint">${t('The connection is passed on without decrypting: signing in (NLA), the certificate and the password stay between the visitor and the computer.')}</p>
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Add')}</button></footer></form>`;
 }
 
 function CreateManually() {
@@ -274,6 +307,7 @@ export function Services({ target }) {
   const back = html`<a class="back" href="#/services">${t('All services')}</a>`;
   if (target === 'new') return html`${back}<${Publish} />`;
   if (target === 'port') return html`${back}<${OpenPort} />`;
+  if (target === 'rdp') return html`${back}<${RemoteDesktop} />`;
   if (target === 'manual') return html`${back}<${CreateManually} />`;
   const selected = target && find(store.backends, target);
   if (selected) return html`${back}<${Detail} key=${selected.id} backend=${selected} availability=${availability?.[selected.name]} />`;

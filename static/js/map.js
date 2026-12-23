@@ -10,7 +10,7 @@ export const stateWord = state => (WORDS[state] ? t(WORDS[state]) : '');
 export const stateTone = state => TONES[state] || '';
 
 const sendsToTls = frontend => frontend.http_to_https || /redirect scheme https/.test(frontend.extra_config);
-export const kindOf = frontend => (frontend.mode !== 'http' ? frontend.mode.toUpperCase() : frontend.ssl_enabled ? 'HTTPS' : 'HTTP');
+export const kindOf = frontend => (frontend.rdp ? 'RDP' : frontend.mode !== 'http' ? frontend.mode.toUpperCase() : frontend.ssl_enabled ? 'HTTPS' : 'HTTP');
 
 /** Which lines leave which gate, without any coordinates. */
 export function buildNetwork({ frontends, backends, passthrough, live }) {

@@ -73,6 +73,7 @@ journalctl -u reverse-proxy-caddy -n 50
 | --- | --- | --- | --- |
 | HTTP and HTTPS sites, WebSocket, rules by host and path | yes | yes | yes |
 | Plain TCP, routing by SNI, TLS passthrough on a shared port | yes | `stream` | `caddy-l4` |
+| Remote desktops (RDP) by name | yes | yes | yes |
 | UDP | by an nginx beside it | `stream` | `caddy-l4` |
 | HTTP/3 | builds with QUIC | builds with `http_v3`, 1.25 and later | yes |
 | Sign-in page, passwords, networks, request limits | yes | yes | `caddy-ratelimit` |
@@ -114,6 +115,48 @@ Good to know:
 - A port that another program holds is named before anything changes. On Ubuntu
   this is often `systemd-resolved` on port 53: enter the address of the machine
   in the entry point instead of `*`.
+
+## Remote desktops by name
+
+Several Windows computers share one port, and the name entered in the Remote Desktop
+program decides which one opens. **Services, Open a port, Remote desktop** adds a
+computer in one step; all of its names have to lead to the proxy in DNS.
+
+Ordinary routing by SNI cannot do this. An RDP client first sends an unencrypted packet
+and waits for the answer of the computer; only then does it start TLS, which
+carries the name. So a small program of the manager, `reverse-proxy-rdp`, answers that
+packet, reads the name, connects to the computer and repeats the conversation there:
+
+```
+visitor -> web server :3389 -> reverse-proxy-rdp -> web server, 127.0.0.1 -> computer
+```
+
+Nothing is decrypted. The computer keeps its certificate, and signing in with NLA works,
+which it does not when a proxy ends TLS. Blocked addresses, allowed networks, balancing
+and stopping a server work as for any other service. systemd starts the program with the
+first visitor and it leaves after five quiet minutes. Updating or restarting the manager
+does not end open sessions, and applying a change does not with HAProxy and nginx.
+
+Good to know:
+
+- A client that connects by IP address names nobody. It gets the computer in the last line
+  of the entry point, or is turned away when there is none.
+- Programs that send no name in TLS are treated the same way. The page **Requests** shows
+  the name each visitor asked for and why somebody was turned away.
+- The promise about the kind of sign-in is made before the name is known, so computers
+  behind one port should offer the same one. Any Windows with NLA does. When `xrdp` or a computer
+  without NLA is mixed in, the first attempt after a change of computer may fail, the
+  next one works.
+- Everything goes over TCP. The faster UDP channel of RDP is not offered; clients do
+  without it by themselves.
+- The certificate warning comes from the computer. To get rid of it, give the
+  computer a certificate for its public name.
+- Open remote desktops are attacked around the clock. Name the networks that may enter, or
+  put a VPN in front.
+
+```bash
+journalctl -u reverse-proxy-rdp -n 50
+```
 
 ## HTTP/3
 

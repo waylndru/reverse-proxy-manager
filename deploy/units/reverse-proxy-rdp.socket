@@ -1,0 +1,10 @@
+[Unit]
+Description=Reverse Proxy Manager, Remote Desktop by name
+
+[Socket]
+ListenStream=127.0.0.1:8406
+Backlog=128
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

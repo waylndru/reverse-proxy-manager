@@ -25,6 +25,8 @@ from .engines.stats import connections, traffic
 FAST_INTERVAL = 2.0
 IDLE_INTERVAL = 10.0
 SOCKET_TIMEOUT = 3.0
+# Listeners behind another one, whose traffic would be counted twice.
+INNER = ("hpm_terminated_", "hpm_rdp_")
 COUNTERS = ("req", "bin", "bout", "s2", "s3", "s4", "s5", "conn")
 
 
@@ -207,7 +209,7 @@ class Collector:
         ]
         outer = [
             item for name, item in proxies.items()
-            if "frontend" in item and name != "stats" and not name.startswith("hpm_terminated_")
+            if "frontend" in item and name != "stats" and not name.startswith(INNER)
         ]
         total = {
             "rps": round(sum(item["frontend"]["rps"] for item in public), 2),
@@ -281,7 +283,7 @@ class Collector:
                     "*", row,
                     # The inner half of a split listener repeats the outer traffic.
                     {**delta, "bin": 0, "bout": 0, "conn": 0}
-                    if name.startswith("hpm_terminated_") else delta,
+                    if name.startswith(INNER) else delta,
                     None,
                 )
             else:

@@ -241,9 +241,18 @@ install_system_files() {
     # Older versions, which an unsuccessful update puts back, do not have these.
     if [[ -d "$INSTALL_DIR/deploy/units" ]]; then
         install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/units/*.service /etc/systemd/system/
+        if [[ -f "$INSTALL_DIR/deploy/units/reverse-proxy-rdp.socket" ]]; then
+            install -o root -g root -m 0644 "$INSTALL_DIR/deploy/units/reverse-proxy-rdp.socket" /etc/systemd/system/
+        fi
         if [[ -f /etc/systemd/system/reverse-proxy-udp.service ]]; then
             # Starts with HAProxy, and only when there are UDP entries.
             systemctl enable --quiet reverse-proxy-udp.service
+        fi
+        if [[ -f /etc/systemd/system/reverse-proxy-rdp.socket ]]; then
+            # Only the socket waits; the program starts with the first RDP visitor.
+            systemctl daemon-reload
+            systemctl enable --quiet --now reverse-proxy-rdp.socket ||
+                echo "  warning: port 127.0.0.1:8406 is taken, RDP by name will not work" >&2
         fi
         install -d -m 0755 -o root -g root "$SERVER_LIBRARY/keys"
         install -o root -g root -m 0644 "$INSTALL_DIR"/deploy/keys/*.asc "$SERVER_LIBRARY/keys/"

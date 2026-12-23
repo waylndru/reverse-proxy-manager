@@ -9,7 +9,7 @@ import json
 import re
 import subprocess
 
-from .. import passes, protection
+from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names
 from ..haproxy import _target
 from .extras import ALWAYS, Answer, Condition, HeaderChange
@@ -389,6 +389,24 @@ class Writer:
             ]}, {"wrapper": "tls"}]
         return server
 
+    def computers(self, stream: Stream) -> dict[str, dict]:
+        """An RDP entry: to the dispatcher, which finds out the name, and back from it.
+
+        The way back carries no PROXY line, because layer4 would then miss the end of the
+        connection. The dispatcher looks after the allowed networks instead."""
+        frontend = stream.frontend
+        routes = [_route([{"handler": "close"}], matchers(answer.when)) for answer in stream.extras.answers]
+        if stream.native:
+            routes += adapt(stream.native, layer4=True)
+        routes.append(_route([{
+            "handler": "proxy", "proxy_protocol": "v1", "upstreams": [{"dial": [_target(*rdp.LISTEN)]}],
+        }]))
+        servers = {frontend.name: {"listen": [self._listen(frontend)], "routes": routes}}
+        for port, service in stream.ways():
+            handlers = [self._marker(service), self._dial(service)] if service.servers else [{"handler": "close"}]
+            servers[f"hpm_rdp_{port}"] = {"listen": [f"tcp/127.0.0.1:{port}"], "routes": [_route(handlers)]}
+        return servers
+
     def stream(self, stream: Stream) -> dict | None:
         frontend = stream.frontend
         if not stream.services:
@@ -427,7 +445,10 @@ def generate(plan: Plan) -> str:
     writer = Writer(plan)
     used = {item.id: item for listener in [*plan.sites, *plan.streams] for item in listener.certificates}
     apps: dict = {"http": {"servers": {site.frontend.name: writer.site(site) for site in plan.sites}}}
-    streams = {stream.frontend.name: writer.stream(stream) for stream in plan.streams}
+    streams = {stream.frontend.name: writer.stream(stream) for stream in plan.streams if not stream.frontend.rdp}
+    for stream in plan.streams:
+        if stream.frontend.rdp and stream.services:
+            streams |= writer.computers(stream)
     if any(streams.values()):
         apps["layer4"] = {"servers": {name: value for name, value in streams.items() if value}}
     if used:

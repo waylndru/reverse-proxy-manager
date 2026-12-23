@@ -26,6 +26,8 @@ class Frontend(Base):
     ssl_strict_sni = Column(Boolean, nullable=False, default=False)
     http_to_https = Column(Boolean, default=False)
     http3 = Column(Boolean, nullable=False, default=False, server_default="0")
+    # Remote Desktop: computers are told apart by the name inside the protocol, see rdp.py.
+    rdp = Column(Boolean, nullable=False, default=False, server_default="0")
     default_backend_id = Column(Integer, ForeignKey("backends.id"), nullable=True)
     maxconn = Column(Integer, default=10000)
     enabled = Column(Boolean, default=True)
