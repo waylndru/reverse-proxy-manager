@@ -6,6 +6,7 @@ Without DATA_DIR a sample that uses every feature is created. The addresses of a
 servers are taken over by small stand-ins on the loopback interface.
 """
 
+import ctypes
 import base64
 import hashlib
 import http.client
@@ -117,9 +118,15 @@ def serve(address: str, port: int, tls: bool, tcp: bool, certificate: str) -> No
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
+def unshare_network() -> None:
+    # os.unshare exists since Python 3.12.
+    if ctypes.CDLL(None, use_errno=True).unshare(0x40000000):
+        raise OSError(ctypes.get_errno(), "unshare")
+
+
 def other_side(addresses: dict) -> None:
     """The servers live in a network of their own, so they may use the ports of the proxy too."""
-    os.unshare(os.CLONE_NEWNET)
+    unshare_network()
     task = f"/proc/{os.getpid()}/task/{threading.get_native_id()}/ns/net"
     sh("nsenter", f"--net=/proc/{os.getpid()}/ns/net", "ip", "link", "add", "near", "type", "veth",
        "peer", "name", "far", "netns", task)
