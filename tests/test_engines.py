@@ -239,6 +239,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.releases({"3.2", "3.4"}), {"version": "3.4.9", "branch": "3.4", "waiting": ""})
         self.assertEqual(self.releases(set()), {"version": "", "branch": "", "waiting": ""})
 
+    def test_a_failed_look_keeps_what_was_known(self):
+        busy = urllib.error.HTTPError("https://example.com", 503, "Busy", None, None)
+        known = {"checked": 1, "project": {"haproxy": "3.2.30"}, "branch": "3.2", "waiting": "3.4"}
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "versions.json"
+            cache.write_text(json.dumps(known))
+            with (
+                patch.object(packages, "CACHE", cache), patch.object(packages, "run_helper"),
+                patch.object(packages, "_haproxy_from_project", side_effect=busy),
+                patch.object(packages, "_from_project", return_value="1.30.9"),
+            ):
+                packages._refresh()
+                after = packages._cached()
+        self.assertEqual((after["project"]["haproxy"], after["project"]["nginx"]), ("3.2.30", "1.30.9"))
+        self.assertEqual((after["branch"], after["waiting"], after["failed"]), ("3.2", "3.4", True))
+
+    def test_a_busy_server_is_asked_again(self):
+        busy = urllib.error.HTTPError("https://example.com", 503, "Busy", None, None)
+        answer = Mock(__enter__=lambda self: self, __exit__=lambda *_a: None, read=lambda _limit: b"ok")
+        with patch.object(packages.urllib.request, "urlopen", side_effect=[busy, answer]), patch.object(packages.time, "sleep"):
+            self.assertEqual(packages._download("https://example.com"), b"ok")
+
     def test_other_versions_are_not_installed(self):
         cache = {"checked": 1, "project": {"haproxy": ""}, "branch": "", "waiting": ""}
         with (
