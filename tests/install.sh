@@ -32,7 +32,8 @@ step "One-line installation of $OLD"
 HPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
 healthy https
 [[ "$(version $APP)" == "${OLD#v}" ]]
-printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" |
+# Anything typed before the question is thrown away.
+{ sleep 3; echo "$PASSWORD"; sleep 1; echo "$PASSWORD"; sleep 3; } |
     script -qec "haproxy-managerctl user create --username owner" /dev/null
 sign_in https
 CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
