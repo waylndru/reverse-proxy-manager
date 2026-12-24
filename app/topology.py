@@ -95,7 +95,37 @@ class Topology:
     acme_routes_by_frontend: dict[int, list[models.PassthroughRoute]]
 
 
-def collect(db: Session) -> Topology:
+def _refuse_names(
+    settings: dict, engine: str, page: int, frontends: list[models.Frontend], backends: list[models.Backend],
+) -> None:
+    """Names the chosen server would refuse, said in words that tell what to do."""
+    if engine == "haproxy":
+        # A service called "stats" still works next to the page of that name, so it may stay.
+        used = {"rpm_blocked"} | ({"rpm_revoked"} if settings.get("portal_host") else set())
+        if any(settings.get(key) for key in ("portal_host", "status_host", "mcp_host")):
+            used.add("rpm_portal")
+        if any(item.mode == "http" and item.bind_port in (80, 443) for item in frontends):
+            used.add("acme_challenge")
+        for item in [
+            *(item for item in backends if item.mode != "udp" and item.name in used),
+            *(item for item in frontends if item.mode != "udp" and page and item.name == "stats"),
+        ]:
+            raise ValueError(
+                f"The manager itself uses the name '{item.name}'; give this "
+                f"{'service' if isinstance(item, models.Backend) else 'entry point'} another name"
+            )
+    elif engine == "nginx":
+        seen: dict[tuple[bool, str], str] = {}
+        for backend in backends:
+            if any(server.enabled for server in backend.servers):
+                other = seen.setdefault((backend.mode == "http", backend.name.lower()), backend.name)
+                if other != backend.name:
+                    raise ValueError(
+                        f"nginx does not tell the services '{other}' and '{backend.name}' apart; rename one of them"
+                    )
+
+
+def collect(db: Session, engine: str | None = None) -> Topology:
     frontends = db.query(models.Frontend).filter(models.Frontend.enabled == True).all()
     backends = db.query(models.Backend).filter(models.Backend.enabled == True).all()
     passthrough_routes = db.query(models.PassthroughRoute).filter(
@@ -123,6 +153,8 @@ def collect(db: Session) -> Topology:
             + ", ".join(collisions)
         )
     page = statistics_port(db)
+    settings = {**models.DEFAULT_SETTINGS, **get_global_defaults(db)}
+    _refuse_names(settings, engine or settings["engine"], page, frontends, backends)
     for frontend in frontends:
         if frontend.bind_port == page and "tcp" in protocols(frontend):
             raise ValueError(

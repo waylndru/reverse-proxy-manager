@@ -1,6 +1,7 @@
 """Explains what the saved configuration does with a request."""
 
 import ipaddress
+import re
 from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
@@ -11,6 +12,13 @@ from .metrics import collector
 from .safety import names_match, tls_domains_overlap
 
 UNSIMULATED = ("use_backend", "http-request", "tcp-request", "redirect", "default_backend")
+# HAProxy goes through them in this order, wherever they stand.
+CONNECTION_PHASES = ("tcp-request connection", "tcp-request session", "tcp-request content")
+REQUEST_PHASES = ("http-request", "redirect")
+LETS_PASS = re.compile(r"(?:http-request allow|tcp-request \w+ accept)\b")
+# These end the request as well.
+ENDS = re.compile(r"(?:http-request|tcp-request \w+) (auth|use-service|silent-drop)\b")
+ENDS_WITH = {"auth": "401", "use-service": "unknown", "silent-drop": "refused"}
 
 
 def frontend_certificates(frontend: models.Frontend) -> list[models.Certificate]:
@@ -46,6 +54,51 @@ def rule_matches(rule: models.RoutingRule, host: str, path: str, sni: str) -> bo
     if rule.rule_type == "path":
         return value == path.lower()
     return path.lower().startswith(value)
+
+
+def _extra_answer(verdicts: list[tuple[str, bool | None]], phases: tuple[str, ...]) -> tuple[str, list[str]] | None:
+    """What the extra directives answer by themselves and the lines that decide it. The answer is
+    "unknown" when it depends on a condition that is not understood; None lets the request go on."""
+    doubtful: list[tuple[str, str]] = []
+    skipped = False
+    for phase in phases:
+        gate = ""  # lets the request past the rest of this phase, perhaps
+        for line, verdict in verdicts:
+            if verdict is False or not line.startswith(phase):
+                continue
+            if LETS_PASS.match(line):
+                if verdict:
+                    break
+                gate = line
+                continue
+            ends = ENDS.match(line)
+            status = conditions.final_status(line) or (ENDS_WITH[ends[1]] if ends else None)
+            if status is None:
+                continue
+            doubtful += [(gate, "unknown")] * bool(gate) + [(line, status)]
+            if verdict and gate:
+                skipped = True
+                break
+            if verdict:
+                known = len({item[1] for item in doubtful}) == 1
+                return status if known else "unknown", list(dict.fromkeys(item[0] for item in doubtful))
+    return ("unknown", list(dict.fromkeys(item[0] for item in doubtful))) if skipped else None
+
+
+def _extra_service(verdicts: list[tuple[str, bool | None]]) -> tuple[list[str | None], list[str]]:
+    """Names of the services that extra directives may choose, and those lines. None stands
+    for the ordinary default service."""
+    names: list[str | None] = []
+    lines = []
+    for line, verdict in verdicts:
+        words = line.split()
+        if words[0] == "use_backend" and verdict is not False and len(words) > 1:
+            names.append(words[1])
+            lines.append(line)
+            if verdict:
+                return names, lines
+    last = next((line for line, _verdict in reversed(verdicts) if line.startswith("default_backend ")), None)
+    return [*names, last.split()[1] if last else None], [*lines, *([last] if last else [])]
 
 
 def _source_allowed(backend: models.Backend, source: str) -> bool | None:
@@ -85,6 +138,11 @@ def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int
     if source:
         ipaddress.ip_address(source)
     host = parts.hostname.lower()
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode()
+        except UnicodeError as exc:
+            raise ValueError("Enter an address such as https://app.example.com/path") from exc
     tls = parts.scheme == "https"
     port = parts.port or {"https": 443, "rdp": 3389}.get(parts.scheme, 80)
     path = parts.path or "/"
@@ -125,6 +183,22 @@ def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int
         """Only websites answer with an error; other connections just end."""
         return status if frontend.mode == "http" else "refused"
 
+    def answered(lines: list[str], request: conditions.Request, acls: dict, phases: tuple[str, ...]) -> bool:
+        """Whether extra directives end the request in one of these phases."""
+        verdicts = [
+            (line, conditions.applies(line, request, acls)) for line in lines if line.startswith(phases)
+        ]
+        unknown = [line for line, verdict in verdicts if verdict is None]
+        answer = _extra_answer(verdicts, phases)
+        if answer and answer[0] != "unknown":
+            step("extra_answer", "ok" if answer[0][0] in "23" else "fail", lines=answer[1], status=answer[0])
+            result["outcome"] = no(answer[0])
+        elif answer or unknown:
+            step("extra_config", "warn", lines=(answer[1] if answer else unknown)[:5])
+            if answer:
+                result["outcome"] = "unknown"
+        return answer is not None
+
     def finish(backend: models.Backend | None) -> None:
         if backend is None:
             step("no_route", "fail")
@@ -160,25 +234,19 @@ def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int
         if engine == "haproxy" or not (getattr(backend, f"extra_{engine}") or "").strip():
             lines = [line.strip() for line in (backend.extra_config or "").splitlines()]
             request = conditions.Request(host, port, path, tls, source)
-            answer = next((
-                (line, conditions.final_status(line)) for line in lines
-                if conditions.final_status(line) and conditions.applies(line, request, conditions.named_acls(lines, request))
-            ), None)
-            if answer:
-                step("extra_answer", "ok" if answer[1][0] in "23" else "fail", lines=[answer[0]], status=answer[1])
-                result["outcome"] = answer[1] if backend.mode == "http" else no(answer[1])
+            if answered(lines, request, conditions.named_acls(lines, request), CONNECTION_PHASES + REQUEST_PHASES):
                 return
         for server in servers:
             up = states.get(server.name, {}).get("up")
             if (runtime.server_state(backend.name, server.name) == "maint"
                     or states.get(server.name, {}).get("status", "").startswith("MAINT")):
                 up = False
-            alive += up is not False
+            alive += up is not False and server.weight != 0  # 0 gets no new visitors
             step("server", "fail" if up is False else "ok" if up else "info",
                  name=server.name, address=f"{server.address}:{server.port}",
                  status=states.get(server.name, {}).get("status", ""))
         own = any(line.split()[:1] in (["server"], ["server-template"]) for line in (backend.extra_config or "").splitlines())
-        if servers and not alive or not servers and not own and not backend.extra_nginx and not backend.extra_caddy:
+        if not alive and not own and (servers or not backend.extra_nginx and not backend.extra_caddy):
             step("no_servers", "fail")
             result["outcome"] = no("503")
         else:
@@ -224,38 +292,33 @@ def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int
         acme = frontend.mode == "http" and port in (80, 443) and path.startswith(
             "/.well-known/acme-challenge/"
         )
-        if rejected:
+        lines = [line.strip() for line in (frontend.extra_config or "").splitlines()]
+        native = "" if engine == "haproxy" else (getattr(frontend, f"extra_{engine}") or "").strip()
+        if native:
+            lines = []
+        request = conditions.Request(host, port, path, tls, source)
+        acls = {"is_acme": acme, **conditions.named_acls(lines, request)}
+        if rejected or answered(lines, request, acls, CONNECTION_PHASES):
+            pass
+        elif frontend.mode == "http" and frontend.http_to_https and not frontend.ssl_enabled and not acme:
+            step("redirect", location=f"https://{host}{path}")
+            result["outcome"] = "301"
+        elif frontend.mode == "http" and answered(lines, request, acls, REQUEST_PHASES):
             pass
         elif acme:
             step("acme")
             result["outcome"] = "acme"
-        elif frontend.mode == "http" and frontend.http_to_https and not frontend.ssl_enabled:
-            step("redirect", location=f"https://{host}{path}")
-            result["outcome"] = "301"
         else:
-            lines = [line.strip() for line in (frontend.extra_config or "").splitlines()]
-            native = "" if engine == "haproxy" else (getattr(frontend, f"extra_{engine}") or "").strip()
             if native:
                 # These replace the directives of HAProxy, and nothing here reads them.
                 step("extra_config", "warn", lines=native.splitlines()[:5])
-                lines = []
-            request = conditions.Request(host, port, path, tls, source)
-            # "is_acme" is generated; such requests have been answered above.
-            acls = {"is_acme": False, **conditions.named_acls(lines, request)}
             verdicts = [
-                (line, conditions.applies(line, request, acls))
-                for line in lines if line.startswith(UNSIMULATED)
+                (line, conditions.applies(line, request, acls)) for line in lines if line.startswith(UNSIMULATED)
             ]
-            unknown = [line for line, verdict in verdicts if verdict is None]
-            certain = [line for line, verdict in verdicts if verdict]
-            if unknown:
-                step("extra_config", "warn", lines=unknown[:5])
-            answer = next(((line, conditions.final_status(line)) for line in certain
-                           if conditions.final_status(line)), None)
-            if answer and not unknown and frontend.mode == "http":
-                step("extra_answer", "ok" if answer[1][0] in "23" else "fail", lines=[answer[0]], status=answer[1])
-                result["outcome"] = answer[1]
-                return _with_live(result, frontend, host, port, path, tls, live)
+            certain = [
+                line for line, verdict in verdicts
+                if verdict and not line.startswith(("use_backend ", "default_backend "))
+            ]
             if certain:
                 step("extra_applies", "info", lines=certain[:5])
             portal = protection.portal_settings({row.key: row.value for row in db.query(models.GlobalConfig)})
@@ -271,7 +334,17 @@ def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int
                 if matched:
                     chosen = rule.backend
                     break
-            if chosen is None and frontend.default_backend:
+            names, choosing = _extra_service(verdicts)
+            if choosing and (chosen is None or frontend.rdp):  # the rules of an RDP entry come after them
+                default = frontend.default_backend.name if frontend.default_backend else None
+                names = {name or (None if frontend.rdp else default) for name in names}
+                chosen = db.query(models.Backend).filter_by(name=names.pop()).first() if len(names) == 1 else None
+                if chosen is None:
+                    step("extra_config", "warn", lines=choosing[:5])
+                    result["outcome"] = "unknown"
+                    return _with_live(result, frontend, host, port, path, tls, live)
+                step("extra_applies", "info", lines=choosing[:5])
+            elif chosen is None and frontend.default_backend:
                 chosen = frontend.default_backend
                 step("default", name=chosen.name)
             finish(chosen)

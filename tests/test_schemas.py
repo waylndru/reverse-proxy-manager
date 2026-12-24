@@ -174,6 +174,72 @@ class SchemaValidationTests(unittest.TestCase):
         self.assertEqual(schemas._extra_config("# note\noption forwardfor"), "# note\noption forwardfor")
 
 
+class AddressTests(unittest.TestCase):
+    def test_server_addresses(self):
+        for address in (
+            "10.0.0.5", "::1", "[::1]", "fe80::1%eth0", "my_app", "app.example.com.", "ipv4@10.0.0.5", "unix@/run/app.sock",
+        ):
+            with self.subTest(address=address):
+                self.assertEqual(schemas.ServerCreate(name="a", address=address, port=80).address, address)
+        for address in (
+            "10.0.0.5:8080", "http://10.0.0.5", "10.0.0.5#x", "10.0.0.1:80;ip_hash;#", "10.0.0.5/app", 'a"b', "a'b",
+            "a\\b", "a{b", "$HOME", "[::1", "10.0.0.5,10.0.0.6",
+        ):
+            with self.subTest(address=address), self.assertRaises(ValidationError):
+                schemas.ServerCreate(name="a", address=address, port=80)
+
+    def test_bind_addresses(self):
+        for address in ("*", "::", "[::]", "10.0.0.5", "ipv4@*", "10.0.0.1:80,10.0.0.2", "server.example.com"):
+            for kind in (schemas.FrontendCreate, schemas.FrontendImport):
+                with self.subTest(address=address):
+                    self.assertEqual(kind(name="a", bind_port=80, bind_address=address).bind_address, address)
+        for address in ("10.0.0.5:80", "*;", "10.0.0.5#", '"*"', "10.0.0.1#,10.0.0.2", "http://10.0.0.5"):
+            with self.subTest(address=address), self.assertRaises(ValidationError):
+                schemas.FrontendCreate(name="a", bind_port=80, bind_address=address)
+
+    def test_an_odd_address_of_an_older_release_can_still_be_read(self):
+        server = {"id": 1, "backend_id": 1, "name": "a", "address": "10.0.0.5#x", "port": 80}
+        self.assertEqual(schemas.ServerOut(**server).address, "10.0.0.5#x")
+
+    def test_rule_paths(self):
+        for path in ("/app/#/login", "/a?b=1", '/a"b', "/a\\b"):
+            rule = {"backend_id": 1, "rule_type": "path_prefix", "match_value": path}
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    schemas.RoutingRuleCreate(**rule).refuse_hopeless()
+                schemas.RoutingRuleOut(id=1, frontend_id=1, **rule)
+                with self.assertRaises(ValidationError):
+                    schemas.ServicePublish(hostname="a.example.com", path=path, target="10.0.0.5:80", frontend_id=1)
+        schemas.RoutingRuleCreate(backend_id=1, rule_type="path", match_value="/it's(1)").refuse_hopeless()
+
+    def test_the_fragment_of_a_health_check_is_dropped(self):
+        self.assertEqual(schemas.BackendCreate(name="a", health_check_uri="/h?a=1#x").health_check_uri, "/h?a=1")
+
+
+class NameTests(unittest.TestCase):
+    def test_names_of_the_manager_are_not_given_to_new_services(self):
+        for name in ("stats", "acme_challenge", "rpm_portal", "RPM_x"):
+            with self.subTest(name=name):
+                self.assertTrue(schemas.is_reserved_name(name))
+                with self.assertRaises(ValidationError):
+                    schemas.PortPublish(name=name, port=5000, address="10.0.0.5", target_port=5000)
+                with self.assertRaises(ValidationError):
+                    schemas.ServicePublish(hostname="a.example.com", target="10.0.0.5:80", frontend_id=1, name=name)
+                # One from an older release has to stay editable.
+                self.assertEqual(schemas.BackendCreate(name=name).name, name)
+        self.assertFalse(schemas.is_reserved_name("statistics"))
+
+
+class TimeoutTests(unittest.TestCase):
+    def test_no_limit_means_the_same_on_every_server(self):
+        values = {
+            "global_maxconn": 1000, "timeout_connect": "5s", "timeout_client": "0s", "timeout_server": "00ms",
+            "timeout_tunnel": "1h", "stats_enabled": True, "stats_port": 8404, "stats_user": "admin",
+        }
+        data = schemas.SettingsUpdate(**values)
+        self.assertEqual((data.timeout_connect, data.timeout_client, data.timeout_server), ("5s", "24d", "24d"))
+
+
 class RoundTripTests(unittest.TestCase):
     def test_everything_that_can_be_saved_is_also_returned(self):
         for saved, returned in ((schemas.BackendCreate, schemas.BackendOut), (schemas.FrontendCreate, schemas.FrontendOut)):
