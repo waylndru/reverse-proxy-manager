@@ -35,6 +35,13 @@ for (const [file, source] of sources) {
   }
 }
 
+// A click on the text of a label presses the first button inside it.
+for (const [file, source] of sources) {
+  for (const [, attributes, inner] of source.matchAll(/<\$\{Field\}((?:[^>]|=>)*)>((?:(?!<\/\/>)[\s\S]){0,400})/g)) {
+    if (!/\bgroup\b/.test(attributes) && /^\s*(?:<span[^>]*>.*?)?<\$\{(Segmented|Copy|Button|Action)\}/.test(inner)) problems.push(`${file}: Field around buttons needs "group": ${inner.slice(0, 60)}`);
+  }
+}
+
 const ru = (await import(path.resolve(root, "ru.js"))).default;
 const holes = text => [...new Set([...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]))].sort().join();
 for (const [file, source] of sources) {

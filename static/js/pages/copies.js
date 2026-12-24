@@ -15,12 +15,15 @@ export function Copies() {
   const run = async () => { if (await save()) { await attempt(() => api('/offsite/run', 'POST'), t('The copy is stored')); reload(); } };
   const download = async () => {
     const token = document.cookie.match(/(?:^|; )rpm_csrf=([^;]+)/)?.[1];
-    const response = await fetch('/api/offsite/download', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token ? decodeURIComponent(token) : '' }, body: JSON.stringify({ passphrase: phrase }) });
-    if (!response.ok) { toast(t('The copy could not be made'), 'bad'); return; }
+    const response = await fetch('/api/offsite/download', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token ? decodeURIComponent(token) : '' }, body: JSON.stringify({ passphrase: phrase }) }).catch(() => null);
+    if (!response?.ok) {
+      const reason = (await response?.json().catch(() => null))?.detail;
+      toast(typeof reason === 'string' ? reason : t('The copy could not be made'), 'bad'); return;
+    }
     const link = document.createElement('a');
     link.href = URL.createObjectURL(await response.blob());
     link.download = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'reverse-proxy-manager.tar.gz.enc';
-    link.click(); URL.revokeObjectURL(link.href); setPhrase('');
+    link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); setPhrase('');
   };
   const last = data.last || {};
   return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await save(); }}><h2>${t('Copy on another machine')}</h2>
@@ -33,7 +36,7 @@ export function Copies() {
         <${Field} label=${t('Passphrase for the encryption')} hint=${t('Write it down somewhere else: without it the copy is useless.')}><${Text} type="password" autocomplete="new-password" minlength="10" value=${form.passphrase} onInput=${passphrase => change({ passphrase })} placeholder=${data.passphrase_set ? t('It is set') : ''} required=${!data.passphrase_set} /><//>
         <${Field} label=${t('Copies to keep')}><${Num} min="1" max="365" value=${form.keep} onInput=${keep => change({ keep })} /><//>
         <${Field} label=${t('Hour of the day')}><${Num} min="0" max="23" value=${form.hour} onInput=${hour => change({ hour })} /><//></div>
-        ${form.kind === 'sftp' && key && html`<${Field} wide label=${t('Add this key to authorized_keys on that machine')}><span class="key-line"><code>${key}</code><${Copy} text=${key} /></span><//>`}`}
+        ${form.kind === 'sftp' && key && html`<${Field} group wide label=${t('Add this key to authorized_keys on that machine')}><span class="key-line"><code>${key}</code><${Copy} text=${key} /></span><//>`}`}
       <footer class="form-foot">${form.kind && html`<${Action} onClick=${run}>${t('Save and send now')}<//>`}<button class="button primary" type="submit">${t('Save')}</button></footer></form>
     <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await download(); }}><h2>${t('Download a copy')}</h2><p>${t('The same encrypted file, straight to this computer. To restore it on a new server:')}</p><pre>sudo reverse-proxy-managerctl copy restore reverse-proxy-manager-….tar.gz.enc</pre>
       <${Field} label=${t('Passphrase for the encryption')} hint=${t('At least 10 characters')}><${Text} type="password" autocomplete="new-password" minlength="10" value=${phrase} onInput=${setPhrase} required /><//>

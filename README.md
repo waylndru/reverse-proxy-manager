@@ -197,7 +197,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.4.0 bash
+  | sudo RPM_REF=v4.4.1 bash
 ```
 
 Going back to an older release this way is not supported, because its database

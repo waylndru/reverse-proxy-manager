@@ -1,5 +1,5 @@
 import { html, useState, Lamp, Segmented, useLoad, useEffect } from '../ui.js';
-import { t, tn, store, api, number, speed, milliseconds, clock, dateTime, serviceState, titleOf } from '../core.js';
+import { t, tn, store, api, number, speed, milliseconds, clock, dateTime, serviceState, titleOf, neverApplied } from '../core.js';
 import { NetworkMap } from '../map.js';
 import { LineChart } from '../charts.js';
 import { TimeBar, brokenAt, momentName, pastBackends, snapshotAt, useTimeline } from '../timebar.js';
@@ -8,6 +8,7 @@ import { describeInsight, describeEvent, insightLink, toneOf } from '../insights
 function headline() {
   const { live, backends } = store;
   if (!live) return { state: 'idle', text: t('Reading the state of {engine}') };
+  if (!live.ok && neverApplied()) return { state: 'idle', text: t('Nothing is applied yet') };
   if (!live.ok) return { state: 'bad', text: t('{engine} is not answering') };
   const used = backends.filter(backend => backend.enabled);
   const down = used.filter(backend => serviceState(backend) === 'down');

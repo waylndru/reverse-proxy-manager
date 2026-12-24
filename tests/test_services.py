@@ -82,6 +82,23 @@ class TraceTests(ServiceFixture):
 
 
 class InsightTests(ServiceFixture):
+    def test_a_new_installation_is_no_outage(self):
+        silent = {"ts": 1, "ok": False, "proxies": {}}
+        self.db.add_all(models.GlobalConfig(key=key, value=value) for key, value in (
+            ("stats_enabled", "true"), ("stats_user", "admin"), ("stats_pass", "admin"),
+        ))
+        self.db.commit()
+        for text, expected, unexpected in (
+            ("global\n  daemon\n", "not_applied", "proxy_unreachable"),
+            (haproxy.generate_config(self.db), "proxy_unreachable", "not_applied"),
+        ):
+            with patch.object(insights.collector, "snapshot", silent), patch.object(insights.engines, "read_live", return_value=text), \
+                    patch.object(insights.engines, "live", return_value="haproxy"):
+                codes = {code for code, _target in self.codes()}
+            self.assertIn(expected, codes)
+            self.assertNotIn(unexpected, codes)
+            self.assertEqual("default_stats_password" in codes, expected == "proxy_unreachable")
+
     def codes(self):
         return {(item["code"], item["target"]) for item in insights.collect(self.db)}
 

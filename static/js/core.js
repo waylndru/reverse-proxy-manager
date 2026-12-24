@@ -228,6 +228,8 @@ export function lineNumbers(backends) {
   return taken;
 }
 export const lineStyle = backend => ({ '--line': backend ? `var(--line-${lineNumbers(store.backends).get(backend.id) ?? 0})` : 'var(--line-sealed)' });
+/** The web server cannot answer the manager before it got the first configuration from here. */
+export const neverApplied = () => store.insights.some(item => item.code === 'not_applied');
 export const titleOf = backend => backend.title || backend.name;
 
 /** Condition of a service: down, failing, partial, slow, maintenance, up, unknown or off. */

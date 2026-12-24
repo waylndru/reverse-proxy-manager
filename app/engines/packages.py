@@ -20,10 +20,14 @@ FIRST_BRANCH = (3, 2)  # the oldest long-term branch of HAProxy that is offered 
 MAX_AGE = 86400
 RETRY_AGE = 600  # after a look that failed
 MAX_LIST = 30_000_000
+PACKAGE_STATE = tuple(map(Path, (
+    "/var/lib/dpkg/status", "/var/lib/apt/lists", "/etc/apt/sources.list", "/etc/apt/sources.list.d", "/etc/apt/preferences.d",
+)))
 NUMBER = re.compile(r"\d+\.\d+(?:\.\d+)*")
 
 _lock = threading.Lock()
 _job: dict = {}
+_candidates: dict[str, tuple] = {}
 
 
 def _short(value: str) -> str:
@@ -139,6 +143,15 @@ def _from_project(name: str, branch: str = "") -> str:
 
 
 def _from_distribution(name: str) -> str:
+    """Asking takes more than half a second, so the answer lasts until the packages change."""
+    stamp = tuple(path.stat().st_mtime_ns if path.exists() else 0 for path in PACKAGE_STATE)
+    known = _candidates.get(name)
+    if known is None or known[0] != stamp:
+        known = _candidates[name] = (stamp, _ask_distribution(name))
+    return known[1]
+
+
+def _ask_distribution(name: str) -> str:
     result = subprocess.run(
         ["apt-cache", "policy", name], capture_output=True, text=True, timeout=20, check=False,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
