@@ -14,6 +14,7 @@ from itertools import product
 from pathlib import Path
 
 MAX_PAGE_BYTES = 256_000
+NO_LIMIT = 10 * 86_400_000  # what a timeout of 0 means in HAProxy, ten days in milliseconds
 TERMINAL = {"return", "deny", "reject", "tarpit", "redirect", "silent-drop"}
 # Options and directives that only tune HAProxy itself or describe its defaults.
 HARMLESS_OPTIONS = {
@@ -107,6 +108,8 @@ def milliseconds(value: str) -> int:
     if not match:
         raise Unsupported(f"unknown duration {value}")
     factor = {"us": 0.001, "ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
+    if not int(match[1]):
+        return NO_LIMIT
     return max(1, round(int(match[1]) * factor[match[2] or "ms"]))
 
 

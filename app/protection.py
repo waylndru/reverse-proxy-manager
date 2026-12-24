@@ -5,6 +5,7 @@ import html
 import re
 import subprocess
 from dataclasses import dataclass
+from urllib.parse import unquote_to_bytes
 
 from . import models, passes
 
@@ -164,6 +165,8 @@ def _hide_pass_lines() -> list[str]:
         # HAProxy 3.2 answers 500 when a replacement leaves nothing of the header.
         f"    http-request del-header Cookie if {{ req.fhdr(cookie) -m reg ^\\ *{passes.COOKIE}=[^;]*$ }}",
         f"    http-request replace-header Cookie (^|.*;\\ *){passes.COOKIE}=[^;]*(;\\ *(.*))?$ \\1\\3",
+        # An application can add a second one to its own site, honest browsers never send two.
+        f"    http-request del-header Cookie if {{ req.fhdr(cookie) -m reg (^|;)\\ *{passes.COOKIE}= }}",
         "    http-request del-header Cookie if { req.hdr(cookie) -m len 0 }",
     ]
 
@@ -209,6 +212,41 @@ def userlist_lines(backends: list[models.Backend]) -> list[str]:
 def _quoted(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
     return f'"{escaped}"'
+
+
+def argument(value: str) -> str:
+    """One word of the configuration, quoted only when it has to be."""
+    return _quoted(value) if re.search(r"""[\s"'\\#]""", value) else value
+
+
+# The path the way applications read it: "%61" is "a", and several slashes are one. A percent
+# sign without a number would make url_dec give up.
+CLEAN_PATH = "var(txn.rpm_path)"
+_ODD_SEGMENT = _quoted(r"(^|[/\\])\.\.?([/\\]|$)")
+
+
+def path_lines(paths: list[str]) -> list[str]:
+    """Another spelling of a path must not lead past its rule."""
+    if not paths:
+        return []
+    # "/open/../admin" may be one page for the rules and another one for the application.
+    names = dict.fromkeys(plain_path(path).rstrip("/").rpartition("/")[2] for path in paths)
+    parts = " ".join(argument(name) for name in names if name)
+    return [
+        "    http-request set-var(txn.rpm_path) "
+        """path,'regsub("%(?![0-9A-Fa-f]{2})",%25,g)',url_dec,'regsub("//+",/,g)'""",
+        *([f"    http-request deny deny_status 400 if {{ {CLEAN_PATH} -m reg {_ODD_SEGMENT} }} "
+           f"{{ {CLEAN_PATH} -m sub -i -- {parts} }}"] if parts else []),
+    ]
+
+
+def plain_path(path: str) -> str:
+    """The path of a rule as it looks after decoding."""
+    try:
+        plain = unquote_to_bytes(path).decode()
+    except UnicodeDecodeError:
+        return path
+    return re.sub("//+", "/", plain) if plain.isprintable() else path
 
 
 def rule_lines(backend: models.Backend, portal: Portal | None = None) -> list[str]:

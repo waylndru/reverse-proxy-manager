@@ -151,6 +151,11 @@ def _rdp_lines(entries: list[models.Frontend]) -> list[str]:
     return lines
 
 
+def _own_lines(text: str) -> str:
+    """Only the manager itself writes lines for the nginx beside HAProxy."""
+    return re.sub(rf"^(?={COMPANION_PREFIX})", "    ", text, flags=re.MULTILINE)
+
+
 def generate_config(db: Session) -> str:
     gc = get_global_defaults(db)
 
@@ -178,7 +183,7 @@ def generate_config(db: Session) -> str:
         # Builds with the OpenSSL of the system only speak QUIC when told so.
         config_lines.append("    limited-quic")
     if gc.get("global_extra"):
-        config_lines.append(gc["global_extra"])
+        config_lines.append(_own_lines(gc["global_extra"]))
     config_lines.append("")
 
     config_lines.append("defaults")
@@ -196,7 +201,7 @@ def generate_config(db: Session) -> str:
     config_lines.append(f"    errorfile 503 /etc/haproxy/errors/503.http")
     config_lines.append(f"    errorfile 504 /etc/haproxy/errors/504.http")
     if gc.get("defaults_extra"):
-        config_lines.append(gc["defaults_extra"])
+        config_lines.append(_own_lines(gc["defaults_extra"]))
     config_lines.append("")
 
     stats_enabled = gc.get("stats_enabled", "true")
@@ -210,7 +215,7 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    stats refresh 10s")
         stats_user = gc.get("stats_user", "admin")
         stats_pass = gc.get("stats_pass", "admin")
-        config_lines.append(f"    stats auth {stats_user}:{stats_pass}")
+        config_lines.append(f"    stats auth {protection.argument(f'{stats_user}:{stats_pass}')}")
         config_lines.append("")
 
     # HAProxy has no UDP: these entries are described at the end for the nginx beside it.
@@ -248,7 +253,7 @@ def generate_config(db: Session) -> str:
                     acl_name = f"rpm_pt_{route.id}_{domain_index}"
                     if domain.startswith("*."):
                         config_lines.append(
-                            f"    acl {acl_name} req.ssl_sni -m end {domain[1:]}"
+                            f"    acl {acl_name} req.ssl_sni -m end -i {domain[1:]}"
                         )
                     else:
                         config_lines.append(
@@ -316,6 +321,9 @@ def generate_config(db: Session) -> str:
                 config_lines += protection.misdirected_lines(
                     [name for route in routes for name in route.domains]
                 )
+            config_lines += protection.path_lines([
+                rule.match_value for rule in fe.routing_rules if rule.rule_type in {"path", "path_prefix"}
+            ])
             has_acme = fe.bind_port in (80, 443)
             if has_acme:
                 config_lines.append(f"    acl is_acme path_beg /.well-known/acme-challenge/")
@@ -360,7 +368,13 @@ def generate_config(db: Session) -> str:
             value, how = rule.match_value, "-i"
             if rule.rule_type in {"host", "sni"} and value.startswith("*."):
                 value, how = value[1:], "-m end -i"
-            config_lines.append(f"    acl {acl_name} {fetch} {how} {value}")
+            config_lines.append(f"    acl {acl_name} {fetch} {how} {protection.argument(value)}")
+            if fe.mode == "http" and rule.rule_type in {"path", "path_prefix"}:
+                match = "str" if rule.rule_type == "path" else "beg"
+                config_lines.append(
+                    f"    acl {acl_name} {protection.CLEAN_PATH} -m {match} -i "
+                    f"{protection.argument(protection.plain_path(value))}"
+                )
             if rule.match_host:
                 host_acl = _unique_acl_name(f"host_{backend.name}", acl_names)
                 config_lines.append(f"    acl {host_acl} {HOST_FETCH} -i {rule.match_host}")
@@ -415,7 +429,7 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    balance {be.balance}")
 
         if be.mode == "http" and be.health_check:
-            config_lines.append(f"    option httpchk GET {be.health_check_uri}")
+            config_lines.append(f"    option httpchk GET {protection.argument(be.health_check_uri)}")
 
         if be.sticky_sessions and be.mode == "http":
             config_lines.append(f"    cookie SERVERID insert indirect nocache")
