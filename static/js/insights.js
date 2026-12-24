@@ -49,11 +49,13 @@ const EVENTS = {
   copy_stored: 'A copy was sent to the other machine, {volume}', copy_failed: 'The copy was not sent: {error}',
   certificate_expiring: 'Certificate {subject} expires soon', certificate_expired: 'Certificate {subject} has expired',
   server_updated: '{subject} updated: {before} → {after}', server_changed: '{subject} serves the sites instead of {before}', server_installed: '{subject} {after} installed',
+  dns_created: 'DNS record created: {subject} → {content}', dns_deleted: 'DNS record deleted: {subject}', dns_failed: 'DNS record of {subject} not updated: {message}',
   key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
 };
 const DONE = {
   probe_application: 'Tried {target}', publish_site: 'Prepared the site {target}', publish_port: 'Prepared the port {target}', publish_remote_desktop: 'Prepared the remote desktop {target}',
   add_address: 'Prepared the address {target}', remove_address: 'Prepared the removal of {target}', change_service: 'Prepared changes of {target}', delete_service: 'Prepared the deletion of {target}', change_entry_point: 'Prepared changes of the entry point {target}', discard_changes: 'Discarded the prepared changes',
+  create_dns_record: 'Created the DNS record {target}', delete_dns_record: 'Deleted the DNS record {target}',
   apply_changes: 'Applied the changes on trial', keep_changes: 'Kept the new configuration', undo_changes: 'Undid the trial', block_client: 'Blocked {target}', unblock_client: 'Let {target} in', set_server: 'Switched a server of {target}',
 };
 const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };

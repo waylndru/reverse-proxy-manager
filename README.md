@@ -83,6 +83,8 @@ a phone.
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
   the request, and what the web server answers.
+- **DNS records**: a newly published name gets its record at Cloudflare by
+  itself. [How it works](docs/CERTIFICATES.md#dns-records)
 - **AI assistants**: Claude and other programs that speak MCP look after the
   server with you. Ask from your phone why a site does not open, or have a new
   one published. You decide per key whether they may only look, prepare changes,
@@ -197,7 +199,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.4.3 bash
+  | sudo RPM_REF=v4.5.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database

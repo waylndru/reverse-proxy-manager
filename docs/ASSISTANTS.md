@@ -37,7 +37,7 @@ well.
 | --- | --- |
 | Look | See services, addresses, requests, events, certificates, blocked clients and waiting changes, and follow an address through the web server |
 | Prepare changes | Also publish, change and delete services, addresses and ports, choose which service of an entry point gets unknown names, test an application in your network, and discard what is prepared. Nothing reaches visitors: the changes wait on the **Changes** page |
-| Apply changes | Also apply what was reviewed, undo it, block and unblock clients, and pause a server |
+| Apply changes | Also apply what was reviewed, undo it, create DNS records and delete those the manager created, block and unblock clients, and pause a server |
 
 Changes applied by an assistant are always on trial. All sites are checked before
 and after, and the previous configuration returns unless you press **Keep it** in
@@ -45,7 +45,11 @@ the manager or in Telegram within the given time (10 minutes by default). An
 assistant cannot press it, unless you switch on **May keep changes without you**
 next to the keys: useful when you can only reach the assistant, but then nothing
 returns by itself after a mistake that the check of the sites does not see.
-Blocking clients and pausing servers work at once.
+Blocking clients, pausing servers and DNS records work at once.
+
+"Publish the wiki on 10.0.0.5:8080 as wiki.example.com" is enough when a
+certificate covers the name and the manager may
+[create DNS records](CERTIFICATES.md#dns-records).
 
 ## Safety
 

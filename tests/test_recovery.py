@@ -23,6 +23,7 @@ class InterruptedChangeTests(SeamFixture):
             patch.object(restore, "_backup_names", side_effect=lambda: set(self.names)),
             patch.object(changes, "run_helper", return_value=""),
             patch.object(changes.runtime, "sync"),
+            patch.object(changes.dns, "follow", return_value=[]),
             patch("builtins.print"),
         ):
             patcher.start()

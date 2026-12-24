@@ -794,6 +794,25 @@ class DNSProviderPreflight(StrictModel):
         return normalized
 
 
+class DnsSettings(StrictModel):
+    automatic: bool
+    address: str = Field(default="", max_length=45)
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, value: str) -> str:
+        try:
+            return str(ipaddress.ip_address(value.strip())) if value.strip() else ""
+        except ValueError as exc:
+            raise ValueError("address must be an IP address") from exc
+
+
+class DnsName(StrictModel):
+    name: str
+
+    _validate_name = field_validator("name")(_domain)
+
+
 class DNSProviderOut(BaseModel):
     id: int
     name: str

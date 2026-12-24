@@ -42,6 +42,11 @@ function Diff({ text }) {
   const lines = text.split('\n').slice(2);
   return html`<pre class="diff">${lines.map(line => html`<span class=${line.startsWith('@@') ? 'hunk' : line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : ''}>${line.startsWith('@@') ? ' ' : line || ' '}</span>`)}</pre>`;
 }
+const DNS = {
+  created: 'record created, leads to {points_to}', deleted: 'record deleted', points_here: 'the record is right',
+  points_elsewhere: 'the record leads to another address, {points_to}, and was not changed', failed: 'not updated: {reason}',
+};
+const dnsText = item => t(DNS[item.result], item);
 function Sites({ result }) {
   if (!result.sites.length) return null;
   const mark = answer => (answer.status ? answer.status : t('no answer'));
@@ -75,7 +80,7 @@ export function Changes() {
   return html`<header class="page-head"><h1>${changes.pending ? t('Waiting for confirmation') : changes.dirty ? t('Changes to apply') : t('Everything is applied')}</h1><p class="muted">${changes.dirty ? t('{engine} does not know about this yet.') : t('{engine} is running exactly what is saved here.')}</p></header>
     ${changes.error && html`<${Note} kind="bad">${changes.error}<//>`}
     ${result?.rolled_back && html`<section class="plate"><${Note} kind="bad"><b>${t('The previous configuration was put back')}</b><br />${t('These sites stopped answering: {names}. Your changes are still saved, so you can correct them.', { names: result.broken.map(name => name.replace(/:(443|80)$/, '')).join(', ') })}<//><${Sites} result=${result} /></section>`}
-    ${result && !result.rolled_back && html`<section class="plate"><h2>${t('Applied')}</h2><${Sites} result=${result} /></section>`}
+    ${result && !result.rolled_back && html`<section class="plate"><h2>${t('Applied')}</h2><${Sites} result=${result} />${result.dns.length > 0 && html`<h3>DNS</h3><ul>${result.dns.map(item => html`<li key=${item.name}><span class="mono">${item.name}</span>: ${dnsText(item)}</li>`)}</ul>`}</section>`}
     ${changes.dirty && html`<div class="columns"><section class="plate">
         ${changes.items && !raw && (changes.items.length ? html`<ul class="changes">${changes.items.map(item => html`<${Item} key=${item.kind + item.name} item=${item} />`)}</ul>` : html`<p>${t('Nothing was edited. The manager itself was updated and now writes the configuration differently.')}</p>`)}
         ${!changes.items && !raw && html`<p>${t('The running file was not created from a known state, so only the text can be compared.')}</p>`}

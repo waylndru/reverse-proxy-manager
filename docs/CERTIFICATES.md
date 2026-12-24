@@ -55,6 +55,25 @@ The directory is mode `0700`; credential files are root-owned mode `0600`.
 The database stores only the provider type, zone names, opaque credential
 reference, verification time and a short SHA-256 fingerprint.
 
+## DNS records
+
+With **Create missing DNS records** under **Certificates, DNS accounts** the
+manager also creates the record of a newly published name:
+
+- It happens when the changes are applied, for names in the zones of the DNS
+  accounts. A record that exists is never changed, wherever it leads.
+- The record is an `A` record (`AAAA` for an IPv6 address) without Cloudflare's
+  proxy, with the comment `Reverse Proxy Manager`.
+- When the name is deleted or the change is undone, the record goes too, but only
+  if it has that comment and still leads to this server.
+- The address is the one that most published names in the zone already lead to,
+  otherwise the address this server has on the internet. Enter it yourself if
+  visitors arrive at another one.
+- If Cloudflare does not answer, the sites work all the same. The journal says so,
+  and **Check the records of the published names** creates what is missing.
+
+The token for certificates has the needed rights already.
+
 ## Wildcards
 
 `*.example.com` covers names such as `app.example.com`, but it does not cover

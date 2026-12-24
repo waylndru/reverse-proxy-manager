@@ -117,7 +117,7 @@ required_files=(
     app/restore.py app/server.py app/acme_server.py app/locks.py app/routes/__init__.py
     static/index.html static/css/app.css static/js/app.js static/js/core.js static/vendor/preact-htm.js
     static/css/portal.css static/js/map.js static/js/timebar.js static/fonts/onest-latin.woff2 static/fonts/onest-cyrillic.woff2
-    app/changes.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/reverse-proxy-manager-privileged
+    app/changes.py app/dns.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/reverse-proxy-manager-privileged
     scripts/reverse-proxy-managerctl
     deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
     README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
