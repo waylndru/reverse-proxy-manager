@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Dialog } from '../ui.js';
+import { html, useState, useEffect, useRef, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Dialog } from '../ui.js';
 import { t, tn, store, api, attempt, refresh, find, byPriority, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
 import { AvailabilityBars } from '../charts.js';
 import { stateWord, stateTone, kindOf } from '../map.js';
@@ -50,6 +50,8 @@ const CHECKS = {
   L7OK: 'The page answers', L4OK: 'The port is open', L6OK: 'TLS answers', L4CON: 'Connection refused', L7STS: 'Answers with an error',
   L4TOUT: 'No answer in time', L6TOUT: 'No answer in time', L7TOUT: 'No answer in time', L6RSP: 'TLS error', L7RSP: 'Answers something odd', INI: 'First check is running',
 };
+/** The first free name, because servers may have been removed from the middle. */
+const freeName = servers => { for (let number = servers.length + 1; ; number += 1) if (!servers.some(server => server.name === `server${number}`)) return `server${number}`; };
 export function BackendForm({ value, change }) {
   const setServer = (index, patch) => change({ servers: value.servers.map((server, position) => (position === index ? { ...server, ...patch } : server)) });
   const http = value.mode === 'http';
@@ -70,7 +72,7 @@ export function BackendForm({ value, change }) {
         <div class="server-flags"><${Switch} checked=${server.enabled} onChange=${enabled => setServer(index, { enabled })} label=${t('In use')} />
           <${Switch} checked=${server.check} onChange=${check => setServer(index, { check })} label=${t('Checked')} />
           <button type="button" class="icon-button" aria-label=${t('Remove server {name}', { name: server.name })} onClick=${() => change({ servers: value.servers.filter((_, position) => position !== index) })}><${Icon} name="trash" /></button></div></div>`)}
-      <${Button} icon="plus" onClick=${() => change({ servers: [...value.servers, { ...newBackend().servers[0], name: `server${value.servers.length + 1}`, port: value.servers.at(-1)?.port || 80 }] })}>${t('Add a server')}<//></fieldset>
+      <${Button} icon="plus" onClick=${() => change({ servers: [...value.servers, { ...newBackend().servers[0], name: freeName(value.servers), ssl: value.servers.at(-1)?.ssl || false, port: value.servers.at(-1)?.port || 80 }] })}>${t('Add a server')}<//></fieldset>
     ${value.servers.length > 1 && html`<div class="form-grid"><${Field} label=${t('How to share the load')}><${Select} value=${value.balance} onChange=${balance => change({ balance })} options=${[
         ['roundrobin', t('In turn')], ['leastconn', t('To the least busy')], ['source', t('By visitor address')], ['uri', t('By page address')], ['first', t('Fill the first one, then the next')], ['random', t('Randomly')]]} /><//>
       ${http && html`<${Switch} checked=${value.sticky_sessions} onChange=${sticky_sessions => change({ sticky_sessions })} label=${t('Keep a visitor on one server')} />`}</div>`}
@@ -79,7 +81,7 @@ export function BackendForm({ value, change }) {
       <${Field} label=${t('Check every')}><${Text} class="mono" value=${value.health_check_interval} onInput=${health_check_interval => change({ health_check_interval })} /><//>
       ${udp && html`<${Field} label=${t('Forget a silent client after, seconds')} hint=${store.live?.engine === 'caddy' ? t('Caddy always waits 30 seconds') : t('Short for DNS, longer for VPN and games')}><${Num} min="1" max="86400" value=${value.udp_timeout} onInput=${udp_timeout => change({ udp_timeout })} required /><//>`}</div>
     ${udp && html`<p class="field-hint">${t('A check notices only a closed port or a missing machine: most UDP programs do not answer strangers.')}</p>`}
-    ${!udp && html`<div class="form-grid"><${Switch} checked=${value.ssl_to_backend} onChange=${ssl_to_backend => change({ ssl_to_backend })} label=${t('The servers expect HTTPS')} />
+    ${!udp && html`<div class="form-grid"><${Switch} checked=${tls} onChange=${ssl_to_backend => change({ ssl_to_backend, servers: value.servers.map(server => ({ ...server, ssl: ssl_to_backend && server.ssl })) })} label=${t('The servers expect HTTPS')} />
       ${tls && html`<${Switch} checked=${value.ssl_verify} onChange=${ssl_verify => change({ ssl_verify })} label=${t('Verify their certificate')} hint=${t('Turn off for self-signed certificates')} />
         ${value.ssl_verify && html`<${Field} label=${t('Name in the certificate')} hint=${t('Required when servers are IP addresses')}><${Text} class="mono" value=${value.ssl_server_name} onInput=${ssl_server_name => change({ ssl_server_name })} placeholder="app.example.com" /><//>`}`}</div>
     <${Field} wide label=${t('Extra HAProxy directives')} hint=${t('Added to this backend section as they are; nginx and Caddy get a translation')}><${Area} class="mono" rows="4" value=${value.extra_config} onInput=${extra_config => change({ extra_config })} /><//>`}
@@ -159,7 +161,12 @@ function Detail({ backend, availability }) {
     const result = await attempt(() => api(`/backends/${backend.id}`, 'PUT', payload(values)), t('Saved. Apply the changes to put them to work.'));
     if (result) { setTouched(false); setForm(editable(result)); await refresh(); }
   };
-  const quick = patch => save({ ...editable(backend), ...patch });
+  // Saves this alone; what is being edited in the forms stays there.
+  const quick = async patch => {
+    if (!await attempt(() => api(`/backends/${backend.id}`, 'PUT', payload({ ...editable(backend), ...patch })), t('Saved. Apply the changes to put them to work.'))) return;
+    setForm(value => ({ ...value, ...patch }));
+    await refresh();
+  };
   const clone = async () => { const copy = await attempt(() => api(`/backends/${backend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/services/${copy.id}`; } };
   const remove = async () => {
     const addresses = addressesOf(backend);
@@ -171,7 +178,8 @@ function Detail({ backend, availability }) {
   const state = serviceState(backend);
   const stats = store.live?.proxies[backend.name]?.backend;
   const trouble = store.live?.trouble?.[backend.name];
-  const guards = [backend.sso && t('by sign-in'), backend.auth_users.length && t('by password'), backend.allow_networks && t('by network'), backend.rate_limit && t('by request rate')].filter(Boolean);
+  const web = backend.mode === 'http';
+  const guards = [web && backend.sso && t('by sign-in'), web && backend.auth_users.length && t('by password'), backend.allow_networks && t('by network'), web && backend.rate_limit && t('by request rate')].filter(Boolean);
   const words = trouble?.kind === 'slow' ? t('Answers in {now}, usually in {before}', { now: milliseconds(trouble.ms), before: milliseconds(trouble.usual) })
     : trouble ? t('Visitors get {answer}', { answer: trouble.status > 0 ? t('error {code}', { code: trouble.status }) : t('no answer') }) : '';
   const first = addressesOf(backend).find(item => item.rule);
@@ -200,17 +208,26 @@ function Publish() {
   const [form, setForm] = useState({ target: '', hostname: '', path: '', name: '', frontend_id: preferred?.id, ...PROTECTION, ssl_verify: false, health_check: true });
   const [probe, setProbe] = useState(null);
   const change = patch => setForm(value => ({ ...value, ...patch }));
-  const check = async () => {
-    if (!form.target.trim()) return;
+  const asked = useRef({});
+  const check = () => {
+    const target = form.target.trim();
+    if (!target) return target;
+    if (asked.current.target === target) return asked.current.answer;
     setProbe('busy');
-    try {
-      const result = await api('/services/probe', 'POST', { target: form.target });
-      setProbe(result);
-      if (result.status && !/^https?:/.test(form.target)) change({ target: `${result.scheme}://${form.target.trim()}` });
-    } catch (error) { setProbe({ error: error.message }); }
+    // Answers may come late: only the one for the address that is still there counts.
+    const current = () => asked.current.target === target;
+    const answer = api('/services/probe', 'POST', { target }).then(result => {
+      const full = result.status && !/^https?:/.test(target) ? `${result.scheme}://${target}` : target;
+      if (current()) { setProbe(result); asked.current.target = full; change({ target: full }); }
+      return full;
+    }, error => { if (current()) setProbe({ error: error.message }); return target; });
+    asked.current = { target, answer };
+    return answer;
   };
   const publish = async () => {
-    const result = await attempt(() => api('/services/publish', 'POST', { ...cleanProtection(form), frontend_id: Number(form.frontend_id) }), t('Saved. Apply the changes to put them to work.'));
+    // Without a scheme the answer decides between HTTP and HTTPS, so wait for it.
+    const target = await check();
+    const result = await attempt(() => api('/services/publish', 'POST', { ...cleanProtection(form), target, frontend_id: Number(form.frontend_id) }), t('Saved. Apply the changes to put them to work.'));
     if (!result) return;
     if (!result.certificate_covered) toast(t('No certificate covers {host} yet', { host: form.hostname }), 'bad');
     await refresh();
@@ -228,7 +245,7 @@ function Publish() {
     <form class="stack plate" onSubmit=${async event => { event.preventDefault(); await publish(); }}>
       <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${probe.ms == null ? t('Answers over {scheme} with code {status}', { scheme: probe.scheme.toUpperCase(), status: probe.status }) : t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
         error=${probe?.error && t('No answer: {error}. You can still publish it.', { error: probe.error })}>
-        <${Text} class="mono" value=${form.target} onInput=${target => { change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
+        <${Text} class="mono" value=${form.target} onInput=${target => { asked.current = {}; change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
       <div class="form-grid"><${Field} label=${t('Public address')}><${Text} id="publish-host" class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
         <${Field} label=${t('Path')} hint=${t('Only if the site shares the address with others')}><${Text} class="mono" value=${form.path} onInput=${path => change({ path })} placeholder="/" /><//>
         <${Field} label=${t('Entry point')}><${Select} value=${form.frontend_id} onChange=${frontend_id => change({ frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} /><//>

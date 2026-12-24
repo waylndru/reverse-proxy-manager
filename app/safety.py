@@ -43,6 +43,16 @@ def tls_domains_overlap(left: str, right: str) -> bool:
     return False
 
 
+def names_match(pattern: str, host: str) -> bool:
+    """"*.example.com" stands for every name below example.com."""
+    return host == pattern or pattern.startswith("*.") and host.endswith(pattern[1:]) and host != pattern[1:]
+
+
+def every_depth(name: str) -> list[str]:
+    """For servers where a star stands for exactly one label."""
+    return [f"{'*.' * depth}{name[2:]}" for depth in range(1, 5)] if name.startswith("*.") else [name]
+
+
 def confirmation_phrase(kind: str, count: int) -> str:
     label = "FRONTENDS" if kind == "frontends" else "BACKENDS"
     return f"DELETE {count} {label}"

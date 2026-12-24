@@ -153,6 +153,7 @@ def list_user_sessions(args) -> int:
             .filter(
                 models.UserSession.user_id == user.id,
                 models.UserSession.revoked_at.is_(None),
+                *auth.still_valid(),
             )
             .order_by(models.UserSession.last_seen_at.desc())
             .all()
@@ -194,11 +195,19 @@ def restore_copy(_args) -> int:
     try:
         with open("/dev/tty", "w") as terminal:
             passphrase = getpass.getpass("Passphrase of the copy: ", stream=terminal)
-        written = offsite.restore_files(offsite.unpack(content, passphrase))
+        try:
+            files = offsite.unpack(content, passphrase)
+        except ValueError:
+            # Releases before 4.4 cut spaces off the ends when they stored a passphrase.
+            if passphrase == passphrase.strip():
+                raise
+            files = offsite.unpack(content, passphrase.strip())
+        written = offsite.restore_files(files)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     print(f"Files restored: {len(written)}. Sign in and apply the configuration.")
+    print("On a new server, issue the Let's Encrypt certificates again: Certbot cannot renew those from a copy.")
     return 0
 
 

@@ -139,7 +139,7 @@ def logout(
         )
         db.commit()
     clear_auth_cookies(response)
-    response.headers["Clear-Site-Data"] = '"cache", "cookies", "storage"'
+    response.headers["Clear-Site-Data"] = '"cache", "cookies"'  # storage only holds the language and the colours
     return {"status": "ok"}
 
 
@@ -296,6 +296,7 @@ def list_sessions(
         .filter(
             models.UserSession.user_id == user.id,
             models.UserSession.revoked_at.is_(None),
+            *auth.still_valid(),
         )
         .order_by(models.UserSession.last_seen_at.desc())
         .all()

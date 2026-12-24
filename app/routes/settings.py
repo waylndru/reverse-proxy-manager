@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, storage
+from .. import models, schemas, storage, topology
 from ..engines import haproxy
 from ..database import get_db
 
@@ -20,6 +20,13 @@ def get_settings(db: Session = Depends(get_db)):
 
 @router.put("/api/settings")
 def update_settings(data: schemas.SettingsUpdate, db: Session = Depends(get_db)):
+    before = topology.statistics_port(db)
+    if data.stats_enabled and data.stats_port != before:
+        taken = db.query(models.Frontend).filter(
+            models.Frontend.enabled.is_(True), models.Frontend.mode != "udp", models.Frontend.bind_port == data.stats_port,
+        ).first()
+        if taken:
+            raise HTTPException(409, f"Port {data.stats_port} already belongs to '{taken.name}'")
     request_body = data.model_dump(exclude_none=True)
     for key, value in request_body.items():
         if isinstance(value, bool):

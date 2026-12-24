@@ -24,14 +24,20 @@ def run_helper(
             raise ValueError("use either text_input or json_input")
         text_input = json.dumps(json_input)
 
-    result = subprocess.run(
-        ["sudo", "-n", str(PRIVILEGED_HELPER), command],
-        input=text_input,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", str(PRIVILEGED_HELPER), command],
+            input=text_input,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, PermissionError) as exc:
+        # The helper runs as root, so stopping it may be refused.
+        raise PrivilegedOperationError(
+            f"'{command}' took longer than {timeout} seconds; it may still finish. Look at the state before trying again."
+        ) from exc
     output = (result.stdout + result.stderr).strip()
     if len(output) > MAX_HELPER_OUTPUT:
         output = output[:MAX_HELPER_OUTPUT] + "\n[output truncated]"

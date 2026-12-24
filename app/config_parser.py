@@ -42,8 +42,11 @@ SNI_INSPECTION = {
 LISTEN_BACKEND_LINES = (
     "balance ", "server ", "server-template ", "default-server ", "cookie ",
     "option httpchk", "option tcp-check", "option redispatch", "option ssl-hello-chk",
+    "option mysql-check", "option pgsql-check", "option redis-check", "option smtpchk",
+    "option ldap-check", "option spop-check", "option allbackups", "option srvtcpka",
+    "option log-health-checks", "option persist", "option prefer-last-server", "option independent-streams",
     "http-check ", "tcp-check ", "stick ", "stick-table ", "hash-type ", "retries ",
-    "timeout connect ", "timeout server ", "timeout queue ", "timeout check ",
+    "timeout connect ", "timeout server ", "timeout queue ", "timeout check ", "timeout tunnel ",
     "fullconn ", "http-reuse ", "source ",
 )
 RULE_FETCHES = {

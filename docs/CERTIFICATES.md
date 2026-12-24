@@ -160,8 +160,8 @@ lineage retains its own authenticator:
 - existing HTTP-01 lineages renew through webroot;
 - DNS-01 lineages renew through their stored Cloudflare credential file.
 
-The manager invokes plain `certbot renew --non-interactive`; it never forces one
-authenticator across all lineages. The deploy hook copies the renewed lineage
+The manager invokes plain `certbot renew --non-interactive`, only without its
+random delay; it never forces one authenticator across all lineages. The deploy hook copies the renewed lineage
 once to the manager certificate directory and reloads the web server in use so
 an already attached certificate is refreshed. It does not generate or apply a
 new configuration.

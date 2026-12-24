@@ -76,6 +76,14 @@ def get_global_defaults(db: Session) -> dict:
     return {c.key: c.value for c in configs}
 
 
+def statistics_port(db: Session) -> int:
+    """The port of the statistics page of HAProxy, or 0 without one."""
+    settings = {**models.DEFAULT_SETTINGS, **get_global_defaults(db)}
+    if settings["engine"] != "haproxy" or settings["stats_enabled"].lower() != "true":
+        return 0
+    return int(settings["stats_port"])
+
+
 @dataclass(frozen=True)
 class Topology:
     """Everything that is switched on, checked for conflicts. Shared by all engines."""
@@ -114,6 +122,13 @@ def collect(db: Session) -> Topology:
             "Reserved passthrough proxy name conflicts with an existing object: "
             + ", ".join(collisions)
         )
+    page = statistics_port(db)
+    for frontend in frontends:
+        if frontend.bind_port == page and "tcp" in protocols(frontend):
+            raise ValueError(
+                f"Port {page} of '{frontend.name}' belongs to the statistics page of HAProxy; "
+                "change one of them"
+            )
     routes_by_frontend: dict[int, list[models.PassthroughRoute]] = {}
     for route in passthrough_routes:
         routes_by_frontend.setdefault(route.frontend_id, []).append(route)

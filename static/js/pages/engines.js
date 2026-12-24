@@ -78,7 +78,7 @@ export function Engines() {
           ${server.installed && !offers.length && !working && server.channels.every(channel => channel.version) && html`<span class="muted">${t('no updates')}</span>`}</div>
         ${server.name !== 'caddy' && offers.length > 1 && html`<small class="muted">${t('The first is from the packages of the system, the second from the project itself')}</small>`}</li>`;
     })}</ul>
-    ${job.ok === false && html`<${Note} kind="bad"><b>${t('The installation failed')}</b><pre class="job">${job.message}</pre><//>`}
+    ${job.ok === false && html`<${Note} kind=${job.kind === 'refresh' ? 'warn' : 'bad'}><b>${job.kind === 'refresh' ? t('New versions could not be checked') : t('The installation failed')}</b><pre class="job">${job.message}</pre><//>`}
     <footer class="form-foot"><span class="muted">${data.checked ? t('Versions checked {date}', { date: dateTime(data.checked) }) : ''}</span><${Action} disabled=${job.running} onClick=${async () => { await attempt(() => api('/engines/refresh', 'POST')); overview.reload(); }}>${job.running && job.kind === 'refresh' ? t('Checking…') : t('Check for new versions')}<//></footer>
     ${target && html`<${Switching} server=${target} onClose=${() => setTarget(null)} />`}</section>`;
 }

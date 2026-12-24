@@ -35,7 +35,7 @@ export function buildNetwork({ frontends, backends, passthrough, live }) {
       board(`b${id}`, () => ({
         name: titleOf(backend), proxy: backend.name, href: `#/services/${id}`, colour: `var(--line-${colours.get(id)})`,
         state: serviceState(backend, live), rate: proxy?.backend ? (backend.mode === 'http' ? proxy.backend.rps : proxy.backend.cps) : 0,
-        guarded: backend.sso || backend.auth_users.length > 0 || Boolean(backend.allow_networks),
+        guarded: (backend.mode === 'http' && (backend.sso || backend.auth_users.length > 0)) || Boolean(backend.allow_networks),
         servers: backend.servers.filter(item => item.enabled).map(item => {
           const state = proxy?.servers[item.name];
           return { name: item.name, address: `${item.address}:${item.port}`, up: /^(MAINT|DRAIN)/.test(state?.status || '') ? null : state?.up ?? null };

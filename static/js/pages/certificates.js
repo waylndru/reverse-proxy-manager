@@ -3,6 +3,14 @@ import { t, tn, store, api, attempt, refresh, dateOnly, daysUntil } from '../cor
 
 const namesOf = item => [item.domain, ...item.san_domains.split(',').filter(Boolean)];
 const usage = item => store.frontends.filter(frontend => frontend.ssl_cert_id === item.id || frontend.ssl_certificate_ids.includes(item.id)).map(frontend => frontend.name);
+const STEPS = {
+  'Preparing certificate request': 'Getting ready', 'Generating a self-signed certificate': 'Creating the certificate',
+  'Checking Cloudflare zone and ACME challenge records': 'Checking the zone at Cloudflare',
+  'Certbot is creating DNS TXT records and waiting for Cloudflare propagation': 'Let’s Encrypt checks the records in DNS. This takes a minute or two.',
+  'Certbot is validating the HTTP-01 challenge': 'Let’s Encrypt opens your site over port 80',
+  'Certificate received; saving metadata': 'The certificate is here, saving it',
+  'Certificate issued successfully': 'Choose it in an entry point and apply the changes', 'Certificate issuance failed': 'The certificate was not issued:',
+};
 const STAGES = { queued: 'Waiting in line', running: 'Working', completed: 'Done', failed: 'Failed' };
 
 function IssueDialog({ providers, onClose }) {
@@ -23,11 +31,15 @@ function IssueDialog({ providers, onClose }) {
     if (encrypt) localStorage.setItem('rpm.email', form.email);
     try {
       const { job_id: id } = await api('/certificates/jobs', 'POST', body);
-      let state = { status: 'queued', stage: '', detail: '' };
+      let state = { status: 'queued', stage: '', detail: '' }, missed = 0;
       setJob(state);
       while (!['completed', 'failed'].includes(state.status)) {
         await new Promise(resolve => setTimeout(resolve, 1000));
-        state = await api(`/certificates/jobs/${id}`);
+        try { state = await api(`/certificates/jobs/${id}`); missed = 0; } catch (error) {
+          // Issuing goes on without this page, so a lost connection is no failure yet.
+          missed += 1;
+          if (error.status || missed > 60) throw error;
+        }
         setJob(state);
       }
       if (state.status === 'completed') { await refresh(); setTimeout(onClose, 700); }
@@ -42,7 +54,7 @@ function IssueDialog({ providers, onClose }) {
         <${Field} label=${t('Wait for DNS, seconds')}><${Num} min="10" max="300" value=${form.wait} onInput=${wait => change({ wait })} /><//></div>` : html`<p class="field-error">${t('Add a DNS account first.')}</p>`)}`}
     ${form.kind === 'upload' && html`<${Field} wide label=${t('Certificate with its chain (PEM)')}><${Area} class="mono" rows="5" value=${form.cert} onInput=${cert => change({ cert })} placeholder="-----BEGIN CERTIFICATE-----" required /><//>
       <${Field} wide label=${t('Private key (PEM)')}><${Area} class="mono" rows="4" value=${form.key} onInput=${key => change({ key })} required /><//>`}
-    ${job && html`<div class="job ${job.status}" role="status"><b>${t(STAGES[job.status] || 'Working')}</b><progress max="100" value=${job.progress || 0}></progress><p>${job.stage} ${job.detail}</p></div>`}
+    ${job && html`<div class="job ${job.status}" role="status"><b>${t(STAGES[job.status] || 'Working')}</b><progress max="100" value=${job.progress || 0}></progress><p>${STEPS[job.stage] ? t(STEPS[job.stage]) : job.stage} ${job.status === 'failed' ? job.detail : ''}</p></div>`}
     <footer><${Button} disabled=${busy} onClick=${onClose}>${t('Close')}<//><button class="button primary" type="submit" disabled=${busy || (form.challenge === 'dns-01' && form.kind === 'letsencrypt' && !providers.length)}>${form.kind === 'upload' ? t('Upload') : t('Issue')}</button></footer></form><//>`;
 }
 

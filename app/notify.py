@@ -14,7 +14,7 @@ KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "noti
         "bot_enabled", "notify_weekly")
 EVENTS = {
     "server_down", "server_up", "proxy_down", "proxy_up",
-    "certificate_expiring", "rolled_back", "site_down", "site_up", "copy_failed", "applied",
+    "certificate_expiring", "certificate_expired", "rolled_back", "rollback_failed", "site_down", "site_up", "copy_failed", "applied",
 }
 TEXT = {
     "en": {
@@ -23,6 +23,9 @@ TEXT = {
         "proxy_down": "🔴 {engine} does not respond.",
         "proxy_up": "🟢 {engine} responds again.",
         "certificate_expiring": "🟡 The certificate for {subject} expires in {days} days.",
+        "certificate_expired": "🔴 The certificate for {subject} has expired.",
+        "rollback_failed": "🔴 The previous {engine} configuration could not be put back: {message}",
+        "site_silent": "🔴 {subject} does not answer: {error}",
         "rolled_back": "🟡 The new {engine} configuration was rolled back: {reason}.",
         "site_down": "🔴 {subject} answers with an error: {status} {error}",
         "site_up": "🟢 {subject} works again.",
@@ -37,6 +40,9 @@ TEXT = {
         "proxy_down": "🔴 {engine} не отвечает.",
         "proxy_up": "🟢 {engine} снова отвечает.",
         "certificate_expiring": "🟡 Сертификат {subject} истекает через {days} дн.",
+        "certificate_expired": "🔴 Сертификат {subject} истёк.",
+        "rollback_failed": "🔴 Не удалось вернуть прежнюю конфигурацию {engine}: {message}",
+        "site_silent": "🔴 {subject} не отвечает: {error}",
         "rolled_back": "🟡 Новая конфигурация {engine} отменена: {reason}.",
         "site_down": "🔴 {subject} отвечает с ошибкой: {status} {error}",
         "site_up": "🟢 {subject} снова работает.",
@@ -69,7 +75,8 @@ def load_settings() -> dict[str, str]:
 
 
 def message(event: dict, language: str) -> str:
-    template = TEXT.get(language, TEXT["en"]).get(event["kind"], "{subject}")
+    kind = "site_silent" if event["kind"] == "site_down" and not event["data"].get("status") else event["kind"]
+    template = TEXT.get(language, TEXT["en"]).get(kind, "{subject}")
     data = dict(event["data"])
     if language == "ru" and event["kind"] == "rolled_back":
         for english, russian in REASONS_RU.items():

@@ -9,7 +9,9 @@ const blank = () => ({
 });
 const editable = ({ id, created_at, ...rest }) => ({ ...rest, routing_rules: byPriority(rest.routing_rules).map(({ id: _id, frontend_id, priority, ...rule }) => rule) });
 const payload = value => ({
-  ...value, ssl_cert_id: value.ssl_crt_list ? null : value.ssl_cert_id, default_backend_id: value.default_backend_id ? Number(value.default_backend_id) : null,
+  ...value, ssl_cert_id: value.ssl_crt_list ? null : value.ssl_cert_id,
+  // The answer lists the members of a set; only its number goes back.
+  ...(value.ssl_certificate_set_id ? { ssl_certificate_ids: [], ssl_default_certificate_id: null } : {}), default_backend_id: value.default_backend_id ? Number(value.default_backend_id) : null,
   routing_rules: value.routing_rules.map((rule, index) => ({ ...rule, backend_id: Number(rule.backend_id), match_host: rule.rule_type.startsWith('path') ? rule.match_host || '' : '', priority: index * 10 })),
 });
 
@@ -124,7 +126,7 @@ function Editor({ frontend }) {
       ${frontend && html`<div class="actions"><${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div>`}</header>
     <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
-    ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
+    ${frontend && ((frontend.mode === 'http' && frontend.ssl_enabled) || store.passthrough.some(route => route.frontend_id === frontend.id)) && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
     ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`rpm_terminated_${frontend.id}`] ? `rpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
 }
 

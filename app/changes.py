@@ -36,6 +36,13 @@ def applied_state(live: str) -> dict | None:
     return state if state.get("config_sha256") == restore._digest(live.encode("utf-8")) else None
 
 
+def _listed(value: object) -> object:
+    try:
+        return json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return value
+
+
 def _objects(state: dict) -> dict[tuple[str, str], dict]:
     """Flatten a snapshot into named objects a person can recognise."""
     tables = state["tables"]
@@ -68,10 +75,12 @@ def _objects(state: dict) -> dict[tuple[str, str], dict]:
             for rule in rules
         ]
         objects["entry", row["name"]] = value
+    entries = {row["id"]: row["name"] for row in tables.get("frontends", [])}
     for row in tables.get("passthrough_routes", []):
-        objects["passthrough", row["name"]] = {
-            key: item for key, item in row.items() if key not in IGNORED_FIELDS
-        }
+        value = {key: item for key, item in row.items() if key not in IGNORED_FIELDS}
+        value["domains"] = _listed(row.get("domains"))
+        value["entry"] = entries.get(row["frontend_id"])
+        objects["passthrough", row["name"]] = value
     for row in tables.get("certificate_sets", []):
         members = sorted(
             certificates.get(link["certificate_id"], "?") for link in tables.get("certificate_set_certificates", [])
@@ -164,13 +173,24 @@ def discard(db: Session) -> None:
     applied = applied_state(_read_live())
     if applied is None:
         raise ValueError("The running configuration was not produced from a known saved state")
-    current = restore.export_state(db)
+    current = restore.export_state(db)["tables"]
     # Issued certificates and DNS accounts exist outside the database as well.
     tables = {
         **applied["tables"],
-        "certificates": current["tables"]["certificates"],
-        "dns_providers": current["tables"]["dns_providers"],
+        "certificates": current["certificates"],
+        "dns_providers": current["dns_providers"],
     }
+    restore.forget_missing_certificates(tables)
+    # What never reaches the configuration was in force the moment it was saved.
+    now = {row["id"]: row for row in current["backends"]}
+    tables["backends"] = [
+        {**row, **{key: now[row["id"]][key] for key in ("title", "status_page") if row["id"] in now}}
+        for row in tables.get("backends", [])
+    ]
+    kept = [row for row in current["global_config"] if row["key"] == "config_backup_limit"]
+    tables["global_config"] = [
+        row for row in tables.get("global_config", []) if row["key"] != "config_backup_limit"
+    ] + [{key: value for key, value in row.items() if key != "id"} for row in kept]
     try:
         restore.apply_state(db, {"tables": tables})
         db.commit()
@@ -202,7 +222,9 @@ def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
     try:
         config = backup.read_text(encoding="utf-8")
     except OSError as exc:
-        return False, f"The previous configuration is not available: {exc}"
+        message = f"The previous configuration is not available: {exc}"
+        journal.add_event("rollback_failed", "critical", "configuration", reason=reason, message=message)
+        return False, message
     try:
         state = restore.load_state(restore.state_path_for(backup))
     except restore.RestoreError:
@@ -231,7 +253,9 @@ def _closed_on_purpose(db: Session, items: list[dict]) -> set[str]:
     closed = set()
     for item in items:
         scheme = "https" if item["tls"] else "http"
-        expected = trace.trace(db, f"{scheme}://{item['host']}:{item['port']}/", live=False)
+        expected = trace.trace(
+            db, f"{scheme}://{item['host']}:{item['port']}/", live=False, entry=item.get("frontend_id"),
+        )
         if expected["outcome"] == "503":
             closed.add(f"{item['host']}:{item['port']}")
     return closed

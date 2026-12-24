@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.lock
       - name: Check shell scripts
-        run: bash -n bootstrap.sh install.sh run.sh tests/install.sh scripts/reverse-proxy-managerctl
+        run: for file in bootstrap.sh install.sh run.sh tests/install.sh scripts/reverse-proxy-managerctl; do bash -n "$file" || exit 1; done
       - name: Check browser JavaScript
         run: node tests/check_static_js.mjs
       - name: Parse Python sources

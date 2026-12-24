@@ -122,9 +122,9 @@ def _push(name: str) -> bool:
     except OSError:
         pass
     if name == "udp":
-        run_helper("udp-runtime", json_input={"active": active}, timeout=40)
+        run_helper("udp-runtime", json_input={"active": active}, timeout=100)
         return True
-    run_helper("engine-runtime", json_input={"engine": name, "active": active}, timeout=40)
+    run_helper("engine-runtime", json_input={"engine": name, "active": active}, timeout=100)
     return True
 
 

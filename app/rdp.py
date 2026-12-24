@@ -226,6 +226,10 @@ class Entry:
     def __init__(self, row: dict, ways: dict[str, Way], default: Way | None) -> None:
         self.name, self.ways, self.default = row["name"], ways, default
 
+    def way(self, host: str) -> Way | None:
+        starred = (way for name, way in self.ways.items() if name.startswith("*.") and host.endswith(name[1:]))
+        return self.ways.get(host) or next(starred, None) or self.default
+
     @property
     def all(self) -> list[Way]:
         return [*self.ways.values(), *([self.default] if self.default else [])]
@@ -373,7 +377,7 @@ class Dispatcher:
             await client.send(answer(kind, flags))
             greeting, hello = await client.greeting()
             note["host"] = server_name(hello)
-        way = entry.ways.get(note["host"]) or entry.default
+        way = entry.way(note["host"])
         if not way:
             raise Refused("no rule for this name" if note["host"] else "the client gave no name")
         note.update(be=way.service, srv=way.server)

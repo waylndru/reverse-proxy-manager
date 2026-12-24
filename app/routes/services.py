@@ -10,7 +10,8 @@ from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..metrics import collector
 from ..privileged import PrivilegedOperationError
-from .common import _next_clone_name, protection_values
+from ..safety import names_match
+from .common import protection_values
 from .frontends import _raise_bind_conflict
 
 router = APIRouter()
@@ -19,17 +20,47 @@ router = APIRouter()
 def parse_target(value: str) -> tuple[str, str, int]:
     """Split "http://10.0.0.5:8080" or "10.0.0.5:8080" into scheme, host, port."""
     raw = value.strip()
-    parts = urlsplit(raw if "://" in raw else f"//{raw}")
     try:
+        parts = urlsplit(raw if "://" in raw else f"//{raw}")
         port = parts.port
     except ValueError as exc:
-        raise HTTPException(400, "The port of the target is not valid") from exc
+        raise HTTPException(400, "The address or port of the target is not valid") from exc
     if parts.scheme not in {"", "http", "https"} or not parts.hostname:
         raise HTTPException(400, "Enter the target as http://10.0.0.5:8080")
     if parts.path not in {"", "/"} or parts.query:
         raise HTTPException(400, "The target must not contain a path")
     scheme = parts.scheme
     return scheme, parts.hostname, port or (443 if scheme == "https" else 80)
+
+
+def free_name(db: Session, base: str) -> str:
+    """HAProxy 3.3 wants the names of services and entry points to differ as well."""
+    taken = {name for kind in (models.Backend, models.Frontend) for name, in db.query(kind.name)}
+    return next(name for name in (base, *(f"{base[:94]}-{number}" for number in range(2, 10_000))) if name not in taken)
+
+
+def _hides(rule: models.RoutingRule, new: models.RoutingRule) -> bool:
+    """Whether everything the new rule is meant for would already go to this one."""
+    host, new_host = (
+        (item.match_value if item.rule_type == "host" else item.match_host).lower() for item in (rule, new)
+    )
+    if rule.rule_type == "sni" or new.rule_type == "sni":
+        return rule.rule_type == new.rule_type and names_match(rule.match_value.lower(), new.match_value.lower())
+    if host and not names_match(host, new_host):
+        return False
+    if rule.rule_type == "host":
+        return True
+    if new.rule_type == "host":
+        return False
+    path, new_path = rule.match_value.lower(), new.match_value.lower()
+    return path == new_path if rule.rule_type == "path" else new_path.startswith(path)
+
+
+def place_rule(rules: list[models.RoutingRule], new: models.RoutingRule, first: bool = False) -> None:
+    """The first matching rule wins, so the special ones have to stand before the general ones."""
+    position = 0 if first else next((index for index, rule in enumerate(rules) if _hides(rule, new)), len(rules))
+    for index, rule in enumerate([*rules[:position], new, *rules[position:]]):
+        rule.priority = index * 10
 
 
 @router.post("/api/services/probe")
@@ -57,19 +88,20 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
         base = body.name or re.sub(r"[^A-Za-z0-9_.-]+", "-", body.hostname.split(".")[0]) or "service"
         if body.name and db.query(models.Backend).filter_by(name=body.name).first():
             raise HTTPException(400, f"Service '{body.name}' already exists")
-        if db.query(models.Backend).filter_by(name=base).first():
-            base = _next_clone_name(db, models.Backend, base).replace("-copy", "-2", 1)
-        if db.query(models.Frontend).filter_by(name=base).first():
-            if body.name:
-                raise HTTPException(400, f"An entry point is already called '{base}'; give the service another name")
-            base = f"{base}-app"
+        if body.name and db.query(models.Frontend).filter_by(name=base).first():
+            raise HTTPException(400, f"An entry point is already called '{base}'; give the service another name")
+        base = free_name(db, base)
         with_path = body.path != "/"
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
         for rule in rules:
             same_host = rule.rule_type == "host" and rule.match_value.lower() == body.hostname
-            if same_host and not with_path:
+            same_path = (
+                rule.rule_type == "path_prefix" and rule.match_host.lower() == body.hostname
+                and rule.match_value.lower() == body.path.lower()
+            )
+            if same_path if with_path else same_host:
                 raise HTTPException(
-                    409, f"'{body.hostname}' is already published by '{rule.backend.name}'"
+                    409, f"'{body.hostname}{body.path if with_path else ''}' is already published by '{rule.backend.name}'"
                 )
         fields = body.model_dump(include=set(schemas.ProtectionFields.model_fields))
         try:
@@ -94,10 +126,7 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
             match_value=body.path if with_path else body.hostname,
             match_host=body.hostname if with_path else "",
         )
-        # A path below a host only works in front of the rule for that whole host.
-        rules = [new_rule, *rules] if with_path else [*rules, new_rule]
-        for index, rule in enumerate(rules):
-            rule.priority = index * 10
+        place_rule(rules, new_rule)
         db.add(new_rule)
         db.commit()
         covered = not frontend.ssl_enabled or bool(trace.covering_certificate(frontend, body.hostname))
@@ -116,6 +145,8 @@ def publish_port(body: schemas.PortPublish, db: Session = Depends(get_db)):
                                 (models.Frontend, f"front-{name}"), (models.Backend, f"front-{name}")):
                 if db.query(kind).filter_by(name=value).first():
                     raise HTTPException(400, f"The name '{value}' is already taken")
+            if len(name) > 94:
+                raise HTTPException(400, "The name is too long: up to 90 characters are possible here")
             _raise_bind_conflict(db, "*", body.port, wanted={protocol})
             try:
                 data = schemas.BackendCreate(
@@ -151,14 +182,9 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
         for rule in entry.routing_rules if entry else ():
             if rule.match_value.lower() == body.hostname:
                 raise HTTPException(409, f"'{body.hostname}' already leads to '{rule.backend.name}'")
-        taken = {row.name for kind in (models.Backend, models.Frontend) for row in db.query(kind)}
-
-        def free(base: str) -> str:
-            return next(name for name in (base, *(f"{base}-{number}" for number in range(2, 10_000))) if name not in taken)
-
         try:
             data = schemas.BackendCreate(
-                name=free(f"rdp-{body.hostname.split('.')[0]}"), mode="tcp", health_check=False,
+                name=free_name(db, f"rdp-{body.hostname.split('.')[0]}"), mode="tcp", health_check=False,
                 health_check_interval="30s", allow_networks=body.allow_networks,
                 servers=[{"name": "main", "address": body.address, "port": body.target_port}],
             )
@@ -166,7 +192,7 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
             raise HTTPException(400, exc.errors()[0]["msg"]) from exc
         if not entry:
             _raise_bind_conflict(db, "*", body.port)
-            entry = models.Frontend(name=free("front-rdp"), bind_address="*", bind_port=body.port, mode="tcp", rdp=True)
+            entry = models.Frontend(name=free_name(db, "front-rdp"), bind_address="*", bind_port=body.port, mode="tcp", rdp=True)
             db.add(entry)
         elif not entry.rdp:
             # Whoever gives no name still gets to the service it had before.
@@ -191,9 +217,15 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
 @router.post("/api/routes", response_model=schemas.RoutingRuleOut)
 def add_route(body: schemas.RouteCreate, db: Session = Depends(get_db)):
     with FRONTEND_WRITE_LOCK:
-        frontend = db.get(models.Frontend, body.frontend_id)
-        if not frontend or not db.get(models.Backend, body.backend_id):
+        frontend, backend = db.get(models.Frontend, body.frontend_id), db.get(models.Backend, body.backend_id)
+        if not frontend or not backend:
             raise HTTPException(404, "Entry point or service not found")
+        if frontend.enabled and not backend.enabled:
+            raise HTTPException(400, f"'{backend.name}' is switched off; switch it on first")
+        try:
+            body.refuse_hopeless()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if frontend.mode == "udp" or (frontend.mode == "tcp") != (body.rule_type == "sni"):
             raise HTTPException(400, "This kind of rule does not fit the entry point")
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
@@ -203,9 +235,7 @@ def add_route(body: schemas.RouteCreate, db: Session = Depends(get_db)):
             ):
                 raise HTTPException(409, f"This address already leads to '{rule.backend.name}'")
         rule = models.RoutingRule(**body.model_dump(exclude={"first", "priority"}))
-        front = body.first or bool(body.match_host)
-        for index, item in enumerate([rule, *rules] if front else [*rules, rule]):
-            item.priority = index * 10
+        place_rule(rules, rule, body.first)
         db.add(rule)
         db.commit()
         db.refresh(rule)

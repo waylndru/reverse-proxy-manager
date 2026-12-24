@@ -41,7 +41,10 @@ class AccessLogTests(unittest.TestCase):
         self.assertEqual(log.search(backend="other"), [])
         self.assertEqual(log.hosts(), {"shop|shop.example.com": 2})
         self.assertEqual(log.summary()["errors"], [("502 shop.example.com/cart", 1)])
-        self.assertEqual([entry["id"] for entry in log.since(1)], [2])
+        first, second = (entry["id"] for entry in log.entries)
+        self.assertEqual([entry["id"] for entry in log.since(first)], [second])
+        # An open page keeps old requests while the manager restarts.
+        self.assertGreater(first, 1_700_000_000_000)
 
 
 class DeliveryTests(unittest.TestCase):

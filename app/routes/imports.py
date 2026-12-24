@@ -28,9 +28,25 @@ def parse_config(body: schemas.ConfigParseRequest):
     config_text = body.config
     try:
         parsed = parse_haproxy_config(config_text)
+        _separate_names(parsed)
         return parsed
     except Exception as e:
         raise HTTPException(400, f"Parse error: {e}")
+
+
+def _separate_names(parsed: dict) -> None:
+    """HAProxy 3.3 no longer accepts a frontend and a backend with the same name."""
+    taken = {item["name"] for item in [*parsed["frontends"], *parsed["backends"]]}
+    services = {item["name"] for item in parsed["backends"]}
+    for item in parsed["frontends"]:
+        if item["name"] in services:
+            name = next(
+                name for number in range(1, 10_000)
+                if (name := f"front-{item['name'][:88]}{'' if number == 1 else f'-{number}'}") not in taken
+            )
+            taken.add(name)
+            parsed["warnings"].append(f"Frontend '{item['name']}' was renamed to '{name}': a backend has the same name")
+            item["name"] = name
 
 
 def _validated_backend(parsed: dict) -> schemas.BackendCreate:
@@ -92,6 +108,7 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
     except Exception as e:
         raise HTTPException(400, f"Parse error: {e}") from e
     warnings = parsed["warnings"]
+    _separate_names(parsed)
 
     try:
         backends = [_validated_backend(item) for item in parsed["backends"]]
@@ -132,7 +149,7 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
         imported_frontends = 0
         for item, data, rules in frontends:
             if db.query(models.Frontend).filter(models.Frontend.name == data.name).first():
-                warnings.append(f"Frontend '{data.name}' already exists and was left unchanged")
+                parsed["warnings"].append(f"Frontend '{data.name}' already exists and was left unchanged")
                 continue
             frontend = models.Frontend(
                 **data.model_dump(),

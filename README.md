@@ -197,7 +197,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.3.1 bash
+  | sudo RPM_REF=v4.4.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -338,7 +338,7 @@ frontend ft_mail
 
 - Every administrative page and `/api/` endpoint requires an authenticated
   owner session. Only login state, login, static assets and `/healthz` are
-  available without a session.
+  available without a session; `/mcp` asks AI assistants for an access key instead.
 - Passwords are stored with Argon2id. Session cookies are `HttpOnly`,
   `SameSite=Strict`, have idle and absolute expirations, and are backed by
   hashed random server-side tokens.

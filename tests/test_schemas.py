@@ -85,17 +85,12 @@ class SchemaValidationTests(unittest.TestCase):
         self.assertEqual(frontend.ssl_certificate_ids, [])
         self.assertIsNone(frontend.ssl_default_certificate_id)
 
-    def test_frontend_rejects_named_and_inline_set_together(self):
-        with self.assertRaises(ValidationError):
-            schemas.FrontendCreate(
-                name="https",
-                bind_port=443,
-                ssl_enabled=True,
-                ssl_crt_list=True,
-                ssl_certificate_set_id=12,
-                ssl_certificate_ids=[3],
-                ssl_default_certificate_id=3,
-            )
+    def test_members_sent_back_with_their_set_are_no_second_choice(self):
+        frontend = schemas.FrontendCreate(
+            name="https", bind_port=443, ssl_enabled=True, ssl_crt_list=True,
+            ssl_certificate_set_id=12, ssl_certificate_ids=[3], ssl_default_certificate_id=3,
+        )
+        self.assertEqual((frontend.ssl_certificate_set_id, frontend.ssl_certificate_ids), (12, []))
 
     def test_named_certificate_set_requires_selected_default(self):
         with self.assertRaises(ValidationError):

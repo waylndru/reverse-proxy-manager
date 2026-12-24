@@ -15,10 +15,10 @@ TIMEOUT = 5.0
 
 
 def _seconds(value: str) -> float:
-    match = re.fullmatch(r"(\d+)(ms|s|m|h)?", str(value or ""))
+    match = re.fullmatch(r"(\d+)(ms|s|m|h|d)?", str(value or ""))
     if not match:
         return 5.0
-    return max(1.0, int(match[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[match[2] or "ms"])
+    return max(1.0, int(match[1]) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86_400}[match[2] or "ms"])
 
 
 def wanted() -> dict[str, dict]:
@@ -42,7 +42,7 @@ def wanted() -> dict[str, dict]:
     for route in tables.get("passthrough_routes", []):
         if route["enabled"] and route["health_check"] and not checks_itself:
             result[f"rpm_pt_tls_{route['id']}/passthrough_target"] = {
-                "address": route["target_address"], "port": route["target_port"], "every": 2.0,
+                "address": route["target_address"].strip("[]"), "port": route["target_port"], "every": 2.0,
                 "tls": False, "path": "",
             }
     return result
@@ -129,6 +129,8 @@ class Prober:
         }
         due = [name for name in items if states[name]["next"] <= now]
         changed = states.keys() != self.states.keys()
+        names = {items[name]["address"] for name in due}
+        list(pool.map(_look_up, [name for name in names if not re.fullmatch(r"[0-9.]+|.*:.*", name)]))
         for name, (fine, code, text) in zip(due, pool.map(look, [items[name] for name in due])):
             state = states[name]
             state.update(code=code, text=text, next=now + items[name]["every"])
@@ -146,4 +148,17 @@ class Prober:
         return changed
 
 
+def addresses(host: str) -> set[str]:
+    """A server given by name shows up with its address in connections and logs."""
+    return _resolved.get(host) or {host}
+
+
+def _look_up(host: str) -> None:
+    try:
+        _resolved[host] = {item[4][0] for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except OSError:
+        pass  # what was known stays
+
+
+_resolved: dict[str, set[str]] = {}
 prober = Prober()

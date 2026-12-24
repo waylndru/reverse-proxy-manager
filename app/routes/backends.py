@@ -8,6 +8,19 @@ from .common import _next_clone_name, protection_values
 router = APIRouter()
 
 
+def _refuse_to_strand(db: Session, backend: models.Backend) -> None:
+    """The configuration cannot lead to a service that is switched off."""
+    entries = {
+        row.name for row in db.query(models.Frontend).filter_by(enabled=True)
+        if row.default_backend_id == backend.id or any(rule.backend_id == backend.id for rule in row.routing_rules)
+    }
+    if entries:
+        raise HTTPException(
+            409, f"Addresses of {', '.join(sorted(entries))} still lead to '{backend.name}'. "
+                 "Close it for maintenance instead, or remove its addresses first",
+        )
+
+
 def _refuse_name_of_entry(db: Session, name: str) -> None:
     """HAProxy 3.3 no longer accepts an entry and a service with the same name."""
     if db.query(models.Frontend).filter_by(name=name).first():
@@ -60,6 +73,8 @@ def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = D
         raise HTTPException(400, f"Backend '{data.name}' already exists")
     if data.name != be.name:
         _refuse_name_of_entry(db, data.name)
+    if be.enabled and not data.enabled:
+        _refuse_to_strand(db, be)
 
     for key in ["name", "mode", "balance", "health_check", "health_check_interval",
                 "health_check_uri", "ssl_to_backend", "ssl_verify", "ssl_server_name",

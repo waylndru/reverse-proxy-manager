@@ -71,7 +71,8 @@ def parse_line(line: str) -> dict | None:
 class AccessLog:
     def __init__(self) -> None:
         self.entries: deque = deque(maxlen=CAPACITY)
-        self.last_id = 0
+        # Open pages keep old entries, so the numbers must grow over a restart as well.
+        self.last_id = int(time.time() * 1000)
         self.last_seen = 0.0
         self._lock = threading.Lock()
         self._listeners: list = []

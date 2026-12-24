@@ -3,7 +3,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import engines, models, restore, storage
+from .. import changes, engines, models, restore, storage
 from ..engines import haproxy
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
@@ -61,8 +61,15 @@ def validate_config(db: Session = Depends(get_db)):
     return {"valid": valid, "message": message, "config": config}
 
 
+def _refuse_during_trial() -> None:
+    """The end of the trial would silently replace whatever is installed meanwhile."""
+    if changes.pending() is not None:
+        raise HTTPException(409, "The last change still waits for your decision: keep it or undo it first")
+
+
 def _apply(db: Session, reload_service: bool) -> dict:
     with FRONTEND_WRITE_LOCK:
+        _refuse_during_trial()
         config, state = _generate(db)
         ok, message = restore.apply_generated(config, state, reload_service)
         if not ok:
@@ -101,6 +108,7 @@ def restore_backup(
         raise HTTPException(400, "Backup is too large")
 
     with FRONTEND_WRITE_LOCK:
+        _refuse_during_trial()
         if not storage.backup_has_state(backup_path):
             if not allow_config_only:
                 raise HTTPException(

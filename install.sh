@@ -144,7 +144,7 @@ fi
 
 EXISTING_PORT=""
 if [[ -r "$PREVIOUS_ENV" ]]; then
-    EXISTING_PORT="$(sed -n 's/^PORT=\([0-9]\{1,5\}\)$/\1/p' "$PREVIOUS_ENV" | head -n 1)"
+    EXISTING_PORT="$(sed -nE "s/^PORT=[\"']?([0-9]{1,5})[\"']?[[:space:]]*\$/\1/p" "$PREVIOUS_ENV" | tail -n 1)"
 fi
 DEFAULT_PORT="${EXISTING_PORT:-8888}"
 PORT="${PORT_ARG:-$DEFAULT_PORT}"
@@ -152,7 +152,14 @@ ACTION="Install"
 [[ -f "$PREVIOUS_DIR/app/main.py" ]] && ACTION="Update"
 EXISTING_TLS=""
 if [[ -r "$PREVIOUS_ENV" ]]; then
-    EXISTING_TLS="$(sed -n 's/^[A-Z]*_TLS=\(true\|false\)$/\1/p' "$PREVIOUS_ENV" | head -n 1)"
+    # The same words as in app/server.py, which serves HTTPS when nothing is said.
+    # Releases without that file knew plain HTTP only.
+    EXISTING_TLS="$(sed -nE "s/^[A-Z]*_TLS=[\"']?([A-Za-z0-9]+)[\"']?[[:space:]]*\$/\1/p" "$PREVIOUS_ENV" | tail -n 1)"
+    case "${EXISTING_TLS,,}" in
+        1|true|yes|on) EXISTING_TLS=true ;;
+        "") [[ -f "$PREVIOUS_DIR/app/server.py" ]] && EXISTING_TLS=true ;;
+        *) EXISTING_TLS=false ;;
+    esac
 fi
 TLS="${TLS_ARG:-$EXISTING_TLS}"
 
@@ -176,6 +183,8 @@ fi
 
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) ||
     die "port must be an integer between 1 and 65535"
+(( PORT >= 1024 )) || [[ "$PORT" == "$EXISTING_PORT" ]] ||
+    die "ports below 1024 are reserved for root, and the manager does not run as root; choose a higher one"
 
 if [[ "$ACTION" == "Update" && -n "$SERVER_ARG" ]]; then
     die "--server is for new installations; use the Web UI or: reverse-proxy-managerctl server use $SERVER_ARG"

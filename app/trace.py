@@ -5,9 +5,10 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from . import certificate_sets, conditions, models, protection, sitecheck
+from . import certificate_sets, conditions, models, protection, runtime, sitecheck
+from .engines import selected
 from .metrics import collector
-from .safety import tls_domains_overlap
+from .safety import names_match, tls_domains_overlap
 
 UNSIMULATED = ("use_backend", "http-request", "tcp-request", "redirect", "default_backend")
 
@@ -39,9 +40,9 @@ def rule_matches(rule: models.RoutingRule, host: str, path: str, sni: str) -> bo
     if rule.match_host and rule.match_host.lower() != host:
         return False
     if rule.rule_type == "host":
-        return value == host
+        return names_match(value, host)
     if rule.rule_type == "sni":
-        return value == sni
+        return names_match(value, sni)
     if rule.rule_type == "path":
         return value == path.lower()
     return path.lower().startswith(value)
@@ -54,7 +55,28 @@ def _source_allowed(backend: models.Backend, source: str) -> bool | None:
     return any(address in ipaddress.ip_network(network) for network in backend.networks)
 
 
-def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
+def _listener(candidates: list[models.Frontend], host: str) -> models.Frontend | None:
+    """Two entries may share a port on different addresses; the one that knows the name is meant."""
+    def knows(frontend: models.Frontend) -> bool:
+        return any(
+            names_match(name.lower(), host) for rule in frontend.routing_rules
+            for name in (rule.match_host or (rule.match_value if rule.rule_type in {"host", "sni"} else ""),) if name
+        )
+
+    return next(filter(knows, candidates), candidates[0] if candidates else None)
+
+
+def _blocked(db: Session, source: str) -> bool:
+    if not source:
+        return False
+    address = ipaddress.ip_address(source)
+    return any(
+        address in ipaddress.ip_network(f"{item}/64" if ":" in item and "/" not in item else item, strict=False)
+        for item in runtime.blocked_addresses(db)
+    )
+
+
+def trace(db: Session, url: str, source: str = "", live: bool = True, entry: int | None = None) -> dict:
     if "://" not in url:
         url = f"https://{url}"
     parts = urlsplit(url)
@@ -78,10 +100,10 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
     }
 
     udp = parts.scheme == "udp"
-    frontend = next((
+    frontend = _listener([
         item for item in db.query(models.Frontend).filter_by(enabled=True, bind_port=port)
-        if (item.mode == "udp") == udp
-    ), None)
+        if (item.mode == "udp") == udp and entry in {None, item.id}
+    ], host)
     if not frontend:
         disabled = next((
             item for item in db.query(models.Frontend).filter_by(enabled=False, bind_port=port)
@@ -92,6 +114,12 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         return result
     result["frontend"] = {"id": frontend.id, "name": frontend.name}
     step("listener", name=frontend.name, bind=f"{frontend.bind_address}:{port}", mode=frontend.mode)
+
+    if _blocked(db, source):
+        step("blocked", "fail", source=source)
+        result["outcome"] = "refused"
+        return result
+    engine = selected(db)
 
     def no(status: str) -> str:
         """Only websites answer with an error; other connections just end."""
@@ -129,13 +157,28 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
         states = collector.snapshot["proxies"].get(backend.name, {}).get("servers", {})
         servers = [server for server in backend.servers if server.enabled]
         alive = 0
+        if engine == "haproxy" or not (getattr(backend, f"extra_{engine}") or "").strip():
+            lines = [line.strip() for line in (backend.extra_config or "").splitlines()]
+            request = conditions.Request(host, port, path, tls, source)
+            answer = next((
+                (line, conditions.final_status(line)) for line in lines
+                if conditions.final_status(line) and conditions.applies(line, request, conditions.named_acls(lines, request))
+            ), None)
+            if answer:
+                step("extra_answer", "ok" if answer[1][0] in "23" else "fail", lines=[answer[0]], status=answer[1])
+                result["outcome"] = answer[1] if backend.mode == "http" else no(answer[1])
+                return
         for server in servers:
             up = states.get(server.name, {}).get("up")
+            if (runtime.server_state(backend.name, server.name) == "maint"
+                    or states.get(server.name, {}).get("status", "").startswith("MAINT")):
+                up = False
             alive += up is not False
             step("server", "fail" if up is False else "ok" if up else "info",
                  name=server.name, address=f"{server.address}:{server.port}",
                  status=states.get(server.name, {}).get("status", ""))
-        if servers and not alive or not servers and not backend.extra_config:
+        own = any(line.split()[:1] in (["server"], ["server-template"]) for line in (backend.extra_config or "").splitlines())
+        if servers and not alive or not servers and not own and not backend.extra_nginx and not backend.extra_caddy:
             step("no_servers", "fail")
             result["outcome"] = no("503")
         else:
@@ -191,6 +234,11 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
             result["outcome"] = "301"
         else:
             lines = [line.strip() for line in (frontend.extra_config or "").splitlines()]
+            native = "" if engine == "haproxy" else (getattr(frontend, f"extra_{engine}") or "").strip()
+            if native:
+                # These replace the directives of HAProxy, and nothing here reads them.
+                step("extra_config", "warn", lines=native.splitlines()[:5])
+                lines = []
             request = conditions.Request(host, port, path, tls, source)
             # "is_acme" is generated; such requests have been answered above.
             acls = {"is_acme": False, **conditions.named_acls(lines, request)}

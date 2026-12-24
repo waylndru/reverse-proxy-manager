@@ -11,6 +11,7 @@ import subprocess
 
 from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names
+from ..safety import every_depth
 from ..topology import target
 from .extras import ALWAYS, Answer, Condition, HeaderChange
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream
@@ -138,6 +139,11 @@ def adapt(snippet: str, layer4: bool = False) -> list[dict]:
     return next(iter(apps["layer4" if layer4 else "http"]["servers"].values())).get("routes", [])
 
 
+def in_use(service: Service) -> list:
+    """Weight 0 means that a server gets nothing; Caddy refuses a service with only such servers."""
+    return [server for server in service.servers if server.weight]
+
+
 class Writer:
     def __init__(self, plan: Plan) -> None:
         self.plan = plan
@@ -146,16 +152,18 @@ class Writer:
         """Lets ``activate`` and the access log recognise a service and its servers."""
         return {
             "handler": "vars", SERVICE: service.name,
-            SERVERS: ",".join(server.name for server in service.servers),
+            SERVERS: ",".join(server.name for server in in_use(service)),
         }
 
     def _balancing(self, service: Service, layer4: bool) -> dict:
-        backend, servers = service.backend, service.servers
+        backend, servers = service.backend, in_use(service)
         policy: dict = {"policy": POLICIES.get(backend.balance, "round_robin")}
         if layer4 and policy["policy"] == "uri_hash":
             policy = {"policy": "round_robin"}
         if any(server.weight != 100 for server in backend.servers):
-            policy = {"policy": "weighted_round_robin", "weights": [server.weight for server in servers]}
+            policy = {"policy": "weighted_round_robin"}
+            if not layer4:  # there the weight stands at the server
+                policy["weights"] = [server.weight for server in servers]
         if backend.sticky_sessions and not layer4:
             policy = {"policy": "cookie", "name": "SERVERID", "fallback": policy}
         result: dict = {("selection" if layer4 else "selection_policy"): policy}
@@ -170,17 +178,17 @@ class Writer:
             "dial_timeout": plan.timeout("connect", service) * MILLISECOND,
             "response_header_timeout": plan.timeout("server", service) * MILLISECOND,
         }
-        encrypted = {bool(server.ssl or backend.ssl_to_backend) for server in service.servers}
+        encrypted = {bool(server.ssl or backend.ssl_to_backend) for server in in_use(service)}
         if len(encrypted) > 1:
             raise ValueError(f"'{service.name}': Caddy cannot mix servers with and without HTTPS")
         if encrypted == {True}:
-            names = {service.tls_name(server) for server in service.servers}
+            names = {service.tls_name(server) for server in in_use(service)}
             if len(names) > 1:
                 raise ValueError(f"'{service.name}': Caddy needs one TLS server name for all servers")
             name = names.pop()
             transport["tls"] = {"server_name": name} if name else {"insecure_skip_verify": True}
         upstreams = []
-        for server in service.servers:
+        for server in in_use(service):
             upstream: dict = {"dial": target(server.address, server.port)}
             if server.max_connections:
                 upstream["max_requests"] = server.max_connections
@@ -196,8 +204,24 @@ class Writer:
             hidden = ["Via"]
         elif service.extras.forward_for or site.extras.forward_for:
             hidden = PROXY_HEADERS[1:]
-        proxy["headers"] = {"request": {"set": {"Host": ["{http.request.hostport}"]}, "delete": hidden}}
+        headers = {"Host": ["{http.request.hostport}"]}
+        for name in self._own_forwarded(service, site):
+            # Caddy fills these in by itself, over whatever the directives have set.
+            headers[name] = [f"{{http.vars.{self._kept(name)}}}"]
+        proxy["headers"] = {"request": {"set": headers, "delete": [name for name in hidden if name not in headers]}}
         return proxy
+
+    @staticmethod
+    def _own_forwarded(service: Service, site: Site) -> list[str]:
+        """Headers about the way of the request that the extra directives write themselves."""
+        # The switch of the service comes after the directives of the entry point.
+        changes = [*([] if service.backend.forward_headers else site.extras.headers), *service.extras.headers]
+        written = {change.name.lower() for change in changes if change.side == "request" and change.action != "del"}
+        return [name for name in PROXY_HEADERS if name.lower() in written]
+
+    @staticmethod
+    def _kept(name: str) -> str:
+        return f"rpm_{name.lower().replace('-', '_')}"
 
     def _check(self, service: Service) -> list[dict]:
         """Ask the manager about every request, the way ``forward_auth`` does."""
@@ -249,7 +273,7 @@ class Writer:
         if service.asks:
             routes.append(_route(self._check(service)))
         page = service.page
-        if page or not service.servers and not service.native:
+        if page or not in_use(service) and not service.native:
             return [*routes, _route([answer_handler(page or Answer(ALWAYS, 503))])]
         if plan.portal and plan.portal.host:
             # Applications must never see the pass that opens all the others.
@@ -278,8 +302,9 @@ class Writer:
             routes.append(_route([{"handler": "encode", "encodings": {"gzip": {}}, "prefer": ["gzip"]}]))
         if service.native:
             routes += adapt(service.native)
-        if service.servers:
-            routes.append(_route([self._marker(service), self._proxy(service, site)]))
+        if in_use(service):
+            keep = {self._kept(name): f"{{http.request.header.{name}}}" for name in self._own_forwarded(service, site)}
+            routes.append(_route([{**self._marker(service), **keep}, self._proxy(service, site)]))
         return routes
 
     @staticmethod
@@ -307,11 +332,13 @@ class Writer:
 
     def _dial(self, service: Service) -> dict:
         upstreams = []
-        for server in service.servers:
+        for server in in_use(service):
             network = "udp/" if service.backend.mode == "udp" else ""
             upstream: dict = {"dial": [network + target(server.address, server.port)]}
             if server.max_connections:
                 upstream["max_connections"] = server.max_connections
+            if any(item.weight != 100 for item in service.backend.servers):
+                upstream["weight"] = server.weight
             if server.ssl or service.backend.ssl_to_backend:
                 name = service.tls_name(server)
                 upstream["tls"] = {"server_name": name} if name else {"insecure_skip_verify": True}
@@ -356,7 +383,7 @@ class Writer:
                 protection.PORTAL_BACKEND, protection.PORTAL_ADDRESS, {"host": site.portal_hosts}, True
             ))
         for route in site.routes:
-            match: dict = {"host": [route.host]} if route.host else {}
+            match: dict = {"host": every_depth(route.host)} if route.host else {}
             if route.path and not any(char in route.path for char in "*%{"):
                 match["path"] = [route.path + ("*" if route.prefix else "")]
             elif route.path:
@@ -384,7 +411,7 @@ class Writer:
                 _route([
                     {"handler": "vars", SERVICE: f"rpm_pt_tls_{route.id}", SERVERS: "passthrough_target"},
                     {"handler": "proxy", "upstreams": [{"dial": [target(route.target_address, route.target_port)]}]},
-                ], [{"tls": {"sni": route.domains}}])
+                ], [{"tls": {"sni": [name for domain in route.domains for name in every_depth(domain)]}}])
                 for route in site.passthrough
             ]}, {"wrapper": "tls"}]
         return server
@@ -403,7 +430,7 @@ class Writer:
         }]))
         servers = {frontend.name: {"listen": [self._listen(frontend)], "routes": routes}}
         for port, service in stream.ways():
-            handlers = [self._marker(service), self._dial(service)] if service.servers else [{"handler": "close"}]
+            handlers = [self._marker(service), self._dial(service)] if in_use(service) else [{"handler": "close"}]
             servers[f"rpm_rdp_{port}"] = {"listen": [f"tcp/127.0.0.1:{port}"], "routes": [_route(handlers)]}
         return servers
 
@@ -418,7 +445,7 @@ class Writer:
                 result.append({"handler": "subroute", "routes": [_route(
                     [{"handler": "close"}], [{"not": [{"remote_ip": {"ranges": service.backend.networks}}]}]
                 )]})
-            if not service.servers:
+            if not in_use(service):
                 return [*result, {"handler": "close"}]
             if stream.tls:
                 result.append({"handler": "tls", "connection_policies": self._policies(stream)})
@@ -433,7 +460,7 @@ class Writer:
         for route in stream.routes:
             first.setdefault(route.host, route.service)
         routes += [
-            _route(handlers(service), [{"tls": {"sni": [host]}}]) for host, service in first.items()
+            _route(handlers(service), [{"tls": {"sni": every_depth(host)}}]) for host, service in first.items()
         ]
         if stream.default:
             routes.append(_route(handlers(stream.default)))

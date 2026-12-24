@@ -12,7 +12,7 @@ import time
 from collections import Counter
 
 from . import applied
-from .health import prober
+from .health import addresses, prober
 
 NAMES = {"FRONTEND": "frontend", "BACKEND": "backend"}
 ESTABLISHED, LISTENING, UNCONNECTED = "01", "0A", "07"
@@ -120,7 +120,7 @@ class Traffic:
                 usable = status in {"UP", "no check"}
                 up += usable
                 known += state is not None and state["up"] is not None
-                sessions = (clients if mode == "udp" else theirs)[host, port]
+                sessions = sum((clients if mode == "udp" else theirs)[address, port] for address in addresses(host))
                 total += sessions
                 add(name, server, mode, status, address=f"{host}:{port}", sessions=sessions, active=int(usable),
                     since=round(now - state["since"]) if state else 0,
@@ -128,6 +128,7 @@ class Traffic:
                     check_code=state["code"] if state else "")
             add(name, "BACKEND", mode, "UP" if up or not servers else "DOWN", active=up, sessions=total)
 
+        first = next((row for row in frontends if row["mode"] != "udp"), None)
         for row in frontends:
             if row["mode"] == "udp":
                 add(row["name"], "FRONTEND", "udp", "OPEN" if row["bind_port"] in ports else "DOWN", sessions=sum(
@@ -136,7 +137,7 @@ class Traffic:
                 ))
                 continue
             add(row["name"], "FRONTEND", row["mode"], "OPEN", sessions=ours[row["bind_port"]],
-                refused=self.refused if row is frontends[0] else 0)
+                refused=self.refused if row is first else 0)
         for backend in tables.get("backends", []):
             if backend["enabled"] and (backend["mode"] == "udp" or not only_udp):
                 service(backend["name"], backend["mode"], [
@@ -146,7 +147,7 @@ class Traffic:
         for route in tables.get("passthrough_routes", []):
             if route["enabled"] and not only_udp:
                 service(f"rpm_pt_tls_{route['id']}", "tcp",
-                        [("passthrough_target", route["target_address"], route["target_port"])])
+                        [("passthrough_target", route["target_address"].strip("[]"), route["target_port"])])
         return rows
 
 
