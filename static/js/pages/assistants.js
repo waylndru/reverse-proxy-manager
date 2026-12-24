@@ -11,7 +11,7 @@ const TOOLS = {
   overview: 'the state of everything', list_services: 'services and their settings', check_address: 'why an address does not open', search_requests: 'requests of visitors',
   traffic_summary: 'who comes and what for', list_events: 'what happened', list_certificates: 'certificates', list_blocked: 'blocked visitors', review_changes: 'changes that wait',
   probe_application: 'try an application in your network', publish_site: 'publish a web site', publish_port: 'open a port', publish_remote_desktop: 'add a remote desktop', add_address: 'add an address',
-  remove_address: 'remove an address', change_service: 'change a service', delete_service: 'delete a service',
+  remove_address: 'remove an address', change_service: 'change a service', delete_service: 'delete a service', change_entry_point: 'change an entry point', discard_changes: 'discard what is prepared',
   apply_changes: 'apply on trial', undo_changes: 'undo the trial', block_client: 'block a visitor', unblock_client: 'let a visitor in', set_server: 'pause a server',
 };
 const quote = text => `"${text}"`;

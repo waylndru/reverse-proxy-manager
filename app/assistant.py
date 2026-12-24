@@ -24,6 +24,7 @@ from .database import SessionLocal
 from .locks import FRONTEND_WRITE_LOCK
 from .privileged import PrivilegedOperationError
 from .routes import backends as backend_routes
+from .routes import frontends as frontend_routes
 from .routes import services as service_routes
 from .routes.config import _finalize_storage
 from .watch import site_watch
@@ -154,7 +155,7 @@ def call(item: Tool, arguments: dict, caller: Caller) -> tuple[str, bool]:
 
 
 def _target(values: schemas.StrictModel) -> str:
-    for field in ("hostname", "service", "name", "client", "target"):
+    for field in ("hostname", "service", "entry", "name", "client", "target"):
         value = getattr(values, field, None)
         if value:
             return str(value)[:120]
@@ -177,7 +178,7 @@ def _addresses(db: Session, backend: models.Backend) -> list[dict]:
     for entry in db.query(models.Frontend).filter_by(default_backend_id=backend.id):
         found.append({
             "address": f"{entry.mode}://*:{entry.bind_port}", "entry": entry.name, "on": bool(entry.enabled),
-            "note": "everything without a rule of its own",
+            "note": f"everything at {entry.name} without a rule of its own; change_entry_point can end this",
         })
     return found
 
@@ -250,7 +251,9 @@ def _state(backend: models.Backend) -> dict:
     elif trouble:
         state = {"slow": "slower than usual"}.get(trouble["kind"], "answers with errors")
     else:
-        state = "works" if servers or sites else "not known"
+        # A server nobody checks counts as up for the web server, whatever it does.
+        known = sites or any(item["up"] is not None for item in servers.values())
+        state = "works" if known else "not checked"
     return {
         "state": state, "trouble": trouble,
         "servers": {name: {"up": item["up"], "check": item.get("check")} for name, item in servers.items()},
@@ -271,7 +274,8 @@ def _describe(db: Session, backend: models.Backend, full: bool) -> dict:
         result |= {
             "now": _state(backend),
             "settings": {
-                "enabled": backend.enabled, "balance": backend.balance, "health_check": backend.health_check,
+                "enabled": backend.enabled, "balance": backend.balance, "http_check": backend.health_check,
+                "checked_servers": [server.name for server in backend.servers if server.check],
                 "allow_networks": backend.allow_networks, "requests_per_minute": backend.rate_limit,
                 "sign_in": backend.sso, "sign_in_people": backend.sso_users,
                 "password_at_the_door": bool(backend.auth_users), "compression": backend.compression,
@@ -285,7 +289,10 @@ def _describe(db: Session, backend: models.Backend, full: bool) -> dict:
 
 def _fingerprint(db: Session) -> str:
     """Names exactly one prepared configuration, so nothing else gets applied by mistake."""
-    config, _state_of_it = restore.generate_consistent(db)
+    try:
+        config, _state_of_it = restore.generate_consistent(db)
+    except ValueError:  # it cannot be applied, but it can still be discarded
+        config = json.dumps(restore.export_state(db), sort_keys=True, default=str)
     return hashlib.sha256(f"{engines.selected(db)}\n{config}".encode()).hexdigest()[:16]
 
 
@@ -307,7 +314,7 @@ def _review(db: Session) -> dict:
             "note": "The owner has to press Keep it in the manager, otherwise the previous configuration returns.",
         } if waiting else None,
     }
-    if found["dirty"] and not found["error"]:
+    if found["dirty"]:
         result["version"] = _fingerprint(db)
     return result
 
@@ -361,6 +368,7 @@ def list_services(db, values, _caller):
         "entry_points": [{
             "name": row.name, "kind": "rdp" if row.rdp else row.mode, "port": row.bind_port,
             "https": bool(row.ssl_enabled), "http3": bool(row.http3), "on": bool(row.enabled),
+            "default_service": row.default_backend.name if row.default_backend else None,
         } for row in db.query(models.Frontend).order_by(models.Frontend.name)],
     }
 
@@ -557,6 +565,8 @@ def remove_address(db, values, _caller):
         if ((rule.match_host.lower(), rule.match_value.lower()) == (host, path) if path
             else rule.rule_type in {"host", "sni"} and rule.match_value.lower() == host)
     ]
+    if not found and host.startswith("*") and not host.startswith("*."):
+        raise Problem("This is not a rule but the default service of an entry point. Use change_entry_point.")
     if not found:
         raise Problem(f"There is no rule for '{host}{path}'.")
     names = sorted({rule.backend.name for rule in found})
@@ -574,7 +584,8 @@ class ServiceChange(schemas.StrictModel):
     maintenance_message: str | None = Field(default=None, max_length=300)
     allow_networks: str | None = Field(default=None, max_length=1200, description="Only these addresses and networks; empty text lets everybody in")
     requests_per_minute: int | None = Field(default=None, ge=0, le=1_000_000, description="Limit for one visitor; 0 switches it off")
-    health_check: bool | None = None
+    check_servers: bool | None = Field(default=None, description="Check regularly whether every server answers. Without it a server that stopped is not noticed")
+    health_check: bool | None = Field(default=None, description="Web services only: check with an HTTP request instead of a mere connection. Needs check_servers")
     compression: bool | None = None
 
 
@@ -584,7 +595,8 @@ def change_service(db, values, _caller):
     wanted = {key: value for key, value in values.model_dump(exclude={"service", "target"}).items() if value is not None}
     if "requests_per_minute" in wanted:
         wanted["rate_limit"] = wanted.pop("requests_per_minute")
-    if not wanted and not values.target:
+    check = wanted.pop("check_servers", None)
+    if not wanted and not values.target and check is None:
         raise Problem("Say what to change.")
     with FRONTEND_WRITE_LOCK:
         backend = _find_service(db, values.service)
@@ -592,6 +604,8 @@ def change_service(db, values, _caller):
         now["servers"] = [
             {key: value for key, value in server.items() if key not in {"id", "backend_id"}} for server in now["servers"]
         ]
+        for server in now["servers"] if check is not None else []:
+            server["check"] = check
         if values.target:
             if len(now["servers"]) != 1:
                 raise Problem(f"'{backend.name}' has {len(now['servers'])} servers; the owner changes them in the manager.")
@@ -602,7 +616,9 @@ def change_service(db, values, _caller):
                 now["ssl_to_backend"] = scheme == "https"
                 now["servers"][0]["ssl"] = False
         backend_routes.update_backend(backend.id, schemas.BackendCreate(**(now | wanted)), db)
-    return _prepared(db, service=backend.name, changed=sorted([*wanted, *(["target"] if values.target else [])]))
+    return _prepared(db, service=backend.name, changed=sorted([
+        *wanted, *(["target"] if values.target else []), *([] if check is None else ["check_servers"]),
+    ]))
 
 
 class ServiceName(schemas.StrictModel):
@@ -631,6 +647,63 @@ def delete_service(db, values, _caller):
         db.delete(backend)
         db.commit()
     return _prepared(db, deleted=name, addresses=addresses, closed_ports=ports)
+
+
+class EntryChange(schemas.StrictModel):
+    entry: str = Field(min_length=1, max_length=100, description="Name of the entry point, see entry_points in list_services")
+    default_service: str | None = Field(default=None, max_length=253, description="Service for everything without a rule of its own; empty text removes it, so that unknown names are turned away")
+    enabled: bool | None = Field(default=None, description="false closes the port with everything published on it")
+
+
+@tool("draft", "Change an entry point", EntryChange, destructive=True)
+def change_entry_point(db, values, _caller):
+    """Prepare changes of an entry point, which is a port with everything published on it: which service
+    gets visitors whose name has no rule of its own, and whether it is open at all. Only what is given
+    changes; rules for names stay."""
+    if values.default_service is None and values.enabled is None:
+        raise Problem("Say what to change.")
+    with FRONTEND_WRITE_LOCK:
+        rows = db.query(models.Frontend).order_by(models.Frontend.name).all()
+        entry = next((row for row in rows if row.name.lower() == values.entry.strip().lower()), None)
+        if entry is None:
+            raise Problem(f"There is no entry point '{values.entry}'. Known: {', '.join(row.name for row in rows) or 'none'}.")
+        name, before = entry.name, entry.default_backend.name if entry.default_backend else None
+        service = None
+        if values.default_service is not None:
+            service = _find_service(db, values.default_service) if values.default_service.strip() else None
+            if service is None and entry.mode == "udp":
+                raise Problem("A UDP port leads to one service and has no names. Close it with enabled=false instead.")
+            if service is not None and service.mode != entry.mode:
+                raise Problem(f"'{service.name}' is a {service.mode} service and '{name}' a {entry.mode} entry point.")
+        if values.enabled is not None:
+            frontend_routes.set_frontend_enabled(entry.id, schemas.FrontendEnabledUpdate(enabled=values.enabled), db)
+        if values.default_service is not None:
+            entry.default_backend_id = service.id if service else None
+            db.commit()
+        db.refresh(entry)
+        after = entry.default_backend.name if entry.default_backend else None
+    return _prepared(db, entry=name, default_service_before=before, default_service=after, on=bool(entry.enabled))
+
+
+class Discard(schemas.StrictModel):
+    version: str = Field(min_length=16, max_length=16, description="`version` from review_changes")
+
+
+@tool("draft", "Discard the changes", Discard, destructive=True)
+def discard_changes(db, values, _caller):
+    """Throw away everything that is prepared but not applied, also what the owner prepared in the browser.
+    Visitors notice nothing. Look at review_changes first, and ask the owner if something there is not yours."""
+    with FRONTEND_WRITE_LOCK:
+        review = changes.review(db)
+        if review["pending"]:
+            raise Problem("A configuration is on trial. The owner has to keep it, or it has to be undone, first.")
+        if not review["dirty"]:
+            raise Problem("Nothing is prepared.")
+        if _fingerprint(db) != values.version:
+            raise Problem("The changes are not the ones you reviewed. Call review_changes again.")
+        changes.discard(db)
+        left = changes.review(db)["dirty"]
+    return {"discarded": True, "changes_waiting": left}
 
 
 # --- putting to work ---------------------------------------------------------
@@ -666,7 +739,8 @@ def apply_changes(db, values, _caller):
 
 @tool("apply", "Undo the trial", destructive=True)
 def undo_changes(_db, _values, _caller):
-    """Return to the previous configuration while the new one is still on trial. The prepared changes stay."""
+    """Return to the previous configuration while the new one is still on trial. The prepared changes stay;
+    discard_changes throws them away."""
     ok, message = changes.roll_back_pending("requested by an assistant")
     if not ok:
         raise Problem(message)

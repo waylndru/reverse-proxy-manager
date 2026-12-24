@@ -36,7 +36,7 @@ well.
 | Level | Can |
 | --- | --- |
 | Look | See services, addresses, requests, events, certificates, blocked clients and waiting changes, and follow an address through the web server |
-| Prepare changes | Also publish, change and delete services, addresses and ports, and test an application in your network. Nothing reaches visitors: the changes wait on the **Changes** page |
+| Prepare changes | Also publish, change and delete services, addresses and ports, choose which service of an entry point gets unknown names, test an application in your network, and discard what is prepared. Nothing reaches visitors: the changes wait on the **Changes** page |
 | Apply changes | Also apply what was reviewed, undo it, block and unblock clients, and pause a server |
 
 Changes applied by an assistant are always on trial. All sites are checked before
