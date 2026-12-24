@@ -30,6 +30,9 @@ TABLES = {
 class GeneratedConfigTests(ServiceFixture):
     def setUp(self):
         super().setUp()
+        patcher = patch.object(helper, "app_ids", return_value=(64001, 64001))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.rule(self.shop, "shop.example.com")
 
     def choose(self, name):

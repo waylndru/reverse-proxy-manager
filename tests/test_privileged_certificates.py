@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 
@@ -15,6 +16,9 @@ SPEC = importlib.util.spec_from_loader(
 )
 helper = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(helper)
+if os.geteuid() != 0:
+    # Only root may give files away; everything else can be tested without.
+    helper.os = SimpleNamespace(**{**vars(os), "chown": lambda *_values, **_options: None})
 
 
 class PrivilegedCertificateTests(unittest.TestCase):
