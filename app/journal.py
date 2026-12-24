@@ -88,7 +88,7 @@ def add_event(kind: str, severity: str, subject: str, **data) -> dict:
     return event
 
 
-def list_events(limit: int = 100, before: int | None = None, subject: str = "") -> list[dict]:
+def list_events(limit: int = 100, before: int | None = None, subject: str = "", kind: str = "") -> list[dict]:
     query = "SELECT * FROM events WHERE 1"
     arguments: list = []
     if before:
@@ -97,6 +97,9 @@ def list_events(limit: int = 100, before: int | None = None, subject: str = "") 
     if subject:
         query += " AND (subject = ? OR subject LIKE ?)"
         arguments += [subject, f"{subject}/%"]
+    if kind:
+        query += " AND kind = ?"
+        arguments.append(kind)
     connection = _connect()
     try:
         rows = connection.execute(f"{query} ORDER BY id DESC LIMIT ?", (*arguments, limit)).fetchall()

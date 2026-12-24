@@ -58,15 +58,17 @@ class Portal:
     host: str
     domain: str
     status_host: str
+    mcp_host: str = ""
 
     @property
     def hosts(self) -> list[str]:
-        return [name for name in (self.host, self.status_host) if name]
+        return [name for name in (self.host, self.status_host, self.mcp_host) if name]
 
 
 def portal_settings(values: dict) -> Portal | None:
     portal = Portal(
-        values.get("portal_host", ""), values.get("portal_domain", ""), values.get("status_host", "")
+        values.get("portal_host", ""), values.get("portal_domain", ""), values.get("status_host", ""),
+        values.get("mcp_host", ""),
     )
     return portal if portal.hosts else None
 

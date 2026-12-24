@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import acme_server, auth, auth_routes, changes, models, notify, offsite, portal, restore
+from . import acme_server, auth, auth_routes, changes, mcp, models, notify, offsite, portal, restore
 from .accesslog import access_log
 from .bot import bot
 from .database import SessionLocal, get_db, init_db
@@ -16,6 +16,7 @@ from .guard import guard
 from .metrics import collector
 from .routes import (
     access,
+    assistants,
     backends,
     bulk_delete,
     certificate_sets,
@@ -35,12 +36,14 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.0.0")
+app = FastAPI(title="Reverse Proxy Manager", version="4.1.0")
+mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
 for module in (
     access,
+    assistants,
     backends,
     bulk_delete,
     certificate_sets,
@@ -168,6 +171,11 @@ def startup():
 @app.get("/")
 async def index():
     return FileResponse("static/index.html")
+
+
+@app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+async def assistants_endpoint(request: Request):
+    return await mcp.endpoint(request, request.client.host if request.client else "")
 
 
 @app.get("/healthz")

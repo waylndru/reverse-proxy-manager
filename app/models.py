@@ -346,6 +346,7 @@ DEFAULT_SETTINGS = {
     "portal_host": "",
     "portal_domain": "",
     "status_host": "",
+    "mcp_host": "",
 }
 
 
@@ -474,6 +475,23 @@ class RevokedPortalSession(Base):
 
     id = Column(String(40), primary_key=True)
     expires_at = Column(DateTime, nullable=False)
+
+
+class AccessKey(Base):
+    """Lets an AI assistant in. Only a digest is stored, so a key is shown once."""
+
+    __tablename__ = "access_keys"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(80), nullable=False)
+    level = Column(String(10), nullable=False)  # read / draft / apply
+    hint = Column(String(16), nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    last_ip = Column(String(64), nullable=False, default="")
+    last_client = Column(String(100), nullable=False, default="")
 
 
 class SecurityEvent(Base):

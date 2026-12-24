@@ -23,7 +23,7 @@ function show(value) {
 const flags = new Set(['health_check', 'ssl_to_backend', 'ssl_verify', 'sticky_sessions', 'enabled', 'forward_headers', 'security_headers', 'compression', 'maintenance', 'ssl_enabled', 'ssl_strict_sni', 'http_to_https', 'http3', 'rdp', 'forward_acme', 'ssl_crt_list', 'sso', 'status_page']);
 
 const SETTINGS = {
-  engine: 'Web server',  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page',
+  engine: 'Web server',  portal_host: 'Address of the sign-in page', portal_domain: 'Sign-in works inside the domain', status_host: 'Address of the status page', mcp_host: 'Address for assistants',
   global_maxconn: 'Connection limit', timeout_connect: 'Connecting to a server', timeout_client: 'Silence from a visitor', timeout_server: 'Silence from a server', timeout_tunnel: 'Silence in WebSocket and TCP',
   stats_enabled: 'HAProxy statistics page', stats_port: 'Statistics port', stats_user: 'Statistics user', stats_pass: 'Statistics password', global_extra: 'Extra directives in global', defaults_extra: 'Extra directives in defaults',
 };

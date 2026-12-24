@@ -11,7 +11,7 @@ const FINDINGS = {
   server_down: ['{service} has lost a server', 'Not answering: {servers}.'],
   service_failing: ['{service} opens with an error', 'The server is reachable, but visitors get {answer}.'],
   service_slow: ['{service} is slower than usual', 'It answers in {now}, usually in {before}.'],
-  portal_without_entry: ['{host} cannot open', 'The sign-in and status pages need an HTTPS entry point.'],
+  portal_without_entry: ['{host} cannot open', 'It needs an entry point with HTTPS.'],
   blocking_inactive: ['Blocking is not active yet', 'Apply the configuration once so that {engine} learns to turn clients away.'],
   service_unused: ['Nothing leads to {service}', 'Add an address to it or delete it.'],
   maintenance_on: ['{service} is closed for maintenance', 'Visitors see the maintenance page.'],
@@ -48,10 +48,17 @@ const EVENTS = {
   copy_stored: 'A copy was sent to the other machine, {volume}', copy_failed: 'The copy was not sent: {error}',
   certificate_expiring: 'Certificate {subject} expires soon',
   server_updated: '{subject} updated: {before} → {after}', server_changed: '{subject} serves the sites instead of {before}', server_installed: '{subject} {after} installed',
+  key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
+};
+const DONE = {
+  probe_application: 'Tried {target}', publish_site: 'Prepared the site {target}', publish_port: 'Prepared the port {target}', publish_remote_desktop: 'Prepared the remote desktop {target}',
+  add_address: 'Prepared the address {target}', remove_address: 'Prepared the removal of {target}', change_service: 'Prepared changes of {target}', delete_service: 'Prepared the deletion of {target}',
+  apply_changes: 'Applied the changes on trial', undo_changes: 'Undid the trial', block_client: 'Blocked {target}', unblock_client: 'Let {target} in', set_server: 'Switched a server of {target}',
 };
 const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };
 export function describeEvent(event) {
   const values = { ...event.data, subject: event.subject };
+  if (event.kind === 'assistant') return t(DONE[values.tool] || values.tool, values);
   if (values.state) values.state = t(STATES[values.state] || values.state);
   if (event.kind === 'client_blocked') values.why = reasonOf(values.reason);
   if (event.kind === 'copy_stored') values.volume = bytes(values.size);
