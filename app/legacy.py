@@ -73,8 +73,9 @@ def _write(path: Path, text: str) -> None:
     """Replace the content, keep the owner, the mode and the time."""
     info = path.stat()
     temporary = path.with_name(f".{path.name}.renamed")
-    temporary.touch(mode=0o600)
-    temporary.write_bytes(_bytes(text))
+    temporary.unlink(missing_ok=True)
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        file.write(_bytes(text))
     if os.geteuid() == 0:
         os.chown(temporary, info.st_uid, info.st_gid)
     temporary.chmod(info.st_mode & 0o777)
