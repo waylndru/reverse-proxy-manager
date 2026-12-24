@@ -25,11 +25,10 @@ from starlette.responses import JSONResponse, Response
 from . import auth, models
 from .database import SessionLocal
 
-VERSION = "4.1.0"
 MODERN = ("2026-07-28",)
 HANDSHAKE = ("2025-11-25", "2025-06-18", "2025-03-26")
 META = "io.modelcontextprotocol/"
-SERVER = {"name": "reverse-proxy-manager", "title": "Reverse Proxy Manager", "version": VERSION}
+SERVER = {"name": "reverse-proxy-manager", "title": "Reverse Proxy Manager", "version": ""}  # the version is set by app/main.py
 LEVELS = ("read", "draft", "apply")
 PREFIX = "rpm_"
 MAX_BODY = 256 * 1024
