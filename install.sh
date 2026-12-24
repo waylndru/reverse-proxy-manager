@@ -5,6 +5,7 @@ INSTALL_DIR="/opt/reverse-proxy-manager"
 SERVICE_USER="reverse-proxy-manager"
 SERVICE_GROUP="reverse-proxy-manager"
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd /  # Python would import modules lying in the directory of the caller
 PORT_ARG=""
 NON_INTERACTIVE=false
 ASSUME_YES=false
@@ -30,6 +31,7 @@ OLD_BACKUPS="/var/backups/$OLD_NAME"
 OLD_DATABASE="haproxy_manager.db"
 MOVING=false
 MOVING_MARK="$INSTALL_DIR/.moving"  # holds the backup while a move is not finished
+UPDATE_MARK="$INSTALL_DIR/.updating"  # the same for an update, and whether the service ran
 PREVIOUS_SERVICE="reverse-proxy-manager"
 PREVIOUS_DIR="$INSTALL_DIR"
 PREVIOUS_ENV="$ENV_FILE"
@@ -150,7 +152,12 @@ fi
 DEFAULT_PORT="${EXISTING_PORT:-8888}"
 PORT="${PORT_ARG:-$DEFAULT_PORT}"
 ACTION="Install"
-[[ -f "$PREVIOUS_DIR/app/main.py" ]] && ACTION="Update"
+# A first installation that was cut off has nothing to go back to and is simply repeated.
+if [[ "$MOVING" == true ]] || { [[ -f "$INSTALL_DIR/app/main.py" ]] &&
+   { [[ ! -f "$INSTALL_DIR/.installing" && -f /etc/systemd/system/reverse-proxy-manager.service ]] ||
+     systemctl is-active --quiet reverse-proxy-manager 2>/dev/null; }; }; then
+    ACTION="Update"
+fi
 EXISTING_TLS=""
 if [[ -r "$PREVIOUS_ENV" ]]; then
     # The same words as in app/server.py, which serves HTTPS when nothing is said.
@@ -230,17 +237,21 @@ if [[ "$ASSUME_YES" == false ]]; then
 fi
 
 setting() {
-    [[ ! -r "$ENV_FILE" ]] || sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | tr -d "\"'"
+    [[ ! -r "$ENV_FILE" ]] || sed -n "s/[[:space:]]*\$//; s/^$1=//p" "$ENV_FILE" | tail -n 1 | tr -d "\"'"
 }
 
 service_answers() {
     # Where the service listens, according to its settings file.
-    local host port scheme=http attempt ENV_FILE="${1:-$ENV_FILE}"
+    local host port tls scheme=http attempt ENV_FILE="${1:-$ENV_FILE}"
     host="$(setting '[A-Z]*_HOST')"
     port="$(setting PORT)"
-    [[ "$(setting '[A-Z]*_TLS')" == false ]] || scheme=https
+    tls="$(setting '[A-Z]*_TLS')"
+    case "${tls,,}" in
+        ""|1|true|yes|on) scheme=https ;;
+    esac
     case "$host" in
-        ""|0.0.0.0|::) host=127.0.0.1 ;;
+        ""|0.0.0.0) host=127.0.0.1 ;;
+        ::) host="[::1]" ;;  # listens on IPv6 only
         *:*) host="[$host]" ;;
     esac
     for attempt in {1..30}; do
@@ -416,8 +427,8 @@ restore_previous() {
     local files="$BACKUP_DIR/restore"
     mkdir -p "$files" &&
         tar -xzf "$BACKUP_DIR/project.tar.gz" -C "$files" --exclude=./data &&
-        rsync -a --delete --exclude '/data/' --exclude '/venv/' --exclude '/venv.*' \
-            --exclude '/.git' --exclude '/.env' "$files/" "$INSTALL_DIR/" || return 1
+        rsync -a --chown=root:root --delete --exclude '/data/' --exclude '/venv/' --exclude '/venv.*' \
+            --exclude '/.git' --exclude '/.env' --exclude '/.updating' "$files/" "$INSTALL_DIR/" || return 1
     rm -rf -- "$files"
     if [[ -d "$INSTALL_DIR/venv.old" ]]; then
         rm -rf -- "$INSTALL_DIR/venv"
@@ -425,13 +436,14 @@ restore_previous() {
     fi
     if [[ -f "$BACKUP_DIR/reverse_proxy_manager.db" ]]; then
         rm -f -- "$INSTALL_DIR"/data/reverse_proxy_manager.db-{wal,shm,journal}
-        install -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0600 \
+        install -T -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0600 \
             "$BACKUP_DIR/reverse_proxy_manager.db" "$INSTALL_DIR/data/reverse_proxy_manager.db" || return 1
     fi
     if [[ -f "$BACKUP_DIR/environment" ]]; then
         install -o root -g root -m 0644 "$BACKUP_DIR/environment" "$ENV_FILE" || return 1
     fi
     install_system_files || return 1
+    rm -f -- "$UPDATE_MARK"
     [[ "$WAS_ACTIVE" == true ]] || return 0
     systemctl restart reverse-proxy-manager || return 1
     service_answers
@@ -467,6 +479,24 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
 
+# An update that was killed left a mixture of two versions. The previous one comes
+# back, unless the program was started since then and has newer data.
+finish_interrupted_update() {
+    local was_active="" database="$INSTALL_DIR/data/reverse_proxy_manager.db"
+    { read -r BACKUP_DIR && read -r was_active; } < "$UPDATE_MARK" || true
+    if [[ -f "$BACKUP_DIR/project.tar.gz" &&
+          ! "$database" -nt "$UPDATE_MARK" && ! "$database-wal" -nt "$UPDATE_MARK" ]]; then
+        echo "The last update was interrupted; putting the previous version back first..."
+        restore_previous || die "that did not work; the previous version is in $BACKUP_DIR"
+        if [[ "$was_active" == true ]]; then
+            WAS_ACTIVE=true
+            systemctl start reverse-proxy-manager || true
+        fi
+    fi
+    rm -f -- "$UPDATE_MARK"
+    BACKUP_DIR=""
+}
+
 older_than() {
     [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" != "$2" ]]
 }
@@ -479,6 +509,8 @@ if [[ -f "$MOVING_MARK" ]]; then
     return_to_old_name || die "that did not work; the previous version is in $BACKUP_DIR"
     WAS_ACTIVE=false
     BACKUP_DIR=""
+elif [[ -f "$UPDATE_MARK" ]]; then
+    finish_interrupted_update
 fi
 
 echo "[1/9] Checking system packages..."
@@ -536,8 +568,9 @@ usermod --append --groups "$SERVER_USER" "$SERVICE_USER"
 install -d -m 0755 -o root -g root "$INSTALL_DIR" "$SERVER_ETC" "$SERVER_ETC/nginx" "$SERVER_ETC/caddy" "$SERVER_ETC/udp"
 # Tells a first installation that was cut off from a folder of somebody else.
 [[ "$ACTION" == Update ]] || touch "$INSTALL_DIR/.installing"
-install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
-    "$INSTALL_DIR/data" \
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$INSTALL_DIR/data"
+# In there the service decides what a name is, so root would follow its symlinks.
+runuser -u "$SERVICE_USER" -- mkdir -p -m 0750 \
     "$INSTALL_DIR/data/certs" \
     "$INSTALL_DIR/data/backups" \
     "$INSTALL_DIR/data/tmp"
@@ -570,7 +603,7 @@ else
 fi
 
 # Also one that keeps failing and is about to be started again.
-[[ "$ACTION" == Install ]] || systemctl stop "$PREVIOUS_SERVICE"
+! systemctl cat "$PREVIOUS_SERVICE" >/dev/null 2>&1 || systemctl stop "$PREVIOUS_SERVICE"
 if [[ "$ACTION" == "Update" ]]; then
     install -d -m 0700 -o root -g root "$BACKUP_ROOT"
     BACKUP_DIR="$(mktemp -d "$BACKUP_ROOT/pre-update-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
@@ -604,23 +637,30 @@ PY
         (umask 0077; tar -czf "$BACKUP_DIR/system.tar.gz" -C / --files-from <(printf '%s\n' "${shared[@]}"))
     fi
     CHANGED=true
-    [[ "$MOVING" == false ]] || printf '%s\n' "$BACKUP_DIR" > "$MOVING_MARK"
+    if [[ "$MOVING" == true ]]; then
+        printf '%s\n' "$BACKUP_DIR" > "$MOVING_MARK"
+    else
+        sync -- "$BACKUP_DIR"/*
+        printf '%s\n' "$BACKUP_DIR" "$WAS_ACTIVE" > "$UPDATE_MARK"
+    fi
 else
     echo "[4/9] No previous installation to back up."
 fi
 
 if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
     echo "[5/9] Copying application files..."
-    rsync -a --delete \
+    rsync -a --chown=root:root --delete \
         --exclude '/data/' \
         --exclude '/venv/' \
         --exclude '/venv.*' \
         --exclude '/.git' \
         --exclude '/.env' \
         --exclude '/.moving' \
+        --exclude '/.updating' \
         --exclude '/.installing' \
         --exclude '__pycache__/' \
         "$SOURCE_DIR/" "$INSTALL_DIR/"
+    chmod 0755 "$INSTALL_DIR"  # rsync gave it the mode of the source
 else
     echo "[5/9] Application files are already in $INSTALL_DIR."
 fi
@@ -628,7 +668,8 @@ if [[ "$MOVING" == true ]]; then
     cp -a "$OLD_DIR/data/." "$INSTALL_DIR/data/"
     rm -rf -- "$INSTALL_DIR/data/tmp"
     install -d "$INSTALL_DIR/data/tmp"
-    python3 -I "$INSTALL_DIR/app/legacy.py" data "$INSTALL_DIR/data"
+    chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/data"
+    runuser -u "$SERVICE_USER" -- python3 -I - data "$INSTALL_DIR/data" < "$INSTALL_DIR/app/legacy.py"
     if [[ -f "$OLD_ENV" ]]; then
         install -o root -g root -m 0644 "$OLD_ENV" "$ENV_FILE"
         python3 -I "$INSTALL_DIR/app/legacy.py" settings "$ENV_FILE"
@@ -669,9 +710,7 @@ chmod 0755 "$INSTALL_DIR/scripts/reverse-proxy-manager-privileged"
 chmod 0755 "$INSTALL_DIR/scripts/reverse-proxy-managerctl"
 chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/data"
 find "$INSTALL_DIR/data" -type d -exec chmod 0750 {} +
-if [[ -f "$INSTALL_DIR/data/reverse_proxy_manager.db" ]]; then
-    chmod 0600 "$INSTALL_DIR/data/reverse_proxy_manager.db"
-fi
+find "$INSTALL_DIR/data" -maxdepth 1 -type f -name reverse_proxy_manager.db -exec chmod 0600 {} +
 for private in backups tls portal offsite; do
     if [[ -d "$INSTALL_DIR/data/$private" ]]; then
         find "$INSTALL_DIR/data/$private" -type f -exec chmod 0600 {} +
@@ -721,7 +760,7 @@ if ! service_answers; then
 fi
 
 FINISHED=true
-rm -f -- "$INSTALL_DIR/.installing"
+rm -f -- "$INSTALL_DIR/.installing" "$UPDATE_MARK"
 [[ "$MOVING" == false ]] || remove_old_name
 if [[ -n "$SERVER_ARG" && "$SERVER_ARG" != haproxy ]]; then
     /usr/local/sbin/reverse-proxy-managerctl server use "$SERVER_ARG" ||

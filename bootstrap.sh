@@ -75,10 +75,16 @@ fi
 
 if [[ -z "$REF" ]]; then
     # github.com redirects to the newest release; the API would limit anonymous requests.
-    LATEST="$(curl "${CURL_ARGS[@]}" --head --output /dev/null --write-out '%{url_effective}' \
+    LATEST="$(curl "${CURL_ARGS[@]}" --head --output /dev/null --write-out '%{http_code} %{url_effective}' \
         "https://github.com/$REPOSITORY/releases/latest" || true)"
-    REF=main
-    [[ "$LATEST" != */releases/tag/* ]] || REF="${LATEST##*/}"
+    case "$LATEST" in
+        "200 "*/releases/tag/*) REF="${LATEST##*/}" ;;
+        "200 "*|"404 "*) REF=main ;;  # no release yet, or a private repository
+        *)
+            echo "ERROR: cannot find out the latest release; try again later or name one with RPM_REF" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 URL="https://codeload.github.com/$REPOSITORY/tar.gz/$REF"

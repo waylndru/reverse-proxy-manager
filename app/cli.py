@@ -7,6 +7,11 @@ from . import auth, models
 from .database import SessionLocal, init_db
 
 
+def _visible(text: str) -> str:
+    """Strangers choose some of the recorded names; they must not control the terminal."""
+    return "".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in text)
+
+
 def _new_password() -> str:
     while True:
         first = getpass.getpass("New password: ")
@@ -164,7 +169,7 @@ def list_user_sessions(args) -> int:
         for row in rows:
             print(
                 f"{row.id}\t{row.ip_address or '-'}\t"
-                f"last seen {row.last_seen_at} UTC\t{row.user_agent or '-'}"
+                f"last seen {row.last_seen_at} UTC\t{_visible(row.user_agent or '-')}"
             )
         return 0
 
@@ -257,18 +262,18 @@ def list_audit_events(args) -> int:
             if args.verbose:
                 record["user_agent"] = row.user_agent or None
             if args.json:
-                print(json.dumps(record, ensure_ascii=False, sort_keys=True))
+                print(_visible(json.dumps(record, ensure_ascii=False, sort_keys=True)))
                 continue
             print(
                 f"{record['created_at']}\t{record['event']}\t"
-                f"user={record['username'] or '-'}\t"
+                f"user={_visible(record['username'] or '-')}\t"
                 f"ip={record['ip_address'] or '-'}\t"
-                f"details={json.dumps(details, ensure_ascii=False, sort_keys=True)}"
+                f"details={_visible(json.dumps(details, ensure_ascii=False, sort_keys=True))}"
             )
             if args.verbose:
                 print(
                     "  user_agent="
-                    + json.dumps(record["user_agent"], ensure_ascii=False)
+                    + _visible(json.dumps(record["user_agent"], ensure_ascii=False))
                 )
         return 0
 
@@ -309,6 +314,11 @@ def server_use(args) -> int:
                 problem = f"Sites stopped answering, the previous server is back: {', '.join(result['broken'])}"
         except ValueError as exc:
             problem = str(exc)
+        except BaseException:  # the former server is back, or comes back by itself
+            db.rollback()
+            row.value = before
+            db.commit()
+            raise
         if problem:
             row.value = before
             db.commit()

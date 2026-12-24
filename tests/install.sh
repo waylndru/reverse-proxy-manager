@@ -195,6 +195,38 @@ tail -n 2 "$WORK/log"
 [[ "$(systemctl show -p MainPID --value reverse-proxy-manager)" == "$running" ]]
 healthy https
 
+step "An update that is killed half-way is undone before the next one"
+rm -r "$WORK/broken"
+cp -r "$SOURCE" "$WORK/broken"
+sed -i 's/^app = FastAPI(.*/raise RuntimeError("broken on purpose")/' "$WORK/broken/app/main.py"
+sed -i 's/{1\.\.30}/{1..8}/' "$WORK/broken/install.sh"
+bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1 &
+until grep -q 'broken on purpose' $APP/app/main.py; do sleep 0.05; done
+kill -9 $!
+wait $! || true
+sleep 1
+if bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1; then false; fi
+grep -q "last update was interrupted" "$WORK/log"
+grep -q "previous version is installed again" "$WORK/log"
+healthy https
+data_kept https
+[[ "$(version $APP)" == "$(version "$SOURCE")" && ! -e $APP/.updating ]]
+
+step "Neither a link of the service, nor the owner of a clone, nor the current directory gets rights"
+hooks=/etc/letsencrypt/renewal-hooks/deploy
+rm -rf $APP/data/tmp
+runuser -u reverse-proxy-manager -- ln -s $hooks $APP/data/tmp
+cp -r "$SOURCE" "$WORK/clone"
+chown -R 1000:1000 "$WORK/clone"
+chmod 0700 "$WORK/clone"
+mkdir "$WORK/elsewhere"
+echo 'raise SystemExit("imported from the current directory")' | tee "$WORK/elsewhere/sqlite3.py" > "$WORK/elsewhere/venv.py"
+(cd "$WORK/elsewhere" && bash "$WORK/clone/install.sh" --non-interactive --yes > /dev/null)
+[[ "$(stat -c '%U %a' $hooks)" == "root 755" && "$(stat -c '%U:%G %a' $APP)" == "root:root 755" ]]
+[[ "$(stat -c %U $APP/install.sh)" == root ]]
+rm $APP/data/tmp
+healthy https
+
 step "Switch to plain HTTP, then keep it"
 bash "$SOURCE/install.sh" --non-interactive --yes --no-tls > /dev/null
 healthy http
@@ -206,6 +238,25 @@ step "A listen address of its own is not mistaken for a failure"
 echo 'RPM_HOST=127.0.0.2' >> /etc/default/reverse-proxy-manager
 bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
 curl -fsS http://127.0.0.2:8888/healthz
+sysctl -qw net.ipv6.conf.lo.disable_ipv6=0 || true
+if ip -6 address show dev lo | grep -q '::1/128'; then
+    sed -i 's/^RPM_HOST=.*/RPM_HOST=::/' /etc/default/reverse-proxy-manager
+    bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
+    curl -fsS 'http://[::1]:8888/healthz'
+fi
+
+step "A first installation that was cut off is repeated with the same command"
+systemctl disable -q --now reverse-proxy-manager
+rm -rf "$APP" /etc/default/reverse-proxy-manager /etc/systemd/system/reverse-proxy-manager.service
+systemctl daemon-reload
+bash "$SOURCE/install.sh" --non-interactive --yes --server haproxy > "$WORK/log" 2>&1 &
+until [[ -e $APP/app/main.py ]]; do sleep 0.05; done
+kill -9 $!
+wait $! || true
+sleep 1
+bash "$SOURCE/install.sh" --non-interactive --yes --server haproxy > /dev/null
+healthy https
+[[ ! -e $APP/.installing ]]
 
 step "A new installation of this version, answering its questions"
 systemctl disable -q --now reverse-proxy-manager
@@ -222,8 +273,10 @@ reverse-proxy-managerctl server status
 
 step "The three servers answer the same way"
 systemctl stop reverse-proxy-manager haproxy
+# Without this package the answers over HTTP/3 are not compared.
+$APP/venv/bin/pip install -q --disable-pip-version-check aioquic==1.10.0
 # A network and data of its own; nothing of the machine is touched.
-timeout 200 unshare --net --mount bash -c "
+timeout 300 unshare --net --mount bash -c "
     mount -t tmpfs tmpfs $APP/data
     RPM_DISPOSABLE=yes RPM_DISABLE_COLLECTORS=1 $APP/venv/bin/python -B $SOURCE/tests/engines.py"
 systemctl start haproxy reverse-proxy-manager

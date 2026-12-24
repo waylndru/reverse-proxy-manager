@@ -114,8 +114,8 @@ password stays the same.
 sudo reverse-proxy-managerctl copy restore FILE
 ```
 
-Asks for the passphrase, stops the manager, replaces its data with the copy and
-starts it again. The web server keeps running with its current configuration
+Stops the manager, asks for the passphrase, replaces the data with the copy and
+starts the manager again, also when the terminal is closed meanwhile. The web server keeps running with its current configuration
 until you sign in and apply the restored one. A wrong passphrase or a damaged
 file changes nothing. See
 [copies on another machine](STORAGE.md#copies-on-another-machine).
