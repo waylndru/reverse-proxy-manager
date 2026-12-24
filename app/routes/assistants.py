@@ -24,9 +24,8 @@ def _key_out(key: models.AccessKey) -> dict:
 def assistants_state(db: Session = Depends(get_db)):
     host = mcp.public_host(db)
     entries = db.query(models.Frontend).filter_by(mode="http", enabled=True, ssl_enabled=True, bind_port=443).all()
-    anywhere = db.get(models.AppSetting, mcp.ANYWHERE)
     return {
-        "host": host, "anywhere": bool(anywhere and anywhere.value == "true"),
+        "host": host, "anywhere": mcp.allows(db, mcp.ANYWHERE), "may_keep": mcp.allows(db, mcp.MAY_KEEP),
         "entry": bool(entries),
         "covered": bool(host) and any(trace.covering_certificate(entry, host) for entry in entries),
         "keys": [_key_out(key) for key in db.query(models.AccessKey).order_by(models.AccessKey.id)],
@@ -53,6 +52,14 @@ def update_assistants(body: schemas.AssistantSettings, db: Session = Depends(get
     else:
         db.add(models.GlobalConfig(key="mcp_host", value=body.host))
     db.merge(models.AppSetting(key=mcp.ANYWHERE, value=str(body.anywhere).lower()))
+    db.commit()
+    return assistants_state(db)
+
+
+@router.put("/api/assistants/keep")
+def let_assistants_keep(body: schemas.AssistantsMayKeep, db: Session = Depends(get_db)):
+    """Whether an assistant may end the trial of a configuration in place of the owner."""
+    db.merge(models.AppSetting(key=mcp.MAY_KEEP, value=str(body.allowed).lower()))
     db.commit()
     return assistants_state(db)
 

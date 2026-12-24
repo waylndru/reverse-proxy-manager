@@ -42,7 +42,10 @@ well.
 Changes applied by an assistant are always on trial. All sites are checked before
 and after, and the previous configuration returns unless you press **Keep it** in
 the manager or in Telegram within the given time (10 minutes by default). An
-assistant cannot press it. Blocking clients and pausing servers work at once.
+assistant cannot press it, unless you switch on **May keep changes without you**
+next to the keys: useful when you can only reach the assistant, but then nothing
+returns by itself after a mistake that the check of the sites does not see.
+Blocking clients and pausing servers work at once.
 
 ## Safety
 

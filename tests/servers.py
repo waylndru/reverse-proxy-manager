@@ -304,6 +304,7 @@ def assistants(name: str) -> None:
     result = ask_assistant("apply_changes", public, host, version=review["version"], minutes=2)
     assert isinstance(result, dict) and result["applied"] and result["owner_must_confirm_within_minutes"] == 2, result
     assert page(host=new)[0] == 200, f"{name}: the site of the assistant does not open"
+    assert not result["you_may_keep_it"] and "owner" in ask_assistant("keep_changes", public, host)
     assert ask_assistant("undo_changes", public, host) == {"undone": True}
     time.sleep(1)
     assert page(host=new)[0] != 200, f"{name}: the trial was not undone"
@@ -314,7 +315,13 @@ def assistants(name: str) -> None:
     for default in ("app", ""):
         made = ask_assistant("change_entry_point", public, host, entry="web", default_service=default)
         assert made["prepared"] and not made["problem"], made
-        assert call("POST", "/api/changes/apply", {})["ok"]
+        call("PUT", "/api/assistants/keep", {"allowed": True})
+        version = ask_assistant("review_changes", public, host)["version"]
+        assert ask_assistant("apply_changes", public, host, version=version)["you_may_keep_it"]
+        kept = ask_assistant("keep_changes", public, host)
+        assert isinstance(kept, dict) and kept["kept"], kept
+        call("PUT", "/api/assistants/keep", {"allowed": False})
+        assert call("GET", "/api/changes")["pending"] is None
         assert (page(host="unknown.example.com")[0] == 200) == bool(default), (name, default)
     print("   an assistant prepares, applies and undoes a change", flush=True)
 

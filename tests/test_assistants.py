@@ -300,6 +300,28 @@ class ToolTests(AssistantFixture):
             reviewed.return_value = {**review, "engine": {"from": "haproxy", "to": "nginx"}}
             self.assertIn("web server itself", self.use(token, "apply_changes", version="a" * 16))
 
+    def test_an_assistant_keeps_changes_only_if_the_owner_lets_it(self):
+        token = self.key("apply")
+        answers = {"wiki.example.com:443": {"status": 200}}
+        with patch.object(assistant.changes, "pending", return_value={"deadline": 1}) as pending, \
+                patch.object(assistant.changes, "confirm", return_value=True) as confirm, \
+                patch.object(assistant.sitecheck, "check_all", return_value=answers) as check:
+            self.assertIn("The owner has to press", self.use(token, "keep_changes"))
+            confirm.assert_not_called()
+            self.assertTrue(routes.let_assistants_keep(schemas.AssistantsMayKeep(allowed=True), self.db)["may_keep"])
+            self.assertIn("needs the level", self.use(self.key("draft"), "keep_changes"))
+            check.return_value = {"wiki.example.com:443": {"status": 0}}
+            self.assertIn("No site answers", self.use(token, "keep_changes"))
+            confirm.assert_not_called()
+            check.return_value = answers
+            self.assertEqual(self.use(token, "keep_changes"), {"kept": True, "sites_checked": 1, "sites_that_do_not_answer": []})
+            confirm.return_value = False
+            self.assertIn("time is over", self.use(token, "keep_changes"))
+            pending.return_value = None
+            self.assertIn("Nothing is on trial", self.use(token, "keep_changes"))
+            routes.let_assistants_keep(schemas.AssistantsMayKeep(allowed=False), self.db)
+            self.assertIn("The owner has to press", self.use(token, "keep_changes"))
+
     def test_the_manager_itself_cannot_be_published(self):
         token = self.key("apply")
         for target in ("https://127.0.0.1:8888", "http://localhost:8888", "0.0.0.0:8405", "http://127.1.2.3:8404", "http://[::ffff:127.0.0.1]:8888"):

@@ -12,7 +12,7 @@ const TOOLS = {
   traffic_summary: 'who comes and what for', list_events: 'what happened', list_certificates: 'certificates', list_blocked: 'blocked visitors', review_changes: 'changes that wait',
   probe_application: 'try an application in your network', publish_site: 'publish a web site', publish_port: 'open a port', publish_remote_desktop: 'add a remote desktop', add_address: 'add an address',
   remove_address: 'remove an address', change_service: 'change a service', delete_service: 'delete a service', change_entry_point: 'change an entry point', discard_changes: 'discard what is prepared',
-  apply_changes: 'apply on trial', undo_changes: 'undo the trial', block_client: 'block a visitor', unblock_client: 'let a visitor in', set_server: 'pause a server',
+  apply_changes: 'apply on trial', keep_changes: 'keep the changes, if you allow it', undo_changes: 'undo the trial', block_client: 'block a visitor', unblock_client: 'let a visitor in', set_server: 'pause a server',
 };
 const quote = text => `"${text}"`;
 
@@ -58,12 +58,14 @@ export function Assistants() {
     const moved = form.host.trim() !== data.host;
     if (await attempt(() => api('/assistants', 'PUT', { ...form, host: form.host.trim() }), moved ? t('Saved. Apply the changes to put them to work.') : t('Saved'))) { reload(); await refresh(); }
   };
+  const letKeep = async allowed => { await attempt(() => api('/assistants/keep', 'PUT', { allowed }), t('Saved')); reload(); };
   const remove = async key => { if (await confirmAction({ title: t('Delete {name}?', { name: key.name }), text: t('The program that uses this key loses access at once.'), action: t('Delete') }) && await attempt(() => api(`/assistants/keys/${key.id}`, 'DELETE'), t('Deleted'))) reload(); };
   return html`${head}
     <div class="columns even"><section class="plate"><div class="plate-head"><h2>${t('Keys')}</h2><${Button} icon="plus" onClick=${() => setDialog(true)}>${t('New key')}<//></div>
         ${data.keys.length ? html`<ul class="rows">${data.keys.map(key => html`<li key=${key.id}><div><b>${key.name}</b><span>${names[key.level]}, ${key.expired ? t('expired') : key.expires_at ? t('until {date}', { date: dateOnly(key.expires_at) }) : t('until I delete it')}</span>
           <small>${key.last_used_at ? t('last used {date} from {place}', { date: dateTime(key.last_used_at), place: key.from_cloud ? t('the cloud of Claude') : key.last_ip }) : t('not used yet')}${key.last_client && `, ${key.last_client}`}</small><small class="mono">${key.hint}</small></div>
-          <button type="button" class="icon-button" aria-label=${t('Delete {name}?', { name: key.name })} onClick=${() => remove(key)}><${Icon} name="trash" /></button></li>`)}</ul>` : html`<p class="muted">${t('Make a key and give it to Claude: nobody gets in without one.')}</p>`}</section>
+          <button type="button" class="icon-button" aria-label=${t('Delete {name}?', { name: key.name })} onClick=${() => remove(key)}><${Icon} name="trash" /></button></li>`)}</ul>` : html`<p class="muted">${t('Make a key and give it to Claude: nobody gets in without one.')}</p>`}
+        ${data.keys.some(key => key.level === 'apply') && html`<${Switch} checked=${data.may_keep} onChange=${letKeep} label=${t('May keep changes without you')} hint=${t('Then a key that applies changes can also press Keep it. If the assistant is wrong, nothing returns by itself.')} />`}</section>
       <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await save(); }}><h2>${t('Public address')}</h2>
         <${Field} label=${t('Address for assistants')} hint=${t('Needed for Claude on the web and phone. Only the assistants’ door opens there, never this manager.')}><${Text} value=${form.host} onInput=${host => setForm({ ...form, host })} placeholder="mcp.example.com" /><//>
         <${Switch} checked=${form.anywhere} onChange=${anywhere => setForm({ ...form, anywhere })} label=${t('Let in from any network')} hint=${t('Otherwise only the cloud of Claude and your own network may knock. The key is always needed.')} />

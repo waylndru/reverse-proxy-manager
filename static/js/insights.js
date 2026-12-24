@@ -53,7 +53,7 @@ const EVENTS = {
 const DONE = {
   probe_application: 'Tried {target}', publish_site: 'Prepared the site {target}', publish_port: 'Prepared the port {target}', publish_remote_desktop: 'Prepared the remote desktop {target}',
   add_address: 'Prepared the address {target}', remove_address: 'Prepared the removal of {target}', change_service: 'Prepared changes of {target}', delete_service: 'Prepared the deletion of {target}', change_entry_point: 'Prepared changes of the entry point {target}', discard_changes: 'Discarded the prepared changes',
-  apply_changes: 'Applied the changes on trial', undo_changes: 'Undid the trial', block_client: 'Blocked {target}', unblock_client: 'Let {target} in', set_server: 'Switched a server of {target}',
+  apply_changes: 'Applied the changes on trial', keep_changes: 'Kept the new configuration', undo_changes: 'Undid the trial', block_client: 'Blocked {target}', unblock_client: 'Let {target} in', set_server: 'Switched a server of {target}',
 };
 const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };
 export function describeEvent(event) {
