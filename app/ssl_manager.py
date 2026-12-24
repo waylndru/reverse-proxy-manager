@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .certificate_sets import dns_name_matches
 from .privileged import PrivilegedOperationError, run_helper, run_helper_json
 
 
@@ -89,7 +90,6 @@ def _validate_cert_pair(cert_path: Path, key_path: Path) -> None:
 
 
 def generate_self_signed(domain: str, san_domains: str = "") -> dict:
-    cert_dir = _safe_cert_dir(domain)
     TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     san_list = [domain]
@@ -115,6 +115,7 @@ def generate_self_signed(domain: str, san_domains: str = "") -> dict:
             raise RuntimeError(f"OpenSSL error: {result.stderr.strip()}")
         _validate_cert_pair(temp_cert, temp_key)
 
+        cert_dir = _safe_cert_dir(domain)
         cert_path = cert_dir / "fullchain.pem"
         key_path = cert_dir / "privkey.pem"
         combined_path = cert_dir / "combined.pem"
@@ -137,7 +138,6 @@ def generate_self_signed(domain: str, san_domains: str = "") -> dict:
 def save_uploaded_cert(domain: str, cert_pem: str, key_pem: str) -> dict:
     # Both go into one file, where the key has to start on a line of its own.
     cert_pem, key_pem = cert_pem.rstrip() + "\n", key_pem.rstrip() + "\n"
-    cert_dir = _safe_cert_dir(domain)
     TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     with tempfile.TemporaryDirectory(prefix="uploaded-cert-", dir=TMP_DIR) as temp_dir:
@@ -149,7 +149,11 @@ def save_uploaded_cert(domain: str, cert_pem: str, key_pem: str) -> dict:
         os.chmod(temp_cert, 0o600)
         os.chmod(temp_key, 0o600)
         _validate_cert_pair(temp_cert, temp_key)
+        names = certificate_hosts(str(temp_cert))
+        if names and not any(dns_name_matches(name, domain) for name in names):
+            raise ValueError(f"The certificate is not valid for '{domain}', only for {', '.join(names[:10])}")
 
+        cert_dir = _safe_cert_dir(domain)
         cert_path = cert_dir / "fullchain.pem"
         key_path = cert_dir / "privkey.pem"
         combined_path = cert_dir / "combined.pem"
