@@ -237,6 +237,54 @@ class ToolTests(AssistantFixture):
         self.assertIn("Extra inputs", self.use(token, "change_service", service="wiki", extra_config="x"))
         self.assertIn("Known: wiki", self.use(token, "change_service", service="other", title="x"))
 
+    def test_an_entry_point_loses_its_default_service(self):
+        token = self.key("draft")
+        desk = models.Backend(name="desk", mode="tcp", servers=[models.Server(name="main", address="10.0.0.7", port=3389, check=False)])
+        dns = models.Backend(name="dns", mode="udp", servers=[models.Server(name="main", address="10.0.0.7", port=53)])
+        self.db.add_all([
+            models.Frontend(name="front-rdp", bind_port=3389, mode="tcp", rdp=True, default_backend=desk),
+            models.Frontend(name="front-dns", bind_port=53, mode="udp", default_backend=dns),
+        ])
+        self.db.commit()
+        seen = self.use(token, "list_services")
+        self.assertEqual({row["name"]: row["default_service"] for row in seen["entry_points"]}, {"front-443": None, "front-dns": "dns", "front-rdp": "desk"})
+        self.assertIn("change_entry_point", self.use(token, "remove_address", hostname="*:3389"))
+        with patch.object(assistant, "_review", return_value={"problem": None, "changes": []}):
+            for wrong in ({"default_service": "wiki"}, {"default_service": "nothing"}, {}):
+                self.assertIsInstance(self.use(token, "change_entry_point", entry="front-rdp", **wrong), str, wrong)
+            self.assertIn("enabled=false", self.use(token, "change_entry_point", entry="front-dns", default_service=""))
+            self.assertIn("Known: front-443", self.use(token, "change_entry_point", entry="x", enabled=False))
+            made = self.use(token, "change_entry_point", entry="Front-RDP", default_service="")
+            self.assertEqual((made["default_service_before"], made["default_service"], made["on"]), ("desk", None, True))
+            self.assertEqual(self.use(token, "change_entry_point", entry="front-rdp", default_service="desk", enabled=False)["on"], False)
+            self.assertEqual(self.use(token, "change_service", service="desk", check_servers=True)["changed"], ["check_servers"])
+        self.db.expire_all()
+        self.assertTrue(self.db.query(models.Server).filter_by(address="10.0.0.7", port=3389).one().check)
+        self.assertIn("needs the level", self.use(self.key("read"), "change_entry_point", entry="front-rdp", enabled=False))
+
+    def test_a_server_nobody_checks_is_not_called_working(self):
+        token = self.key()
+        for up, state in ((None, "not checked"), (True, "works"), (False, "down")):
+            live = {"proxies": {"wiki": {"servers": {"main": {"up": up}}}}}
+            with patch.object(assistant.metrics.collector, "snapshot", live), patch.object(assistant.site_watch, "sites", {}):
+                self.assertEqual(self.use(token, "list_services", service="wiki")["now"]["state"], state)
+
+    def test_only_what_was_reviewed_is_discarded(self):
+        token = self.key("draft")
+        review = {"dirty": True, "error": None, "pending": None, "items": []}
+        with patch.object(assistant.changes, "review", return_value=review) as reviewed, \
+                patch.object(assistant, "_fingerprint", return_value="a" * 16), \
+                patch.object(assistant.changes, "discard") as discard:
+            self.assertIn("not the ones you reviewed", self.use(token, "discard_changes", version="b" * 16))
+            reviewed.return_value = {**review, "pending": {"deadline": 1}}
+            self.assertIn("on trial", self.use(token, "discard_changes", version="a" * 16))
+            discard.assert_not_called()
+            reviewed.return_value = review
+            self.assertTrue(self.use(token, "discard_changes", version="a" * 16)["discarded"])
+            discard.assert_called_once()
+        with patch.object(assistant.restore, "generate_consistent", side_effect=ValueError("broken")):
+            self.assertEqual(len(assistant._fingerprint(self.db)), 16)
+
     def test_only_reviewed_changes_are_applied_and_always_on_trial(self):
         token = self.key("apply")
         review = {"dirty": True, "error": None, "pending": None, "items": []}

@@ -16,7 +16,7 @@ Installer options may be appended after "bash -s --", for example:
   curl -fsSL URL/bootstrap.sh | sudo bash -s -- --non-interactive --yes --port 8888
 
 A certain version instead of the latest release:
-  curl -fsSL URL/bootstrap.sh | sudo RPM_REF=v4.1.1 bash
+  curl -fsSL URL/bootstrap.sh | sudo RPM_REF=v4.2.0 bash
 
 Environment:
   RPM_REPO   GitHub owner/repository (default: waylndru/reverse-proxy-manager)

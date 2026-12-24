@@ -307,8 +307,15 @@ def assistants(name: str) -> None:
     assert ask_assistant("undo_changes", public, host) == {"undone": True}
     time.sleep(1)
     assert page(host=new)[0] != 200, f"{name}: the trial was not undone"
-    call("POST", "/api/changes/discard", {})
+    version = ask_assistant("review_changes", public, host)["version"]
+    assert ask_assistant("discard_changes", public, host, version=version) == {"discarded": True, "changes_waiting": False}
     assert not call("GET", "/api/changes")["dirty"]
+    # Unknown names go to a default service only as long as there is one.
+    for default in ("app", ""):
+        made = ask_assistant("change_entry_point", public, host, entry="web", default_service=default)
+        assert made["prepared"] and not made["problem"], made
+        assert call("POST", "/api/changes/apply", {})["ok"]
+        assert (page(host="unknown.example.com")[0] == 200) == bool(default), (name, default)
     print("   an assistant prepares, applies and undoes a change", flush=True)
 
 
