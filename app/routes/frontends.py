@@ -7,6 +7,7 @@ from .. import certificate_sets, models, schemas
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..safety import bind_addresses_overlap, protocols
+from ..topology import statistics_port
 from .common import _frontend_passthrough_blockers
 from .common import _next_clone_name
 
@@ -56,6 +57,11 @@ def _raise_bind_conflict(
                     "bind_port": conflict.bind_port,
                 },
             },
+        )
+    if "tcp" in wanted and bind_port == statistics_port(db):
+        raise HTTPException(
+            409, f"Port {bind_port} belongs to the statistics page of HAProxy; "
+                 "choose another one or change the page in the settings",
         )
 
 
@@ -135,6 +141,28 @@ def _validate_frontend_references(db: Session, data: schemas.FrontendCreate) -> 
             raise HTTPException(400, f"Backend '{rule.backend_id}' not found")
 
 
+def _check_rules(data: schemas.FrontendCreate, known: set[tuple] = frozenset()) -> None:
+    for rule in data.routing_rules:
+        if (rule.rule_type, rule.match_value) in known:
+            continue
+        try:
+            rule.refuse_hopeless()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+def _refuse_to_lose_passthrough(db: Session, frontend: models.Frontend, data: schemas.FrontendCreate) -> None:
+    """Names that are passed through encrypted only work where TLS arrives."""
+    if data.mode == "http" and data.ssl_enabled:
+        return
+    names = [route.name for route in db.query(models.PassthroughRoute).filter_by(frontend_id=frontend.id, enabled=True)]
+    if names:
+        raise HTTPException(
+            409, f"'{frontend.name}' passes encrypted sites through: {', '.join(names)}. "
+                 "Delete them or switch them off first, or leave HTTPS on",
+        )
+
+
 def _refuse_name_of_service(db: Session, name: str) -> None:
     """HAProxy 3.3 no longer accepts an entry and a service with the same name."""
     if db.query(models.Backend).filter_by(name=name).first():
@@ -176,6 +204,7 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
             _raise_bind_conflict(db, data.bind_address, data.bind_port, wanted=protocols(data))
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
+        _check_rules(data)
 
         fe = models.Frontend(
             name=data.name, bind_address=data.bind_address, bind_port=data.bind_port,
@@ -221,8 +250,10 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
             _raise_bind_conflict(
                 db, data.bind_address, data.bind_port, exclude_id=frontend_id, wanted=protocols(data)
             )
+        _refuse_to_lose_passthrough(db, fe, data)
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
+        _check_rules(data, {(rule.rule_type, rule.match_value) for rule in fe.routing_rules})
 
         for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
                     "ssl_crt_list", "ssl_strict_sni", "http_to_https", "http3", "rdp",
@@ -235,10 +266,21 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
         )
         _replace_frontend_certificate_links(fe, data)
 
-        db.query(models.RoutingRule).filter(models.RoutingRule.frontend_id == frontend_id).delete()
+        # Rules keep their numbers: the inner ports of an RDP entry are made of them, and
+        # an entry saved without a change must not count as changed.
+        left = list(fe.routing_rules)
         for rule_data in data.routing_rules:
-            rule = models.RoutingRule(frontend_id=fe.id, **rule_data.model_dump())
-            db.add(rule)
+            rule = next((
+                item for item in left if (item.rule_type, item.match_value, item.match_host)
+                == (rule_data.rule_type, rule_data.match_value, rule_data.match_host)
+            ), None)
+            if rule is None:
+                db.add(models.RoutingRule(frontend_id=fe.id, **rule_data.model_dump()))
+            else:
+                left.remove(rule)
+                rule.backend_id, rule.priority = rule_data.backend_id, rule_data.priority
+        for rule in left:
+            db.delete(rule)
 
         db.commit()
         db.refresh(fe)

@@ -243,6 +243,7 @@ def upload_certificate(data: schemas.CertUpload, db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     cert = models.Certificate(
         domain=data.domain, cert_type="upload",
+        san_domains=",".join(name for name in ssl_manager.certificate_hosts(result["cert_path"]) if name != data.domain),
         cert_path=result["cert_path"], key_path=result["key_path"],
         combined_path=result["combined_path"], expires_at=result["expires_at"],
     )

@@ -190,6 +190,8 @@ def _extras(plan: Plan, item, engine: str, *, tls: bool, mode: str, acls: dict |
         plan.note("ignored", "directive", item.name, line)
     for line in extras.blocking:
         plan.note("blocking", "directive", item.name, line)
+    if mode != "http" and isinstance(item, models.Backend) and extras.answers:
+        plan.note("blocking", "directive", item.name, "tcp-request … reject")
     if mode == "http":
         later = [answer for answer in extras.answers if answer.when != ALWAYS]
         if isinstance(item, models.Backend) and later:

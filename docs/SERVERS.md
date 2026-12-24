@@ -89,7 +89,9 @@ journalctl -u reverse-proxy-caddy -n 50
 | Draining and stopping one server | without a reload | with a reload | with a reload |
 | Checking passes of the sign-in page and passwords | its own | by the manager | by the manager |
 | Health checks | its own | by the manager | by the manager |
-| Keeping a visitor on one server | cookie | address | address |
+| Keeping a visitor on one server | cookie | address | cookie, address for TCP |
+| Different weights together with another way of sharing | both count | both count | only the weights count |
+| Rules such as `*.example.com` | any depth | any depth | up to several levels |
 | Requests, figures, history | yes | from the access log | from the access log |
 | Built-in statistics page | yes | no | no |
 

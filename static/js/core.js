@@ -97,7 +97,10 @@ function readableError(detail, status) {
       return `${field ? `${field}: ` : ''}${(item.msg || '').replace(/^Value error, /, '')}`;
     }).join('; ');
   }
-  return detail?.message || t('The server answered with error {status}', { status });
+  // What stands in the way is named together with the reason.
+  const blockers = (detail?.blockers || []).flatMap(item => (item.passthrough_routes || [item]).map(row => row.name));
+  if (detail?.message) return `${detail.message}${blockers.length ? `: ${[...new Set(blockers)].join(', ')}` : ''}`;
+  return t('The server answered with error {status}', { status });
 }
 export async function api(path, method = 'GET', body) {
   const options = { method, headers: {} };
@@ -175,7 +178,11 @@ export function connect(requests = streamRequests) {
   stream?.close();
   streamRequests = requests;
   stream = new EventSource(`/api/live/stream?requests=${requests}`);
-  stream.onopen = () => update({ connected: true });
+  stream.onopen = () => {
+    update({ connected: true });
+    // The stream only brings what happens from now on, so fetch what a gap has swallowed.
+    api('/events?limit=60').then(events => update({ events })).catch(() => {});
+  };
   stream.onerror = () => update({ connected: false });
   stream.addEventListener('history', event => update({ series: JSON.parse(event.data) }));
   stream.addEventListener('live', event => {

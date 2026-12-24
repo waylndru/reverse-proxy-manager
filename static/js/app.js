@@ -150,7 +150,7 @@ function Shell() {
     if (stop) nav.scrollLeft = stop.offsetLeft - nav.clientWidth / 2 + stop.offsetWidth / 2;
   }, [route.page, store.user]);
 
-  if (!store.ready) return html`<main class="login"></main>`;
+  if (!store.ready) return html`<main class="login">${store.failed && html`<p role="alert">${store.failed}</p>`}</main>`;
   if (!store.user) return html`<${Login} /><${Toasts} />`;
   const Page = PAGES.find(([id]) => id === route.page)[2];
   return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>Reverse Proxy Manager</span></a>
@@ -172,12 +172,18 @@ async function start() {
 }
 async function boot() {
   render(html`<${Shell} />`, document.getElementById('app'));
-  const { configured } = await api('/auth/state').catch(() => ({ configured: true }));
-  const signedIn = document.cookie.includes('rpm_csrf=');
-  const user = signedIn ? await api('/auth/me').catch(() => null) : null;
-  update({ configured, user });
-  if (user) await start();
-  update({ ready: true });
+  try {
+    const { configured } = await api('/auth/state');
+    const signedIn = document.cookie.includes('rpm_csrf=');
+    // Only 401 means signed out. After anything else, such as a restart, the session is still good.
+    const user = signedIn ? await api('/auth/me').catch(error => { if (error.status === 401) return null; throw error; }) : null;
+    update({ configured, user });
+    if (user) await start();
+    update({ ready: true, failed: null });
+  } catch (error) {
+    update({ failed: error.message });
+    setTimeout(boot, 3000);
+  }
 }
 // Coming back to a sleeping tab: refresh what may have changed meanwhile.
 document.addEventListener('visibilitychange', () => {

@@ -322,9 +322,16 @@ def _directive(words: list[str], result: Extras, acls: dict, tls: bool, mode: st
         return
     if keyword in IGNORED:
         raise LookupError
-    if keyword == "tcp-request" and (
-        rest[:1] == ["inspect-delay"] or rest[:2] == ["content", "accept"]
-    ):
+    if keyword == "tcp-request" and rest[:1] == ["inspect-delay"]:
+        return
+    if keyword == "tcp-request" and rest[:2] == ["content", "accept"]:
+        # Waiting for the first packet means nothing elsewhere, but letting an address in
+        # past the rules below does.
+        names = {word.lstrip("!") for word in rest}
+        if "src" in names or any(
+            test.kind == "source" for name in names for alternative in acls.get(name) or () for test in alternative
+        ):
+            raise Unsupported("accept by address")
         return
     if keyword not in {"http-request", "http-response", "tcp-request"} or not rest:
         raise Unsupported(keyword)

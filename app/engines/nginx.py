@@ -10,6 +10,7 @@ import re
 
 from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names, dns_name_matches
+from ..safety import names_match
 from ..topology import RDP_TIMEOUT, alt_svc, internal_tls_port, target
 from .extras import ALWAYS, Answer, Condition, HeaderChange, milliseconds
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
@@ -300,6 +301,8 @@ class Writer:
         return [
             f"location = {AUTH_PATH}-{service.backend.id} {{",
             "    internal;",
+            # The question shares its variables with the request, which is logged with them.
+            f"    set $rpm_be {quote(service.name)};",
             f"    proxy_pass http://{host}:{port}/check;",
             "    proxy_pass_request_body off;",
             f"    proxy_set_header Host {protection.CHECK_HOST};",
@@ -334,7 +337,7 @@ class Writer:
         used: list[Service] = []
         catch_all: Service | None = site.default
         for route in site.routes:
-            if route.host and route.host != host:
+            if route.host and not names_match(route.host, host):
                 continue
             if not route.path:
                 catch_all = route.service
@@ -372,8 +375,9 @@ class Writer:
         lines = [f"listen {listen};"]
         if site.http3:
             # One socket per worker keeps the packets of a connection together.
-            first = " reuseport default_server" if listen.endswith(" default_server") else ""
-            lines += [f"listen {self._stream_address(frontend)} quic{first};", self._alt_svc(site)]
+            first = " default_server" in listen
+            address = self._stream_address(frontend) if first else self._address(frontend)
+            lines += [f"listen {address} quic{' reuseport default_server' if first else ''};", self._alt_svc(site)]
         lines += [f"server_name {' '.join(names) or '_'};"]
         if site.tls:
             if certificate is None:
@@ -389,7 +393,8 @@ class Writer:
             f"set $rpm_fe {quote(frontend.name)};", 'set $rpm_be "";',
             "if ($rpm_blocked) {", "    return 444;", "}",
         ]
-        answers = [for_host(answer, host) for answer in site.answers] if host else site.answers
+        known = host and not host.startswith("*.")
+        answers = [for_host(answer, host) for answer in site.answers] if known else site.answers
         answers = [answer for answer in answers if answer]
         for answer in answers:
             lines += self.answer(answer)
@@ -406,8 +411,7 @@ class Writer:
         if site.passthrough:
             listen = f"127.0.0.1:{internal_tls_port(frontend.id)}"
         else:
-            address = "" if frontend.bind_address in {"*", "0.0.0.0", ""} else frontend.bind_address.strip("[]")
-            listen = target(address, frontend.bind_port) if address else str(frontend.bind_port)
+            listen = self._address(frontend)
         options = ""
         if site.tls:
             options += " ssl http2"
@@ -418,7 +422,8 @@ class Writer:
         ))
         strict = site.tls and frontend.ssl_strict_sni
         lines = self._server(
-            site, f"{listen}{options} default_server", [], None if strict else site.default_certificate
+            site, f"{listen}{options} default_server{'' if site.passthrough else self._both_families(frontend)}", [],
+            None if strict else site.default_certificate,
         )
         for host in hosts:
             certificate = next((
@@ -431,6 +436,10 @@ class Writer:
         for certificate in site.certificates:
             names = [name for name in certificate_names(certificate) if name not in taken]
             taken.update(names)
+            for name in [name for name in names if any(names_match(host, name) for host in hosts)]:
+                # A rule for "*.example.com" is meant for this name as well.
+                names.remove(name)
+                lines += self._server(site, listen + options, [name], certificate, name)
             if names and (strict or certificate is not site.default_certificate):
                 lines += self._server(site, listen + options, names, certificate)
         return lines
@@ -463,10 +472,18 @@ class Writer:
         ]
 
     @staticmethod
-    def _stream_address(frontend) -> str:
+    def _address(frontend) -> str:
         if frontend.bind_address in {"*", "0.0.0.0", ""}:
             return str(frontend.bind_port)
         return target(frontend.bind_address.strip("[]"), frontend.bind_port)
+
+    @staticmethod
+    def _both_families(frontend) -> str:
+        """HAProxy and Caddy take "::" for IPv4 as well. nginx wants this said, once per address."""
+        return " ipv6only=off" if frontend.bind_address.strip("[]") == "::" else ""
+
+    def _stream_address(self, frontend) -> str:
+        return self._address(frontend) + self._both_families(frontend)
 
     def _stream_timeouts(self, service: Service | None) -> list[str]:
         return [
@@ -484,17 +501,20 @@ class Writer:
 
     @staticmethod
     def _refusals(stream: Stream) -> list[str]:
-        lines: list[str] = []
+        """The first match wins in nginx, so refused addresses stand before a list of allowed ones."""
+        refused: list[str] = []
+        allowed: list[str] = []
         for answer in stream.extras.answers:
             for alternative in answer.when:
                 networks = [value for test in alternative for value in test.values]
-                if any(test.negate for test in alternative) or len(alternative) != 1:
-                    if answer.when != ALWAYS and all(test.negate for test in alternative) and len(answer.when) == 1:
-                        lines += [*(f"    allow {value};" for value in networks), "    deny all;"]
-                        continue
+                if len(alternative) == 1 and not alternative[0].negate:
+                    refused += [f"    deny {value};" for value in networks]
+                elif alternative and all(test.negate for test in alternative) and len(answer.when) == 1 and not allowed:
+                    allowed = [*(f"    allow {value};" for value in networks), "    deny all;"]
+                else:
                     raise ValueError(f"'{stream.frontend.name}': this tcp-request rule cannot be carried over to nginx")
-                lines += [f"    deny {value};" for value in networks]
-        return lines
+        # Lists of its own replace the common one, so the blocked clients are needed here too.
+        return [f"    {BLOCKED_STREAM}", *refused, *allowed] if refused or allowed else []
 
     def computers(self, stream: Stream) -> list[str]:
         """An RDP entry: to the dispatcher, which finds out the name, and back from it."""
@@ -563,7 +583,7 @@ class Writer:
         return [
             *stream_log(frontend, service.name), "server {",
             f"    listen {self._stream_address(frontend)} udp reuseport;",
-            *(f"    allow {network};" for network in networks), *(["    deny all;"] if networks else []),
+            *([f"    {BLOCKED_STREAM}", *(f"    allow {network};" for network in networks), "    deny all;"] if networks else []),
             f"    access_log {LOG_TARGET} rpm_{frontend.id};", f"    proxy_pass {service.name};",
             f"    proxy_timeout {service.backend.udp_timeout}s;",
             *(f"    {line}" for text in (service.native, stream.native) for line in text.splitlines()), "}", "",
@@ -633,7 +653,7 @@ def generate(plan: Plan) -> str:
         "ssl_protocols TLSv1.2 TLSv1.3;",
         "ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
         "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;",
-        "ssl_session_cache shared:rpm:5m;", "ssl_session_timeout 1h;", "limit_req_status 429;",
+        "ssl_session_cache shared:rpm_tls_sessions:5m;", "ssl_session_timeout 1h;", "limit_req_status 429;",
         "",
         "geo $rpm_dollar {", '    default "$";', "}",
         "geo $rpm_blocked {", "    default 0;", f"    {BLOCKED_HTTP}", "}",

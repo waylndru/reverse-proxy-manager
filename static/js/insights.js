@@ -46,7 +46,7 @@ const EVENTS = {
   site_down: '{subject} does not open', site_up: '{subject} opens again',
   client_blocked: '{subject} is blocked: {why}', client_unblocked: '{subject} may come in again',
   copy_stored: 'A copy was sent to the other machine, {volume}', copy_failed: 'The copy was not sent: {error}',
-  certificate_expiring: 'Certificate {subject} expires soon',
+  certificate_expiring: 'Certificate {subject} expires soon', certificate_expired: 'Certificate {subject} has expired',
   server_updated: '{subject} updated: {before} → {after}', server_changed: '{subject} serves the sites instead of {before}', server_installed: '{subject} {after} installed',
   key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
 };

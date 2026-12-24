@@ -1,8 +1,8 @@
 import re
 import ipaddress
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from datetime import datetime
 
 
@@ -109,6 +109,10 @@ def _extra_config(value: str) -> str:
     return "\n".join(clean_lines)
 
 
+# Compared with what somebody types later, so a space at the end has to stay.
+Secret = Annotated[str, StringConstraints(strip_whitespace=False)]
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -145,7 +149,7 @@ class ServiceUser(StrictModel):
     """Password of a protected service; omitted to keep the stored one."""
 
     username: str
-    password: Optional[str] = Field(default=None, max_length=256)
+    password: Optional[Secret] = Field(default=None, max_length=256)
 
     @field_validator("username")
     @classmethod
@@ -252,6 +256,14 @@ class BackendCreate(ProtectionFields):
         return value
 
     @model_validator(mode="after")
+    def validate_server_names(self):
+        names = [server.name for server in self.servers]
+        for name in names:
+            if names.count(name) > 1:
+                raise ValueError(f"two servers are called '{name}'; every server needs a name of its own")
+        return self
+
+    @model_validator(mode="after")
     def validate_datagrams(self):
         if self.mode == "udp":
             # HAProxy never sees these packets, and there is no TLS over them to end.
@@ -332,6 +344,15 @@ class RoutingRuleCreate(StrictModel):
             raise ValueError("match_value must not contain whitespace")
         return value
 
+    def refuse_hopeless(self) -> None:
+        """Values that no request can ever have. Rules from older releases may contain them,
+        so this is asked for new rules only."""
+        if self.rule_type in {"path", "path_prefix"}:
+            if not self.match_value.startswith("/"):
+                raise ValueError(f"'{self.match_value}' is not a path: it has to begin with /")
+        elif not SERVER_NAME_RE.fullmatch(self.match_value.lower().removeprefix("*.")):
+            raise ValueError(f"'{self.match_value}' is not a host name such as app.example.com")
+
     @field_validator("match_host")
     @classmethod
     def validate_match_host(cls, value: str) -> str:
@@ -410,6 +431,9 @@ class FrontendCreate(StrictModel):
         if self.ssl_enabled:
             if self.ssl_crt_list:
                 has_named_set = self.ssl_certificate_set_id is not None
+                if has_named_set:
+                    # Answers list the members of the set; sending them back is no second choice.
+                    self.ssl_certificate_ids = []
                 has_inline_set = bool(self.ssl_certificate_ids)
                 if has_named_set == has_inline_set:
                     raise ValueError(
@@ -424,6 +448,10 @@ class FrontendCreate(StrictModel):
                         )
             elif not self.ssl_cert_id:
                 raise ValueError("SSL frontend requires a certificate")
+        if not self.ssl_enabled:
+            # Otherwise the certificate could never be deleted: it would count as used.
+            self.ssl_cert_id = None
+            self.ssl_crt_list = False
         if not self.ssl_crt_list:
             self.ssl_certificate_set_id = None
             self.ssl_certificate_ids = []
@@ -1063,7 +1091,7 @@ class AccessKeyCreate(StrictModel):
 class PortalUserCreate(StrictModel):
     username: str = Field(min_length=1, max_length=64)
     display_name: str = Field(default="", max_length=100)
-    password: str = Field(min_length=1, max_length=128)
+    password: Secret = Field(min_length=1, max_length=128)
 
     @field_validator("username")
     @classmethod
@@ -1076,7 +1104,7 @@ class PortalUserCreate(StrictModel):
 
 class PortalUserUpdate(StrictModel):
     display_name: str = Field(default="", max_length=100)
-    password: str = Field(default="", max_length=128)
+    password: Secret = Field(default="", max_length=128)
     is_active: bool = True
 
 
@@ -1109,15 +1137,15 @@ class DiscoveryRequest(StrictModel):
 
 
 class PassphraseRequest(StrictModel):
-    passphrase: str = Field(min_length=10, max_length=200)
+    passphrase: Secret = Field(min_length=10, max_length=200)
 
 
 class OffsiteSettings(StrictModel):
     kind: Literal["", "webdav", "sftp"] = ""
     url: str = Field(default="", max_length=1000)
     user: str = Field(default="", max_length=100)
-    password: Optional[str] = Field(default=None, max_length=300)
-    passphrase: str = Field(default="", max_length=200)
+    password: Optional[Secret] = Field(default=None, max_length=300)
+    passphrase: Secret = Field(default="", max_length=200)
     keep: int = Field(default=14, ge=1, le=365)
     hour: int = Field(default=3, ge=0, le=23)
 
@@ -1151,6 +1179,12 @@ class NotificationSettings(StrictModel):
         if value and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", value):
             raise ValueError("this does not look like a Telegram bot token")
         return value
+
+    @model_validator(mode="after")
+    def validate_chat(self):
+        if self.bot and self.telegram_chat and not re.fullmatch(r"-?\d+", self.telegram_chat):
+            raise ValueError("buttons and commands need the number of the chat, a name such as @channel only receives messages")
+        return self
 
     @field_validator("webhook")
     @classmethod

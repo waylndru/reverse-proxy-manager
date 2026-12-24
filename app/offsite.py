@@ -129,7 +129,7 @@ class WebDav:
         self.parts = urlsplit(settings["offsite_url"])
         if self.parts.scheme not in {"http", "https"} or not self.parts.hostname:
             raise ValueError("Enter the WebDAV folder as https://cloud.example.com/…")
-        self.folder = self.parts.path.rstrip("/") + "/"
+        self.folder = quote(self.parts.path, safe="/%").rstrip("/") + "/"
         login = f"{settings['offsite_user']}:{settings['offsite_password']}".encode()
         self.headers = {"Authorization": f"Basic {b64encode(login).decode()}", "User-Agent": "reverse-proxy-manager"}
 

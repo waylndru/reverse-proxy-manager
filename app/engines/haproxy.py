@@ -321,6 +321,9 @@ def generate_config(db: Session) -> str:
             # A TLS listener never receives plain HTTP, so only redirect elsewhere.
             if fe.http_to_https and not fe.ssl_enabled:
                 redirect = "    http-request redirect scheme https code 301"
+                if fe.bind_port != 80:
+                    # "scheme" would keep the port of this entry in the address.
+                    redirect = "    http-request redirect location https://%[hdr(host),host_only]%[pathq] code 301"
                 config_lines.append(f"{redirect} unless is_acme" if has_acme else redirect)
             if has_acme:
                 for route in acme_routes_by_frontend.get(fe.id, []):
@@ -352,7 +355,10 @@ def generate_config(db: Session) -> str:
             }[rule.rule_type]
             acl_name = _unique_acl_name(f"{prefix}_{backend.name}", acl_names)
             condition = acl_name
-            config_lines.append(f"    acl {acl_name} {fetch} -i {rule.match_value}")
+            value, how = rule.match_value, "-i"
+            if rule.rule_type in {"host", "sni"} and value.startswith("*."):
+                value, how = value[1:], "-m end -i"
+            config_lines.append(f"    acl {acl_name} {fetch} {how} {value}")
             if rule.match_host:
                 host_acl = _unique_acl_name(f"host_{backend.name}", acl_names)
                 config_lines.append(f"    acl {host_acl} {HOST_FETCH} -i {rule.match_host}")
@@ -519,7 +525,7 @@ def apply_config(config_text: str) -> tuple[bool, str]:
     if not valid:
         return False, f"Config validation failed: {msg}"
     try:
-        message = run_helper("apply", text_input=config_text, timeout=20)
+        message = run_helper("apply", text_input=config_text, timeout=60)
         return True, message or "Config applied successfully"
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
@@ -530,7 +536,7 @@ def apply_and_reload_config(config_text: str) -> tuple[bool, str]:
     if not valid:
         return False, f"Config validation failed: {msg}"
     try:
-        message = run_helper("apply-reload", text_input=config_text, timeout=30)
+        message = run_helper("apply-reload", text_input=config_text, timeout=120)
         return True, message or "Config applied and HAProxy reloaded"
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
@@ -539,7 +545,7 @@ def apply_and_reload_config(config_text: str) -> tuple[bool, str]:
 def check_policy(config_text: str) -> tuple[bool, str]:
     """Ask the privileged helper whether it would accept this configuration."""
     try:
-        return True, run_helper("check", text_input=config_text, timeout=20)
+        return True, run_helper("check", text_input=config_text, timeout=40)
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
 
@@ -561,7 +567,7 @@ def live_config_uses(path: str) -> bool:
 
 def control(action: str) -> tuple[bool, str]:
     try:
-        message = run_helper(action, timeout=20)
+        message = run_helper(action, timeout=60)
         return True, message or f"HAProxy {action} completed"
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)

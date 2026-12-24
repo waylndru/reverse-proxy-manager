@@ -96,7 +96,8 @@ def generate_self_signed(domain: str, san_domains: str = "") -> dict:
             "-out", str(temp_cert),
             "-days", "365",
             "-nodes",
-            "-subj", f"/CN={domain}",
+            # A common name ends at 64 characters; browsers only read the list of names.
+            "-subj", f"/CN={domain}" if len(domain) <= 64 else "/O=Reverse Proxy Manager",
             "-addext", f"subjectAltName={san_string}",
         )
         if result.returncode != 0:
@@ -173,6 +174,16 @@ def get_cert_expiry(cert_path: str) -> datetime | None:
     return None
 
 
+def certificate_hosts(cert_path: str) -> list[str]:
+    """Every host name written into the certificate itself."""
+    try:
+        result = _openssl("x509", "-noout", "-ext", "subjectAltName", "-in", cert_path)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = re.findall(r"DNS:([^\s,]+)", result.stdout) if result.returncode == 0 else []
+    return list(dict.fromkeys(name.lower() for name in names))
+
+
 def request_letsencrypt(
     domain: str,
     san_domains: str = "",
@@ -221,7 +232,7 @@ def request_letsencrypt(
 
 def renew_certificates() -> tuple[bool, str]:
     try:
-        message = run_helper("certbot-renew", timeout=360)
+        message = run_helper("certbot-renew", timeout=420)
         return True, message
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
@@ -281,7 +292,7 @@ def delete_letsencrypt_lineage(lineage_name: str) -> None:
         run_helper(
             "certbot-delete",
             json_input={"lineage_name": lineage_name},
-            timeout=60,
+            timeout=90,
         )
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(str(exc)) from exc

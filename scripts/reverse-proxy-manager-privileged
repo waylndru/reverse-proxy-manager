@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -117,6 +118,8 @@ NGINX_DENIED = {
 NGINX_FILES = re.compile(r"_(key_log|store|store_access|temp_path|cache_path|password_file|conf_command|file|path)$")
 MAX_CONFIG_BYTES = 2_000_000
 MAX_JSON_BYTES = 64_000
+MAX_TABLE_BYTES = 8_000_000  # 100,000 addresses
+LOCK_SECONDS = 10
 DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
 )
@@ -163,7 +166,20 @@ def as_app_user():
 def exclusive_lock():
     descriptor = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        # An installation may take minutes. Whoever waits longer than the manager does
+        # would change the configuration when nobody looks after it any more.
+        deadline = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise HelperError(
+                        "The web server is busy with another operation, for example an installation. "
+                        "Try again when it has finished."
+                    ) from None
+                time.sleep(0.1)
         yield
     finally:
         os.close(descriptor)
@@ -213,9 +229,9 @@ def bounded_stdin(limit: int) -> str:
     return data
 
 
-def read_json() -> dict:
+def read_json(limit: int = MAX_JSON_BYTES) -> dict:
     try:
-        value = json.loads(bounded_stdin(MAX_JSON_BYTES))
+        value = json.loads(bounded_stdin(limit))
     except json.JSONDecodeError as exc:
         raise HelperError(f"Invalid JSON input: {exc}") from exc
     if not isinstance(value, dict):
@@ -1301,7 +1317,7 @@ def set_server_state() -> None:
 
 def update_runtime_table() -> None:
     """Fill the tables of blocked clients and revoked passes without a reload."""
-    request = read_json()
+    request = read_json(MAX_TABLE_BYTES)
     table = request.get("table")
     pattern = RUNTIME_TABLES.get(table) if isinstance(table, str) else None
     if pattern is None:
@@ -1751,7 +1767,7 @@ def issue_certificate() -> None:
 def renew_certificates() -> None:
     install_deploy_hook()
     result = run(
-        [CERTBOT, "renew", "--non-interactive"],
+        [CERTBOT, "renew", "--non-interactive", "--no-random-sleep-on-renew"],
         timeout=360,
     )
     output = require_success(result, "Certbot renewal")

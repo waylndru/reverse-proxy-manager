@@ -132,8 +132,9 @@ def answer(db: Session, words: str, text: dict) -> tuple[str, dict | None]:
     if command == "keep":
         return text["kept" if changes.confirm() else "nothing"], None
     if command == "undo":
-        done, _message = changes.roll_back_pending("requested in Telegram")
-        return text["undone" if done else "nothing"], None
+        waiting = changes.pending() is not None
+        done, message = changes.roll_back_pending("requested in Telegram")
+        return text["undone"] if done else text["failed"].format(error=message) if waiting else text["nothing"], None
     return text["help"], None
 
 
@@ -179,11 +180,17 @@ class Bot:
         text = TEXT.get(settings.get("notify_language", "en"), TEXT["en"])
         words = query.get("data", "") if query else message.get("text", "")
         if query:
-            call(token, "answerCallbackQuery", {"callback_query_id": query["id"]})
             # A button works once, so an old message cannot repeat a decision.
-            call(token, "editMessageReplyMarkup", {
-                "chat_id": chat, "message_id": message.get("message_id"), "reply_markup": {"inline_keyboard": []},
-            })
+            for method, payload in (
+                ("answerCallbackQuery", {"callback_query_id": query["id"]}),
+                ("editMessageReplyMarkup", {
+                    "chat_id": chat, "message_id": message.get("message_id"), "reply_markup": {"inline_keyboard": []},
+                }),
+            ):
+                try:
+                    call(token, method, payload)
+                except (OSError, ValueError):
+                    pass  # only looks; the decision itself must not get lost
         if not words:
             return
         with SessionLocal() as db:

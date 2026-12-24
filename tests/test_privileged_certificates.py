@@ -96,7 +96,7 @@ class PrivilegedCertificateTests(unittest.TestCase):
             helper.renew_certificates()
         self.assertEqual(
             run.call_args.args[0],
-            [helper.CERTBOT, "renew", "--non-interactive"],
+            [helper.CERTBOT, "renew", "--non-interactive", "--no-random-sleep-on-renew"],
         )
 
     def test_sync_uses_lineage_name_once_even_for_wildcard_sans(self):

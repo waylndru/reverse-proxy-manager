@@ -18,7 +18,9 @@ RestartSec=3
 TimeoutStopSec=20
 UMask=0077
 
-# Hardening compatible with the narrowly scoped sudo helper.
+# Hardening compatible with the narrowly scoped sudo helper. MemoryDenyWriteExecute
+# is not: the helper checks configurations with HAProxy and nginx, whose regular
+# expressions are compiled to machine code.
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=full
@@ -31,12 +33,11 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictRealtime=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 ReadWritePaths=/opt/reverse-proxy-manager/data
 ReadWritePaths=/var/www/acme
-ReadWritePaths=/etc/haproxy
+ReadWritePaths=-/etc/haproxy
 ReadWritePaths=/etc/letsencrypt
 ReadWritePaths=/etc/reverse-proxy-manager
 

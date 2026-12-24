@@ -350,3 +350,9 @@ def revoke_sessions(
 
 def clear_login_throttles(db: Session) -> int:
     return db.query(models.LoginThrottle).delete()
+
+
+def still_valid() -> tuple:
+    """Conditions for sessions that would still be accepted."""
+    now = utcnow()
+    return (models.UserSession.expires_at > now, models.UserSession.last_seen_at > now - SESSION_IDLE_TIMEOUT)

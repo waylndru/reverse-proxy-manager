@@ -135,7 +135,8 @@ def targets(db: Session) -> list[dict]:
             continue
         names = [
             (rule.match_value, rule.backend.name, rule.backend_id)
-            for rule in frontend.routing_rules if rule.rule_type == "host"
+            for rule in frontend.routing_rules
+            if rule.rule_type == "host" and not rule.match_value.startswith("*.")
         ] + [
             (rule.match_host, rule.backend.name, rule.backend_id)
             for rule in frontend.routing_rules if rule.match_host
@@ -153,7 +154,7 @@ def targets(db: Session) -> list[dict]:
             found.setdefault((name.lower(), frontend.bind_port), {
                 "host": name.lower(), "port": frontend.bind_port,
                 "address": local_address(frontend.bind_address),
-                "tls": bool(frontend.ssl_enabled),
+                "tls": bool(frontend.ssl_enabled), "frontend_id": frontend.id,
                 "backend": backend, "backend_id": backend_id,
             })
     return list(found.values())

@@ -4,6 +4,7 @@ Only for a machine that is thrown away afterwards; started by tests/install.sh:
     python3 tests/servers.py USERNAME PASSWORD
 """
 
+import http.client
 import http.cookiejar
 import json
 import socket
@@ -246,6 +247,8 @@ def manage(name: str, server: str = "") -> None:
         time.sleep(1)
         assert ask_udp(), f"{name} does not use the server again"
     assistants(server or name)
+    visitors(server or name)
+    wildcard(server or name)
     working(server or name)
 
 
@@ -324,6 +327,55 @@ def assistants(name: str) -> None:
         assert call("GET", "/api/changes")["pending"] is None
         assert (page(host="unknown.example.com")[0] == 200) == bool(default), (name, default)
     print("   an assistant prepares, applies and undoes a change", flush=True)
+
+
+def visitors(name: str) -> None:
+    """The sign-in page: a closed site, a wrong password, the right one and leaving."""
+    site, portal, password = "closed.example.com", "login.example.com", "Visitor-test-1!"
+    if not any(item["name"] == "closed" for item in call("GET", "/api/backends")):
+        call("POST", "/api/portal/users", {"username": "anna", "display_name": "Anna", "password": password})
+        call("PUT", "/api/portal", {"host": portal})
+        entry = next(item for item in call("GET", "/api/frontends") if item["name"] == "secure")
+        call("POST", "/api/services/publish", {
+            "hostname": site, "target": "http://127.0.0.1:9000", "name": "closed", "frontend_id": entry["id"], "sso": True,
+        })
+        # The helper checks this inside the unit of the manager, where a hardening option once broke the pattern.
+        assert call("POST", "/api/changes/apply", {})["ok"]
+
+    def ask(host: str, path: str, cookie: str = "", form: str = "") -> tuple[int, str, str]:
+        connection = http.client.HTTPSConnection("127.0.0.1", 8443, context=context, timeout=10)
+        connection.request("POST" if form or path == "/logout" else "GET", path, form or None, {
+            "Host": host, "Accept": "text/html", "Cookie": cookie, "Origin": f"https://{portal}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        })
+        answer = connection.getresponse()
+        answer.read()
+        cookies = [value.partition(";")[0] for key, value in answer.getheaders() if key.lower() == "set-cookie"]
+        connection.close()
+        return answer.status, answer.getheader("Location") or "", next((item for item in cookies if item.startswith("rpm_pass=")), "")
+
+    status, location, _cookie = ask(site, "/hello")
+    assert status == 302 and location.startswith(f"https://{portal}/"), (name, status, location)
+    assert ask(portal, "/login", form="username=anna&password=wrong")[0] == 401, name
+    status, _location, cookie = ask(portal, "/login", form=f"username=anna&password={password}")
+    assert status == 303 and cookie, (name, status)
+    assert ask(site, "/hello", cookie)[0] == 200, f"{name} does not let a visitor in"
+    assert ask(portal, "/logout", cookie)[0] == 303, name
+    time.sleep(1)
+    assert ask(site, "/hello", cookie)[0] != 200, f"{name} lets a visitor in after leaving"
+    print("   visitors sign in and out", flush=True)
+
+
+def wildcard(name: str) -> None:
+    """A rule for every name under a domain, behind the rules for single names."""
+    entry = next(item for item in call("GET", "/api/frontends") if item["name"] == "web")
+    if not any(rule["match_value"] == "*.wild.example.com" for rule in entry["routing_rules"]):
+        service = next(item for item in call("GET", "/api/backends") if item["name"] == "app")
+        call("POST", "/api/routes", {
+            "frontend_id": entry["id"], "rule_type": "host", "match_value": "*.wild.example.com", "backend_id": service["id"],
+        })
+        assert call("POST", "/api/changes/apply", {})["ok"]
+    assert [page(host=f"{host}wild.example.com")[0] == 200 for host in ("a.", "a.b.", "")] == [True, True, False], name
 
 
 def sessions_stay() -> None:

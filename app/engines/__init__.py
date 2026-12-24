@@ -129,7 +129,7 @@ def _run(command: str, **options) -> tuple[bool, str]:
 def validate(name: str, config: str) -> tuple[bool, str]:
     if name == "haproxy":
         return haproxy.validate_config(config)
-    return _run("engine-check", json_input={"engine": name, "config": config}, timeout=40)
+    return _run("engine-check", json_input={"engine": name, "config": config}, timeout=60)
 
 
 def check_policy(name: str, config: str) -> tuple[bool, str]:
@@ -151,7 +151,7 @@ def apply(name: str, config: str, reload_service: bool, take_over: bool = False)
     active = config if name == "haproxy" else runtime.active_config(name, config, fresh=True)
     return _run("engine-apply", json_input={
         "engine": name, "config": config, "active": active, "reload": reload_service, "take_over": take_over,
-    }, timeout=90)
+    }, timeout=150)
 
 
 def conflicts(name: str, config: str) -> list[dict]:
@@ -173,7 +173,7 @@ def control(action: str) -> tuple[bool, str]:
     name = live()
     if name == "haproxy":
         return haproxy.control(action)
-    return _run("engine-control", json_input={"engine": name, "action": action}, timeout=40)
+    return _run("engine-control", json_input={"engine": name, "action": action}, timeout=70)
 
 
 def version(name: str) -> str:

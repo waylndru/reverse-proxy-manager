@@ -5,13 +5,14 @@ with an error. Each site is therefore opened through the web server once a minut
 the answers given to real visitors count as well.
 """
 
+import math
 import statistics
 import threading
 import time
 
 from sqlalchemy.orm import Session
 
-from . import journal, models, runtime, sitecheck
+from . import auth, journal, models, runtime, sitecheck, ssl_manager, topology, trace
 from .accesslog import access_log
 from .database import SessionLocal
 from .metrics import collector
@@ -19,6 +20,56 @@ from .metrics import collector
 INTERVAL = 60
 RETRY = 15
 FAILURES_BEFORE_EVENT = 2
+CERTIFICATE_INTERVAL = 3600
+EXPIRY_NOTICES = (1, 3, 7, 14, 21)  # Certbot renews a month ahead, so 21 days mean that it could not
+
+
+def check_certificates(db: Session) -> None:
+    """Tell about certificates in use that end soon, once per step."""
+    used = {
+        certificate.id for frontend in db.query(models.Frontend).filter_by(enabled=True)
+        for certificate in trace.frontend_certificates(frontend)
+    }
+    for certificate in db.query(models.Certificate).all():
+        # Certbot renews behind the back of the manager.
+        expires = ssl_manager.get_cert_expiry(certificate.cert_path) or certificate.expires_at
+        if not expires:
+            continue
+        if expires != certificate.expires_at:
+            certificate.expires_at = expires
+            db.commit()
+        left = (expires - auth.utcnow()).total_seconds() / 86400
+        if certificate.id not in used or left > EXPIRY_NOTICES[-1]:
+            continue
+        step = next(days for days in EXPIRY_NOTICES if left <= days) if left > 0 else 0
+        kind = "certificate_expiring" if step else "certificate_expired"
+        told = next((
+            event for event in journal.list_events(200, subject=certificate.domain)
+            if event["kind"] == kind and event["data"].get("expires") == expires.isoformat()
+        ), None)
+        if told and told["data"].get("step", 0) <= step:
+            continue
+        journal.add_event(
+            kind, "critical" if step <= 7 else "warning", certificate.domain,
+            days=math.ceil(left) if step else 0, step=step, expires=expires.isoformat(),
+        )
+
+
+def learn_names(db: Session) -> None:
+    """Certificates uploaded before 4.4 were known by one name only."""
+    for certificate in db.query(models.Certificate).filter_by(cert_type="upload", san_domains=""):
+        names = [name for name in ssl_manager.certificate_hosts(certificate.cert_path) if name != certificate.domain]
+        if not names:
+            continue
+        certificate.san_domains = ",".join(names)
+        db.flush()
+        try:
+            for frontend in db.query(models.Frontend).filter_by(enabled=True, ssl_enabled=True, ssl_crt_list=True):
+                topology.frontend_certificates(frontend)
+        except ValueError:
+            # Together with the others of its set it would now be refused; leave it as it was.
+            certificate.san_domains = ""
+    db.commit()
 
 
 def _behind_a_gate(db: Session, item: dict, result: dict) -> dict:
@@ -49,10 +100,17 @@ class SiteWatch:
 
     def _loop(self) -> None:
         time.sleep(5)
+        certificates_at = 0.0
         while True:
             try:
                 runtime.sync()
                 self.check()
+                if time.monotonic() >= certificates_at:
+                    with SessionLocal() as db:
+                        if not certificates_at:
+                            learn_names(db)
+                        check_certificates(db)
+                    certificates_at = time.monotonic() + CERTIFICATE_INTERVAL
             except Exception as exc:  # keep watching after any surprise
                 print(f"site watch: {type(exc).__name__}: {exc}", flush=True)
             pending = any(0 < site["failures"] < FAILURES_BEFORE_EVENT for site in self.sites.values())

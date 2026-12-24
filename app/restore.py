@@ -220,6 +220,55 @@ def _table_columns(db: Session, table: str) -> set[str]:
     return {row[1] for row in rows}
 
 
+def forget_missing_certificates(tables: dict) -> None:
+    """Drop references to certificates that were deleted since the snapshot."""
+    known = {row["id"] for row in tables.get("certificates", [])}
+    sets = {row["id"] for row in tables.get("certificate_sets", []) if row["default_certificate_id"] in known}
+    tables["certificate_sets"] = [row for row in tables.get("certificate_sets", []) if row["id"] in sets]
+    tables["frontend_certificates"] = [
+        row for row in tables.get("frontend_certificates", []) if row["certificate_id"] in known
+    ]
+    tables["certificate_set_certificates"] = [
+        row for row in tables.get("certificate_set_certificates", [])
+        if row["certificate_id"] in known and row["certificate_set_id"] in sets
+    ]
+    tables["frontends"] = [
+        {
+            **row,
+            "ssl_cert_id": row.get("ssl_cert_id") if row.get("ssl_cert_id") in known else None,
+            "certificate_set_id": row.get("certificate_set_id") if row.get("certificate_set_id") in sets else None,
+        }
+        for row in tables.get("frontends", [])
+    ]
+
+
+def keep_newer(tables: dict, current: dict) -> dict:
+    """The snapshot plus the DNS accounts and certificates that came later.
+
+    They exist outside the database as well, and Certbot goes on renewing them.
+    """
+    result, moved = dict(tables), {}
+    for name, same in (("dns_providers", ("credential_ref", "name")), ("certificates", ("combined_path",))):
+        rows = [dict(row) for row in tables.get(name, [])]
+        taken = {row["id"] for row in rows}
+        free = max([0, *taken, *(row["id"] for row in current.get(name, []))])
+        for row in current.get(name, []):
+            twin = next((item for item in rows if any(row.get(key) and row[key] == item.get(key) for key in same)), None)
+            if twin:
+                moved[name, row["id"]] = twin["id"]
+                continue
+            row = dict(row)
+            if row["id"] in taken:
+                free += 1
+                moved[name, row["id"]] = free
+                row["id"] = free
+            if row.get("dns_provider_id"):
+                row["dns_provider_id"] = moved.get(("dns_providers", row["dns_provider_id"]), row["dns_provider_id"])
+            rows.append(row)
+        result[name] = rows
+    return result
+
+
 def apply_state(db: Session, state: dict) -> None:
     tables = state.get("tables")
     if not isinstance(tables, dict):
@@ -373,7 +422,7 @@ def apply_restore_point(db: Session, backup_path: Path) -> str:
     try:
         for path, content, mode in writes:
             _atomic_write(path, content, mode)
-        apply_state(db, state)
+        apply_state(db, {**state, "tables": keep_newer(state["tables"], before_state["tables"])})
         db.flush()
         db.expire_all()
         generated = engines.generate(db)

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from . import engines, models, protection, runtime, trace
 from .metrics import collector
 from .accesslog import access_log
+from .safety import names_match
 from .watch import site_watch
 
 ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -25,7 +26,7 @@ def _hides(earlier: models.RoutingRule, later: models.RoutingRule) -> bool:
     if earlier.match_host and earlier.match_host != later.match_host:
         return False
     if earlier.rule_type == "host":
-        return first == (second if later.rule_type == "host" else later.match_host)
+        return names_match(first, second if later.rule_type == "host" else later.match_host)
     if earlier.rule_type == "path_prefix":
         return later.rule_type in {"path", "path_prefix"} and second.startswith(first)
     return earlier.rule_type == later.rule_type and first == second
@@ -45,7 +46,7 @@ def collect(db: Session) -> list[dict]:
     snapshot = collector.snapshot
 
     if snapshot["ts"] and not snapshot["ok"]:
-        add("proxy_unreachable", "critical", "changes")
+        add("proxy_unreachable", "critical", "settings")
     elif snapshot.get("source") == "page":
         add("live_data_limited", "info", "changes")
 

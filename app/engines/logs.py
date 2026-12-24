@@ -6,6 +6,7 @@ from collections import OrderedDict
 
 from .. import rdp
 from . import applied
+from .health import addresses
 
 NO_SERVER = "<NOSRV>"
 MAX_DIALS = 5000
@@ -23,7 +24,7 @@ def server_name(backend: str, address: str) -> str:
     host = host.strip("[]")
     servers = [row for row in tables.get("servers", []) if row["backend_id"] == identifier and str(row["port"]) == port]
     # A server given by name is logged with its address.
-    exact = next((row for row in servers if row["address"].strip("[]") == host), None)
+    exact = next((row for row in servers if host in {row["address"].strip("[]"), *addresses(row["address"].strip("[]"))}), None)
     return (exact or (servers[0] if len(servers) == 1 else {"name": NO_SERVER}))["name"]
 
 
