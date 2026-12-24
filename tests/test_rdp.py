@@ -64,6 +64,26 @@ class ProtocolTests(unittest.TestCase):
         for size in range(0, len(hello), 7):
             rdp.server_name(hello[:size])  # never fails
 
+    def test_long_names_are_not_taken_over(self):
+        def hello(name):
+            entry = b"\0" + len(name).to_bytes(2, "big") + name
+            body = len(entry).to_bytes(2, "big") + entry
+            body = b"\0\0" + len(body).to_bytes(2, "big") + body
+            return bytes(38) + b"\0" + b"\0\0" + b"\0" + len(body).to_bytes(2, "big") + body
+
+        self.assertEqual(rdp.server_name(hello(b"pc.example.com.")), "pc.example.com")
+        self.assertEqual(rdp.server_name(hello(b"a" * 60_000)), "")
+        plain = rdp.request(rdp.EVERYTHING)
+        user = rdp.read_request(plain[:11] + b"Cookie: mstshash=" + b"\xff" * 4000 + b"\r\n" + plain[11:])
+        self.assertEqual((user[0], len(user[1])), (11, 64))
+
+    def test_addresses_are_compared_by_value(self):
+        for bound in ("2001:DB8:0::1", "[2001:db8::1]", "*", "::", ""):
+            self.assertTrue(rdp.same_address(bound, "2001:db8::1"), bound)
+        for bound in ("2001:db8::2", "192.0.2.1", "name"):
+            self.assertFalse(rdp.same_address(bound, "2001:db8::1"), bound)
+        self.assertTrue(rdp.same_address("192.0.2.1", "::ffff:192.0.2.1"))
+
 
 class DispatcherTests(unittest.TestCase):
     """The program itself, with stand-ins for the web server and the computers."""
@@ -96,7 +116,7 @@ class DispatcherTests(unittest.TestCase):
         listener = socket.create_server(("127.0.0.1", 0))
         self.address = listener.getsockname()
         loop = asyncio.new_event_loop()
-        dispatcher = rdp.Dispatcher(self.state)
+        dispatcher = self.dispatcher = rdp.Dispatcher(self.state)
         task = loop.create_task(dispatcher.run(listener, None))
         thread = threading.Thread(target=self.run_loop, args=(loop, task), daemon=True)
         thread.start()
@@ -117,12 +137,12 @@ class DispatcherTests(unittest.TestCase):
             pass
         loop.close()
 
-    def write(self, rules, servers=None, networks="", engine="haproxy"):
+    def write(self, rules, servers=None, networks="", engine="haproxy", default=None):
         self.servers = servers or self.servers
         self.state.write_text(json.dumps({"tables": {
             "backends": [{"id": 1, "name": "rdp-new", "allow_networks": networks}, {"id": 2, "name": "rdp-old"}], "servers": self.servers,
             "frontends": [{"id": 5, "name": "front-rdp", "enabled": True, "rdp": True, "bind_address": "*",
-                           "bind_port": 3389, "default_backend_id": None}],
+                           "bind_port": 3389, "default_backend_id": default}],
             "routing_rules": rules, "global_config": [{"key": "engine", "value": engine}],
         }}))
 
@@ -193,6 +213,19 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.visit("old.example.com")[:2], (1, b"hello from 1"))
         self.visit("new.example.com")
         self.assertEqual(self.visit("new.example.com")[:2], (8, b"hello from 8"))
+
+    def test_the_computer_for_everything_else_may_differ_too(self):
+        with patch.object(rdp, "default_port", lambda _identifier: self.ports[2]):
+            self.write([
+                {"id": 1, "frontend_id": 5, "backend_id": 1, "match_value": "new.example.com", "priority": 0},
+            ], default=2)
+            self.assertEqual(self.visit(None)[1], b"")
+            self.assertEqual(self.visit(None)[:2], (1, b"hello from 1"))
+
+    def test_meaningless_bits_are_not_remembered(self):
+        for bit in range(8, 14):
+            self.assertEqual(self.visit("new.example.com", wanted=rdp.EVERYTHING | 1 << bit)[1], b"hello from 8")
+        self.assertEqual(len(self.dispatcher.chosen), 1)
 
     def test_unknown_names_and_new_rules(self):
         _chosen, answer, entry = self.visit("other.example.com")

@@ -141,6 +141,29 @@ def list_events(limit: int = 100, before: int | None = None, subject: str = "", 
     return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
 
 
+def last_kind(kinds: tuple[str, ...], subject: str = "", **data) -> str | None:
+    """Which of these events came last, to go on after a restart where the manager stopped."""
+    if not DB_PATH.exists():
+        return None
+    query = f"SELECT kind FROM events WHERE kind IN ({','.join('?' * len(kinds))})"
+    arguments: list = [*kinds]
+    if subject:
+        query += " AND subject = ?"
+        arguments.append(subject)
+    for field, value in data.items():
+        query += " AND json_extract(data, ?) = ?"
+        arguments += [f"$.{field}", value]
+    try:
+        connection = _connect()
+        try:
+            row = connection.execute(f"{query} ORDER BY id DESC LIMIT 1", arguments).fetchone()
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError):
+        return None
+    return row["kind"] if row else None
+
+
 @_healing
 def store_minute(ts: int, rows: dict[str, dict]) -> None:
     with _lock:
@@ -174,7 +197,8 @@ def compact(now: float, lookback: int = 7200) -> None:
                     """,
                     (boundary - lookback, boundary),
                 )
-                connection.execute("DELETE FROM minute WHERE ts < ?", (now - MINUTE_RETENTION,))
+                # Only whole quarters: the first call after a start folds all of them again.
+                connection.execute("DELETE FROM minute WHERE ts < ?", (boundary - MINUTE_RETENTION,))
                 connection.execute("DELETE FROM quarter WHERE ts < ?", (now - QUARTER_RETENTION,))
                 connection.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_RETENTION,))
         finally:
@@ -295,10 +319,10 @@ def availability(days: int = 30) -> dict[str, list[float | None]]:
     try:
         rows = connection.execute(
             """
-            SELECT proxy, ts / 86400 AS day, avg(up) AS up FROM (
-                SELECT proxy, ts, up FROM quarter WHERE up IS NOT NULL AND ts >= :start
+            SELECT proxy, ts / 86400 AS day, sum(up * minutes) / sum(minutes) AS up FROM (
+                SELECT proxy, ts, up, 15.0 AS minutes FROM quarter WHERE up IS NOT NULL AND ts >= :start
                 UNION ALL
-                SELECT proxy, ts, up FROM minute WHERE up IS NOT NULL
+                SELECT proxy, ts, up, 1.0 AS minutes FROM minute WHERE up IS NOT NULL
                     AND ts >= (SELECT coalesce(max(ts) + 900, 0) FROM quarter)
             ) GROUP BY proxy, day
             """,

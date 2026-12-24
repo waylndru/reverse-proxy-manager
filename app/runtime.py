@@ -20,6 +20,7 @@ from .engines import applied
 from .engines.health import prober
 from .privileged import PrivilegedOperationError, run_helper
 
+SESSIONS_KEPT, EVENTS_KEPT = timedelta(days=30), timedelta(days=180)
 _lock = threading.Lock()
 # None until known: the running configuration may predate the tables.
 enforced: bool | None = None
@@ -68,6 +69,14 @@ def _load_chosen() -> None:
 _load_chosen()
 
 
+def _choose(name: str, state: str) -> None:
+    if state == "ready":
+        _chosen.pop(name, None)
+    else:
+        _chosen[name] = state
+    CHOSEN_PATH.write_text(json.dumps(_chosen), encoding="utf-8")
+
+
 def forget_chosen() -> None:
     _chosen.clear()
     CHOSEN_PATH.unlink(missing_ok=True)
@@ -95,11 +104,10 @@ def _network(address: str) -> str:
 
 
 def active_config(name: str, config: str, fresh: bool = False) -> str:
-    """``fresh`` starts with all servers in use, like a reload of HAProxy."""
+    """``fresh`` starts with all servers in use, like a reload of HAProxy. Until it is
+    installed the choices still belong to the running configuration, so they stay."""
     with SessionLocal() as db:
         blocked = sorted(_network(address) for address in blocked_addresses(db))
-    if fresh:
-        forget_chosen()
     return engines.activate(name, config, blocked, set() if fresh else _out_of_use())
 
 
@@ -108,7 +116,16 @@ def _push(name: str) -> bool:
 
     "udp" is the nginx beside HAProxy, which only exists when there are UDP entries.
     """
-    config = engines.read_live()
+    for _attempt in range(3):
+        config, server = engines.read_live(), engines.live()
+        done = _push_config(name, config)
+        # An apply may have finished while the helper was busy; its configuration must not be lost.
+        if engines.live() != server or engines.read_live() == config:
+            break
+    return done
+
+
+def _push_config(name: str, config: str) -> bool:
     if name == "udp" and not (config := haproxy.companion_config(config)):
         return True
     if not config:
@@ -150,11 +167,14 @@ def set_server(backend: str, server: str, state: str) -> str:
             "server-state", json_input={"backend": backend, "server": server, "state": state}, timeout=10
         )
     with _lock:
-        _chosen[f"{backend}/{server}"] = state
-        if state == "ready":
-            del _chosen[f"{backend}/{server}"]
-        CHOSEN_PATH.write_text(json.dumps(_chosen), encoding="utf-8")
-        _push(name)
+        key = f"{backend}/{server}"
+        before = _chosen.get(key, "ready")
+        try:
+            _choose(key, state)
+            _push(name)
+        except Exception:
+            _choose(key, before)  # it was reported as failed, so it must not happen later
+            raise
     return f"{backend}/{server}: {state}"
 
 
@@ -181,6 +201,19 @@ def update(table: str, *, add: list[str] = (), remove: list[str] = ()) -> bool:
     except PrivilegedOperationError as exc:
         print(f"runtime table {table}: {exc}", flush=True)
         return False
+
+
+def forget_old(db: Session) -> None:
+    """Every failed sign-in from the internet leaves a row, and all of them are in every copy."""
+    now = auth.utcnow()
+    ended = now - SESSIONS_KEPT
+    db.query(models.UserSession).filter(
+        (models.UserSession.expires_at < ended) | (models.UserSession.revoked_at < ended)
+    ).delete(synchronize_session=False)
+    db.query(models.SecurityEvent).filter(
+        models.SecurityEvent.created_at < now - EVENTS_KEPT
+    ).delete(synchronize_session=False)
+    db.commit()
 
 
 def sync(force: bool = False) -> bool:

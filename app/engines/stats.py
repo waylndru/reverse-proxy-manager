@@ -74,8 +74,11 @@ class Traffic:
                 if entry["type"] == "http":
                     counter["req"] += 1
                     counter[f"s{max(0, entry['status']) // 100}"] += 1
-                    before = self._latency.get(key, entry["ms"])
-                    self._latency[key] = before + (entry["ms"] - before) / 20
+                    # Time to the answer; the whole duration would make a websocket or a download look slow.
+                    taken = entry["ms"] if entry["be"] == entry["fe"] else entry.get("wait", 0)
+                    if entry["status"] != 101 and taken >= 0:
+                        before = self._latency.get(key, taken)
+                        self._latency[key] = before + (taken - before) / 20
 
     def rows(self, only_udp: bool = False) -> list[dict]:
         tables = applied.tables()

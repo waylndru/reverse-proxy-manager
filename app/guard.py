@@ -24,6 +24,7 @@ PROBE_RE = re.compile(
     r"|\.(env|sql|bak|old|swp)$|/(shell|eval-stdin|config|setup|install)\.php|\.\./|<BADREQ>)"
 )
 LENGTHS = (timedelta(hours=1), timedelta(days=1), timedelta(days=7))
+SIGN_IN_COUNTS = timedelta(days=60)  # longer than a pass is valid
 SETTINGS = {"guard_enabled": "true", "guard_allow": ""}
 
 
@@ -55,7 +56,8 @@ def exempt_reason(db: Session, address: str) -> str | None:
         return "allowed"
     if mcp.is_cloud(address) and mcp.public_host(db):
         return "allowed"  # shared by everybody who uses Claude, the owner of this server included
-    recent = auth.utcnow() - timedelta(days=30)
+    now = auth.utcnow()
+    recent = now - timedelta(days=30)
     signed_in = [
         row.ip_address for row in db.query(models.UserSession).filter(
             models.UserSession.last_seen_at > recent
@@ -64,6 +66,12 @@ def exempt_reason(db: Session, address: str) -> str | None:
         row.ip_address for row in db.query(models.PortalSession).filter(
             models.PortalSession.created_at > recent
         )
+    ] + [
+        # Signing out or a pass that ends removes the session, while open pages go on asking.
+        address for address, in db.query(models.SecurityEvent.ip_address).filter(
+            models.SecurityEvent.event_type.in_(("login_success", "portal_login")),
+            models.SecurityEvent.created_at > now - SIGN_IN_COUNTS,
+        ).distinct()
     ]
     for value in signed_in:
         try:

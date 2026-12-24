@@ -12,6 +12,7 @@ import csv
 import io
 import os
 import socket
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -26,6 +27,10 @@ from .engines.stats import connections, traffic
 FAST_INTERVAL = 2.0
 IDLE_INTERVAL = 10.0
 SOCKET_TIMEOUT = 3.0
+# A restart or a change of the server is not an outage.
+OUTAGE_SECONDS = 8.0
+# A server that was never seen working may just be starting.
+FIRST_SECONDS = 30
 # Listeners behind another one, whose traffic would be counted twice.
 INNER = ("rpm_terminated_", "rpm_rdp_")
 COUNTERS = ("req", "bin", "bout", "s2", "s3", "s4", "s5", "conn")
@@ -82,7 +87,8 @@ def parse_csv(text: str) -> list[dict]:
             "mode": row.get("mode") or "",
             "sessions": _number(row.get("scur")),
             "queue": _number(row.get("qcur")),
-            "latency": _number(row.get("ttime")),
+            # Not the whole duration: a websocket or a large download would count as a slow answer.
+            "latency": _number(row.get("rtime" if row.get("mode") == "http" else "ttime")),
             "since": _number(row.get("lastchg")),
             "check": row.get("last_chk") or row.get("check_status") or "",
             "check_code": (row.get("check_status") or "").lstrip("* "),
@@ -118,7 +124,10 @@ class Collector:
         self._previous: dict[tuple[str, str], dict] = {}
         self._previous_at = 0.0
         self._states: dict[str, bool] = {}
-        self._reachable: bool | None = None
+        self._log_counters = False
+        self._answered = False
+        self._silent_since: float | None = None
+        self._told_down: bool | None = None
         self._minute = 0
         self._bucket: dict[str, dict] = {}
         self._wake = threading.Event()
@@ -151,13 +160,19 @@ class Collector:
             return "page", parse_csv(_stats_page()) + traffic.rows(only_udp=True)
 
     def sample(self) -> None:
-        now = time.time()
+        now, moment = time.time(), time.monotonic()
+        if self._told_down is None:
+            self._told_down = journal.last_kind(("proxy_down", "proxy_up")) == "proxy_down"
         try:
             source, rows = self._fetch()
         except (OSError, ValueError) as exc:
-            if self._reachable:
+            if self._silent_since is None:
+                self._silent_since = moment
+            elif not self._told_down and moment - self._silent_since >= OUTAGE_SECONDS and (
+                self._answered or applied.tables()
+            ):
+                self._told_down = True
                 journal.add_event("proxy_down", "critical", engines.live(), error=str(exc))
-            self._reachable = False
             self._previous = {}
             self.snapshot = {
                 "ok": False, "ts": now, "source": None, "error": str(exc),
@@ -165,11 +180,14 @@ class Collector:
             }
             self.version += 1
             return
-        if self._reachable is False:
+        if self._told_down:
             journal.add_event("proxy_up", "good", engines.live())
-        self._reachable = True
+        self._answered, self._silent_since, self._told_down = True, None, False
 
-        elapsed = now - self._previous_at if self._previous else 0
+        if self._log_counters != (source == "log"):
+            self._previous = {}  # another server, whose counters have nothing to do with these
+        self._log_counters = source == "log"
+        elapsed = moment - self._previous_at if self._previous else 0
         current = {}
         proxies: dict[str, dict] = {}
         deltas: dict[tuple[str, str], dict] = {}
@@ -223,7 +241,7 @@ class Collector:
         self.turned_away = sum(row.get("refused", 0) for row in rows if row["kind"] == "frontend")
         self._track_states(rows)
         self._accumulate(now, rows, deltas)
-        self._previous, self._previous_at = current, now
+        self._previous, self._previous_at = current, moment
         self.snapshot = {
             "ok": True, "ts": now, "source": source, "proxies": proxies, "total": total,
         }
@@ -239,11 +257,15 @@ class Collector:
                 continue
             name = f"{row['proxy']}/{row['server']}"
             before = self._states.get(name)
+            if before is None:
+                if not up and row["since"] < FIRST_SECONDS:
+                    continue
+                before = journal.last_kind(("server_down", "server_up"), name) != "server_down"
             if up and before is False and row["check_code"] and not row["check_code"].endswith("OK"):
                 # Right after a reload a dead server counts as UP until enough checks have failed.
                 continue
             self._states[name] = up
-            if before is None or before == up:
+            if before == up:
                 continue
             journal.add_event(
                 "server_up" if up else "server_down",
@@ -254,25 +276,12 @@ class Collector:
     def _accumulate(self, now: float, rows: list[dict], deltas: dict) -> None:
         minute = int(now) // 60 * 60
         if minute != self._minute:
-            if self._bucket:
-                finished = {}
-                for proxy, item in self._bucket.items():
-                    samples = item.pop("samples")
-                    checked = item.pop("checked")
-                    if proxy == "*":
-                        item["ms"] = item["ms"] / item["req"] if item["req"] else 0
-                    else:
-                        item["ms"] = item["ms"] / samples if samples else 0
-                    item["up"] = item["up"] / checked if checked else None
-                    finished[proxy] = item
-                journal.store_minute(self._minute, finished)
-            self._bucket = {}
-            if self._minute == 0:
-                # Catch up with what a previous run recorded but did not fold.
-                journal.compact(now, journal.MINUTE_RETENTION)
-            elif minute % 900 < 60:
-                journal.compact(now)
-            self._minute = minute
+            bucket, previous = self._bucket, self._minute
+            self._bucket, self._minute = {}, minute
+            try:
+                self._store(now, bucket, previous)
+            except (sqlite3.Error, OSError) as exc:  # a full disk must not stop the live figures
+                print(f"metrics: {type(exc).__name__}: {exc}", flush=True)
         for row in rows:
             if row["kind"] == "server" or row["proxy"] == "stats":
                 continue
@@ -293,6 +302,23 @@ class Collector:
                 if row["mode"] == "http" and "*" in self._bucket:
                     self._bucket["*"]["ms"] += row["latency"] * delta["req"]
 
+    @staticmethod
+    def _store(now: float, bucket: dict[str, dict], minute: int) -> None:
+        for proxy, item in bucket.items():
+            samples, checked = item.pop("samples"), item.pop("checked")
+            count = item["req"] if proxy == "*" else samples
+            item["ms"] = item["ms"] / count if count else 0
+            item["up"] = item["up"] / checked if checked else None
+        try:
+            if bucket:
+                journal.store_minute(minute, bucket)
+        finally:
+            if minute == 0:
+                # Catch up with what a previous run recorded but did not fold.
+                journal.compact(now, journal.MINUTE_RETENTION)
+            elif int(now) // 60 % 15 == 0:
+                journal.compact(now)
+
     def _add(self, proxy: str, row: dict, delta: dict, up: bool | None) -> None:
         item = self._bucket.setdefault(proxy, {
             "req": 0, "e4": 0, "e5": 0, "bin": 0, "bout": 0, "ms": 0.0,
@@ -305,7 +331,8 @@ class Collector:
         item["bin"] += delta["bin"]
         item["bout"] += delta["bout"]
         item["conn"] = max(item["conn"], row["sessions"])
-        item["ms"] += row["latency"]
+        if proxy != "*":
+            item["ms"] += row["latency"]
         item["samples"] += 1
         if up is not None:
             item["checked"] += 1

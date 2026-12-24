@@ -15,6 +15,7 @@ from .engines import logs
 
 LISTEN = ("127.0.0.1", 8403)
 CAPACITY = 5000
+LONGEST_LINE = 8192  # HAProxy is told to stop at 4096
 
 PREFIX = r"(?P<ip>[0-9a-fA-F.:]+):\d+ \[[^\]]+\] (?P<fe>\S+?)(?P<tls>~)? (?P<be>[^/\s]+)/(?P<srv>\S+) "
 HTTP_RE = re.compile(
@@ -35,6 +36,8 @@ def _decode(value: str) -> str:
 def parse_line(line: str) -> dict | None:
     if line.startswith("{") or " rpm: {" in line[:60]:
         return logs.parse(line)
+    if len(line) > LONGEST_LINE:
+        return None  # searching it would take seconds
     match = HTTP_RE.search(line)
     if match:
         captures = (match["captures"] or "").split("|")
