@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from pydantic import Field, ValidationError
 from sqlalchemy.orm import Session
 
-from . import auth, changes, engines, guard, insights, journal, mcp, metrics, models, restore, runtime, schemas, trace
+from . import auth, changes, engines, guard, insights, journal, mcp, metrics, models, restore, runtime, schemas, sitecheck, trace
 from .accesslog import access_log
 from .database import SessionLocal
 from .locks import FRONTEND_WRITE_LOCK
@@ -122,7 +122,8 @@ def instructions(level: str) -> str:
         return text + " This key cannot apply them: the owner does that on the Changes page."
     return text + (
         " Apply only when the owner asked for it. Afterwards the owner has to press Keep it in the manager "
-        "(or in Telegram) in time, otherwise the previous configuration returns; always say so."
+        "(or in Telegram) in time, otherwise the previous configuration returns; always say so. "
+        "Where the answer says `you_may_keep_it`, you can do that with `keep_changes`, but only when the owner asked."
     )
 
 
@@ -734,7 +735,28 @@ def apply_changes(db, values, _caller):
         "applied": result["ok"], "rolled_back": result["rolled_back"], "sites_that_stopped": result["broken"],
         "sites_checked": len(result["sites"]),
         "owner_must_confirm_within_minutes": values.minutes if result["pending"] else None,
+        "you_may_keep_it": bool(result["pending"]) and mcp.allows(db, mcp.MAY_KEEP),
     }
+
+
+@tool("apply", "Keep the configuration", destructive=True)
+def keep_changes(db, _values, _caller):
+    """End the trial and keep the new configuration, in place of the owner. Works only if the owner
+    switched it on. Do it only when the owner asked for it, after you checked what was changed with
+    check_address; when in doubt do nothing, and the previous configuration returns by itself."""
+    if not mcp.allows(db, mcp.MAY_KEEP):
+        raise Problem("The owner has to press Keep it. They can allow assistants to do it on the page Assistants.")
+    if changes.pending() is None:
+        raise Problem("Nothing is on trial.")
+    items = sitecheck.targets(db)
+    closed = changes._closed_on_purpose(db, items)
+    answers = sitecheck.check_all(items)
+    silent = sorted(site for site, result in answers.items() if site not in closed and not sitecheck.is_working(result))
+    if silent and len(silent) == len(answers):
+        raise Problem("No site answers. The previous configuration returns by itself, or at once with undo_changes.")
+    if not changes.confirm():
+        raise Problem("The time is over, the previous configuration has returned.")
+    return {"kept": True, "sites_checked": len(answers), "sites_that_do_not_answer": silent}
 
 
 @tool("apply", "Undo the trial", destructive=True)

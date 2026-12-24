@@ -36,7 +36,7 @@ CALLS_PER_MINUTE = 120
 # Where Claude connects from: platform.claude.com/docs/en/api/ip-addresses. Everybody
 # who uses Claude shares them, so they narrow the door but never replace the key.
 CLOUD = tuple(map(ipaddress.ip_network, ("160.79.104.0/21", "153.61.208.0/20")))
-ANYWHERE = "mcp_anywhere"
+ANYWHERE, MAY_KEEP = "mcp_anywhere", "mcp_may_keep"
 
 PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS = -32700, -32600, -32601, -32602
 HEADER_MISMATCH, UNSUPPORTED_VERSION = -32020, -32022
@@ -63,13 +63,18 @@ def public_host(db: Session) -> str:
     return row.value if row else ""
 
 
+def allows(db: Session, setting: str) -> bool:
+    """A switch of the owner; everything is off until it is switched on."""
+    row = db.get(models.AppSetting, setting)
+    return bool(row and row.value == "true")
+
+
 def may_connect(db: Session, client: str) -> bool:
     """At the public address: the cloud of Claude, the own network, or everybody if wanted."""
     address = _address(client)
     if address is None:
         return False
-    setting = db.get(models.AppSetting, ANYWHERE)
-    return bool(setting and setting.value == "true") or not address.is_global or is_cloud(client)
+    return allows(db, ANYWHERE) or not address.is_global or is_cloud(client)
 
 
 def _digest(token: str) -> str:

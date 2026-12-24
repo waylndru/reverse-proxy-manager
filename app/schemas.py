@@ -1045,6 +1045,10 @@ class AssistantSettings(StrictModel):
     _validate_host = field_validator("host")(_host_or_empty)
 
 
+class AssistantsMayKeep(StrictModel):
+    allowed: bool
+
+
 class AccessKeyCreate(StrictModel):
     name: str
     level: Literal["read", "draft", "apply"] = "draft"
