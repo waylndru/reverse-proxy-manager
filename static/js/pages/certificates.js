@@ -1,4 +1,4 @@
-import { html, useState, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Segmented, Dialog, Empty, useLoad, confirmAction } from '../ui.js';
+import { html, useState, useEffect, Switch, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Segmented, Dialog, Empty, useLoad, confirmAction } from '../ui.js';
 import { t, tn, store, api, attempt, refresh, dateOnly, daysUntil } from '../core.js';
 
 const namesOf = item => [item.domain, ...item.san_domains.split(',').filter(Boolean)];
@@ -83,6 +83,25 @@ function ProviderDialog({ provider, onClose }) {
     <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><button class="button primary" type="submit">${t('Check and save')}</button></footer></form><//>`;
 }
 
+const RECORDS = { points_here: ['ok', 'Leads here'], missing: ['warn', 'No record'], points_elsewhere: ['bad', 'Leads to another address'], unknown: ['idle', 'Could not be checked'] };
+function RecordsDialog({ onClose }) {
+  const names = useLoad(() => api('/dns/names'), []);
+  return html`<${Dialog} title=${t('DNS records of the published names')} onClose=${onClose}>${names.error ? html`<p class="field-error">${names.error}</p>` : !names.data ? html`<p class="muted">${t('Asking Cloudflare…')}</p>` : !names.data.length ? html`<p>${t('No published name belongs to a zone of these accounts.')}</p>`
+    : html`<table class="table"><tbody>${names.data.map(item => html`<tr key=${item.name}><td><${Lamp} state=${RECORDS[item.state][0]} /></td><td class="mono">${item.name}</td><td>${t(RECORDS[item.state][1])} <span class="muted">${item.points_to.join(', ') || item.reason}</span></td>
+      <td>${item.state === 'missing' && html`<${Action} onClick=${async () => { if (await attempt(() => api('/dns/names', 'POST', { name: item.name }), t('Record created'))) names.reload(); }}>${t('Create')}<//>`}</td></tr>`)}</tbody></table>`}
+    <footer><${Button} onClick=${onClose}>${t('Close')}<//></footer><//>`;
+}
+function DnsSettings({ onRecords }) {
+  const saved = useLoad(() => api('/dns'), []);
+  const [address, setAddress] = useState('');
+  useEffect(() => { if (saved.data) setAddress(saved.data.address); }, [saved.data]);
+  if (!saved.data) return null;
+  const save = async patch => { await attempt(() => api('/dns', 'PUT', { ...saved.data, ...patch }), t('Saved')); saved.reload(); };
+  return html`<div class="stack apart"><${Switch} checked=${saved.data.automatic} onChange=${automatic => save({ automatic })} label=${t('Create missing DNS records')} hint=${t('When a new address is applied. The record goes again with the address. Records made by others are never touched.')} />
+    ${saved.data.automatic && html`<${Field} label=${t('Public address of this server')} hint=${t('Found by itself when empty')}><${Text} class="mono" value=${address} onInput=${setAddress} onBlur=${() => address.trim() !== saved.data.address && save({ address: address.trim() })} placeholder="203.0.113.10" /><//>`}
+    <button type="button" class="link" onClick=${onRecords}>${t('Check the records of the published names')}</button></div>`;
+}
+
 export function Certificates() {
   const [dialog, setDialog] = useState(null);
   const providers = useLoad(() => api('/dns-providers'), []);
@@ -99,7 +118,7 @@ export function Certificates() {
     <div class="columns even"><section class="plate"><h2>${t('Sets')}</h2><p class="muted">${t('Several certificates for one port')}</p><ul class="address-list">${store.certificateSets.map(set => html`<li key=${set.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'set', set })}>${set.name}</button><span class="muted">${tn('{n} certificate|{n} certificates', set.certificate_ids.length)}</span>
         <button type="button" class="icon-button" aria-label=${t('Delete')} disabled=${set.frontend_names.length > 0} onClick=${() => remove(`/certificate-sets/${set.id}`, set.name, t('The certificates themselves stay.'))}><${Icon} name="trash" /></button></li>`)}</ul>
         <${Button} icon="plus" disabled=${!store.certificates.length} onClick=${() => setDialog({ kind: 'set' })}>${t('New certificate set')}<//></section>
-      <section class="plate"><h2>${t('DNS accounts')}</h2><p class="muted">${t('Needed for names with * and servers without port 80')}</p><ul class="address-list">${(providers.data || []).map(item => html`<li key=${item.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'provider', provider: item })}>${item.name}</button><span class="muted">${item.zones.join(', ')}</span>
-        <button type="button" class="icon-button" aria-label=${t('Delete')} onClick=${() => remove(`/dns-providers/${item.id}`, item.name, t('The stored token will be erased.'))}><${Icon} name="trash" /></button></li>`)}</ul><${Button} icon="plus" onClick=${() => setDialog({ kind: 'provider' })}>${t('Add an account')}<//></section></div>
-    ${dialog?.kind === 'issue' && html`<${IssueDialog} providers=${providers.data || []} onClose=${close} />`}${dialog?.kind === 'set' && html`<${SetDialog} set=${dialog.set} onClose=${close} />`}${dialog?.kind === 'provider' && html`<${ProviderDialog} provider=${dialog.provider} onClose=${close} />`}`;
+      <section class="plate"><h2>${t('DNS accounts')}</h2><p class="muted">${t('For certificates with *, servers without port 80 and DNS records')}</p><ul class="address-list">${(providers.data || []).map(item => html`<li key=${item.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'provider', provider: item })}>${item.name}</button><span class="muted">${item.zones.join(', ')}</span>
+        <button type="button" class="icon-button" aria-label=${t('Delete')} onClick=${() => remove(`/dns-providers/${item.id}`, item.name, t('The stored token will be erased.'))}><${Icon} name="trash" /></button></li>`)}</ul><${Button} icon="plus" onClick=${() => setDialog({ kind: 'provider' })}>${t('Add an account')}<//>${providers.data?.length > 0 && html`<${DnsSettings} onRecords=${() => setDialog({ kind: 'records' })} />`}</section></div>
+    ${dialog?.kind === 'records' && html`<${RecordsDialog} onClose=${close} />`}${dialog?.kind === 'issue' && html`<${IssueDialog} providers=${providers.data || []} onClose=${close} />`}${dialog?.kind === 'set' && html`<${SetDialog} set=${dialog.set} onClose=${close} />`}${dialog?.kind === 'provider' && html`<${ProviderDialog} provider=${dialog.provider} onClose=${close} />`}`;
 }

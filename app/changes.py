@@ -9,7 +9,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import engines, journal, models, restore, runtime, sitecheck, storage, trace
+from . import dns, engines, journal, models, restore, runtime, sitecheck, storage, trace
+from .database import SessionLocal
+from .engines import applied
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
 from .privileged import PrivilegedOperationError, run_helper
@@ -257,7 +259,11 @@ def roll_back_pending(reason: str, announce: bool = True) -> tuple[bool, str]:
         waiting = pending()
         if waiting is None:
             return False, "Nothing is waiting for confirmation"
+        running = applied.tables()
         ok, message = _roll_back(waiting["backup"], reason, announce)
+        if ok:
+            with SessionLocal() as db:
+                dns.follow(db, running, applied.tables())
         # Otherwise it is tried again, unless there is nothing left to return to.
         if ok or not (storage.BACKUP_DIR / Path(waiting["backup"]).name).exists():
             PENDING_PATH.unlink(missing_ok=True)
@@ -332,7 +338,7 @@ def apply(
         items = sitecheck.targets(db) if check_sites else []
         closed = _closed_on_purpose(db, items)
         before = sitecheck.check_all(items)
-        known, server = restore._backup_names(), engines.live()
+        known, server, running = restore._backup_names(), engines.live(), applied.tables()
         with restore.in_progress():
             try:
                 ok, message = restore.apply_generated(config, state, True, take_over=take_over)
@@ -375,9 +381,11 @@ def apply(
             except Exception:  # installed, but nobody would look after it any more
                 recover()
                 raise
+        names = [] if rolled_back else dns.follow(db, running, applied.tables())
         collector.wake()
         site_watch.wake()
         return {
+            "dns": names,
             "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
             "sites": sites, "broken": broken, "pending": pending(),
         }

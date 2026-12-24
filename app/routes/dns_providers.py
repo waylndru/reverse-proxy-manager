@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from .. import auth, models, schemas, ssl_manager
+from .. import auth, dns, models, schemas, ssl_manager
 from ..database import get_db
 
 router = APIRouter()
@@ -144,3 +144,31 @@ def delete_dns_provider(
     db.delete(provider)
     db.commit()
     return {"ok": True}
+
+
+@router.get("/api/dns")
+def dns_settings(db: Session = Depends(get_db)):
+    row = db.get(models.AppSetting, dns.ADDRESS)
+    return {"automatic": dns.automatic(db), "address": row.value if row else ""}
+
+
+@router.put("/api/dns")
+def update_dns_settings(body: schemas.DnsSettings, db: Session = Depends(get_db)):
+    db.merge(models.AppSetting(key=dns.AUTO, value=str(body.automatic).lower()))
+    db.merge(models.AppSetting(key=dns.ADDRESS, value=body.address))
+    db.commit()
+    return dns_settings(db)
+
+
+@router.get("/api/dns/names")
+def dns_names(name: str = "", db: Session = Depends(get_db)):
+    """The state of all published names, or of one that may not be published yet."""
+    return [dns.look(db, name)] if name else dns.names(db)
+
+
+@router.post("/api/dns/names")
+def create_dns_record(body: schemas.DnsName, db: Session = Depends(get_db)):
+    try:
+        return dns.create(db, body.name)
+    except dns.DnsProblem as exc:
+        raise HTTPException(400, str(exc)) from exc

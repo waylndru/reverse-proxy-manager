@@ -288,7 +288,7 @@ class ToolTests(AssistantFixture):
     def test_only_reviewed_changes_are_applied_and_always_on_trial(self):
         token = self.key("apply")
         review = {"dirty": True, "error": None, "pending": None, "items": []}
-        applied = {"ok": True, "rolled_back": False, "broken": [], "sites": [1], "pending": {"deadline": 1}}
+        applied = {"ok": True, "rolled_back": False, "broken": [], "sites": [1], "dns": [], "pending": {"deadline": 1}}
         with patch.object(assistant.changes, "review", return_value=review) as reviewed, \
                 patch.object(assistant, "_fingerprint", return_value="a" * 16), \
                 patch.object(assistant.changes, "apply", return_value=applied) as apply:

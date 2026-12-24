@@ -224,6 +224,17 @@ function Publish() {
     asked.current = { target, answer };
     return answer;
   };
+  const [record, setRecord] = useState(null);
+  useEffect(() => {
+    const name = form.hostname.trim();
+    setRecord(null);
+    if (!/^[^.\s]+(\.[^.\s]+)+$/.test(name)) return undefined;
+    let current = true;
+    const timer = setTimeout(() => api(`/dns/names?name=${encodeURIComponent(name)}`).then(([found]) => current && setRecord(found), () => {}), 700);
+    return () => { current = false; clearTimeout(timer); };
+  }, [form.hostname]);
+  const recordText = { points_here: t('The DNS record is right'), points_elsewhere: t('The DNS record leads to {address}', { address: record?.points_to?.join(', ') }),
+    missing: record?.will_be_created ? t('The DNS record will be created when you apply') : t('There is no DNS record yet') }[record?.state] || '';
   const publish = async () => {
     // Without a scheme the answer decides between HTTP and HTTPS, so wait for it.
     const target = await check();
@@ -246,7 +257,7 @@ function Publish() {
       <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${probe.ms == null ? t('Answers over {scheme} with code {status}', { scheme: probe.scheme.toUpperCase(), status: probe.status }) : t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
         error=${probe?.error && t('No answer: {error}. You can still publish it.', { error: probe.error })}>
         <${Text} class="mono" value=${form.target} onInput=${target => { asked.current = {}; change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
-      <div class="form-grid"><${Field} label=${t('Public address')}><${Text} id="publish-host" class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
+      <div class="form-grid"><${Field} label=${t('Public address')} hint=${recordText}><${Text} id="publish-host" class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
         <${Field} label=${t('Path')} hint=${t('Only if the site shares the address with others')}><${Text} class="mono" value=${form.path} onInput=${path => change({ path })} placeholder="/" /><//>
         <${Field} label=${t('Entry point')}><${Select} value=${form.frontend_id} onChange=${frontend_id => change({ frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} /><//>
         <${Field} label=${t('Service name')} hint=${t('Taken from the address when empty')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder=${form.hostname.split('.')[0]} /><//></div>

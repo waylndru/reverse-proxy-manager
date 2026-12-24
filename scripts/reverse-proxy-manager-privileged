@@ -14,6 +14,7 @@ account.
 
 import fcntl
 import grp
+import ipaddress
 import json
 import os
 import pwd
@@ -129,6 +130,7 @@ CREDENTIAL_REF_RE = re.compile(r"^[a-f0-9]{32}$")
 STORAGE_KEY_RE = re.compile(r"^[a-f0-9]{32}$")
 LINEAGE_RE = re.compile(r"^(?=.{3,240}$)[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+$")
 CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+RECORD_MARK = "Reverse Proxy Manager"  # comment of our DNS records, the same as in app/dns.py
 
 
 class HelperError(RuntimeError):
@@ -1607,6 +1609,67 @@ def cloudflare_delete() -> None:
     print("Cloudflare credentials deleted")
 
 
+def _record(item: dict) -> dict:
+    return {
+        "id": str(item.get("id", "")), "type": str(item.get("type", "")),
+        "name": str(item.get("name", "")).lower().rstrip("."), "content": str(item.get("content", ""))[:500],
+        "proxied": bool(item.get("proxied")), "made_here": item.get("comment") == RECORD_MARK,
+    }
+
+
+def cloudflare_records() -> None:
+    """List, create or delete records. Only records with our mark can be deleted, none is changed."""
+    payload = read_json()
+    token = read_cloudflare_token(payload.get("credential_ref"))
+    zone, action = validate_domain(payload.get("zone")), payload.get("action")
+    query = urllib.parse.urlencode({"name": zone, "per_page": 50})
+    found = [
+        item for item in cloudflare_request(token, "GET", f"/zones?{query}").get("result", [])
+        if str(item.get("name", "")).lower().rstrip(".") == zone
+    ]
+    if not found:
+        raise HelperError(f"Zone '{zone}' is not accessible with the stored token")
+    base = f"/zones/{found[0]['id']}/dns_records"
+    if action == "list":
+        rows: list[dict] = []
+        for page in range(1, 21):
+            part = cloudflare_request(token, "GET", f"{base}?per_page=500&page={page}")
+            rows += [_record(item) for item in part.get("result", [])]
+            if page >= int((part.get("result_info") or {}).get("total_pages") or 1):
+                break
+        else:
+            raise HelperError(f"Zone '{zone}' has too many records")
+        print(json.dumps({"records": rows}))
+    elif action == "create":
+        name, kind, content = validate_acme_domain(payload.get("name")), payload.get("type"), payload.get("content")
+        if name.removeprefix("*.") != zone and not name.endswith(f".{zone}"):
+            raise HelperError(f"'{name}' is outside the zone '{zone}'")
+        try:
+            if kind == "CNAME":
+                content = validate_domain(content)
+            elif kind in {"A", "AAAA"}:
+                content = str({"A": ipaddress.IPv4Address, "AAAA": ipaddress.IPv6Address}[kind](content))
+            else:
+                raise HelperError("Only A, AAAA and CNAME records can be created")
+        except ValueError as exc:
+            raise HelperError("Invalid address for the record") from exc
+        made = cloudflare_request(token, "POST", base, {
+            "type": kind, "name": name, "content": content, "ttl": 1,
+            "proxied": payload.get("proxied") is True, "comment": RECORD_MARK,
+        }).get("result") or {}
+        print(json.dumps({"record": _record(made)}))
+    elif action == "delete":
+        number = payload.get("record_id")
+        if not isinstance(number, str) or not re.fullmatch(r"[0-9a-f]{32}", number):
+            raise HelperError("Invalid record")
+        if not _record(cloudflare_request(token, "GET", f"{base}/{number}").get("result") or {})["made_here"]:
+            raise HelperError("This record was not made by the manager")
+        cloudflare_request(token, "DELETE", f"{base}/{number}")
+        print(json.dumps({"deleted": True}))
+    else:
+        raise HelperError("Unknown action")
+
+
 def _challenge_name(domain: str) -> str:
     base = domain[2:] if domain.startswith("*.") else domain
     return f"_acme-challenge.{base}"
@@ -1916,6 +1979,8 @@ def main() -> None:
         delete_lineage()
     elif command == "cloudflare-store":
         cloudflare_store()
+    elif command == "cloudflare-records":
+        cloudflare_records()
     elif command == "cloudflare-test":
         cloudflare_preflight()
     elif command == "cloudflare-delete":

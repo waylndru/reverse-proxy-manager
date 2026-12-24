@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from fastapi import HTTPException
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
-from . import auth, changes, engines, guard, insights, journal, mcp, metrics, models, restore, runtime, schemas, sitecheck, trace
+from . import auth, changes, dns, engines, guard, insights, journal, mcp, metrics, models, restore, runtime, schemas, sitecheck, trace
 from .accesslog import access_log
 from .database import SessionLocal
 from .locks import FRONTEND_WRITE_LOCK
@@ -117,6 +117,10 @@ def instructions(level: str) -> str:
     text += (
         " Changes are only prepared: nothing reaches visitors until they are applied. "
         "After preparing, call `review_changes` and tell the owner what is waiting."
+    )
+    text += (
+        " With an account of Cloudflare in the manager, a host name without a DNS record gets one by itself when the "
+        "changes are applied; `dns` in the answers says what will happen."
     )
     if level == "draft":
         return text + " This key cannot apply them: the owner does that on the Changes page."
@@ -327,6 +331,24 @@ def _prepared(db: Session, **facts) -> dict:
             "changes_waiting": None if review["changes"] is None else len(review["changes"])}
 
 
+DNS_NOTES = {
+    "missing": "There is no DNS record yet.", "points_here": "The DNS record is right.",
+    "points_elsewhere": "The DNS record leads to another address, so visitors do not come here. It is not changed; the owner can do that at Cloudflare.",
+    "not_managed": "The manager has no DNS account for this name. The owner has to make sure that it points to this server.",
+    "unknown": "The DNS could not be looked at.",
+}
+
+
+def _dns(db: Session, hostname: str) -> dict:
+    found = dns.look(db, hostname)
+    note = DNS_NOTES[found["state"]]
+    if found["will_be_created"]:
+        note += " It is created when the changes are applied."
+    elif found["state"] == "missing":
+        note += " create_dns_record makes one, or the owner switches on creating them under Certificates, DNS accounts."
+    return {**found, "note": note}
+
+
 # --- looking -----------------------------------------------------------------
 
 
@@ -444,6 +466,30 @@ def list_certificates(db, _values, _caller):
     } for row in db.query(models.Certificate).order_by(models.Certificate.domain)]}
 
 
+class RecordFilter(schemas.StrictModel):
+    name: str = Field(default="", max_length=253, description="A host name or a zone, to see all records at and below it. Empty shows how the published names stand.")
+
+
+@tool("read", "DNS records", RecordFilter)
+def list_dns_records(db, values, _caller):
+    """Without a name: whether the DNS records of all published names lead to this server. With a name:
+    the records at Cloudflare at and below it. `made_here` marks those the manager created; only these
+    can be deleted here. Works for the zones of the DNS accounts in the manager."""
+    zones = sorted({zone for provider in db.query(models.DNSProvider) for zone in provider.zones})
+    if not zones:
+        raise Problem("There is no DNS account. The owner adds one under Certificates, DNS accounts.")
+    if not values.name:
+        return {"zones": zones, "created_by_itself": dns.automatic(db), "published_names": dns.names(db)}
+    name = values.name.strip().lower().rstrip(".")
+    account = dns.account_for(db, name)
+    if account is None:
+        raise Problem(f"No DNS account manages '{name}'. Zones: {', '.join(zones)}.")
+    found = [row for row in dns.records(*account) if row["name"] == name or row["name"].endswith(f".{name}")]
+    return {"count": len(found), "records": [
+        {key: row[key] for key in ("type", "name", "content", "proxied", "made_here")} for row in found[:200]
+    ]}
+
+
 @tool("read", "Blocked clients")
 def list_blocked(db, _values, _caller):
     """Clients the web server turns away, why, until when, and those that behave suspiciously."""
@@ -481,7 +527,7 @@ def probe_application(_db, values, _caller):
 
 
 class NewSite(schemas.StrictModel):
-    hostname: str = Field(max_length=253, description="Public name, for example app.example.com. It must already point to this server in DNS.")
+    hostname: str = Field(max_length=253, description="Public name, for example app.example.com. A missing DNS record is created when the changes are applied, if the manager may do that.")
     target: str = Field(min_length=3, max_length=300, description="Where the application runs, for example http://10.0.0.5:8080")
     path: str = Field(default="/", max_length=255, description="Only this path below the name")
     name: str = Field(default="", max_length=100, description="Name of the service; taken from the host name when empty")
@@ -502,7 +548,7 @@ def publish_site(db, values, _caller):
     notes = [] if made["certificate_covered"] else [
         "No certificate covers this name yet. The owner has to issue one in the manager under Certificates."
     ]
-    return _prepared(db, service=made["name"], entry=entry.name, notes=notes)
+    return _prepared(db, service=made["name"], entry=entry.name, notes=notes, dns=_dns(db, values.hostname))
 
 
 @tool("draft", "Open a port", schemas.PortPublish)
@@ -525,7 +571,7 @@ def publish_remote_desktop(db, values, _caller):
     made = service_routes.publish_computer(schemas.ComputerPublish(
         hostname=values.hostname, address=values.address, target_port=values.port_of_computer,
     ), db)
-    return _prepared(db, service=made["name"])
+    return _prepared(db, service=made["name"], dns=_dns(db, values.hostname))
 
 
 class NewAddress(schemas.StrictModel):
@@ -549,7 +595,7 @@ def add_address(db, values, _caller):
         match_value=checked.path if below else checked.hostname, match_host=checked.hostname if below else "",
     ), db)
     covered = not entry.ssl_enabled or bool(trace.covering_certificate(entry, checked.hostname))
-    return _prepared(db, service=backend.name, certificate_covers_it=covered)
+    return _prepared(db, service=backend.name, certificate_covers_it=covered, dns=_dns(db, checked.hostname))
 
 
 class OldAddress(schemas.StrictModel):
@@ -710,6 +756,35 @@ def discard_changes(db, values, _caller):
 # --- putting to work ---------------------------------------------------------
 
 
+class NewRecord(schemas.StrictModel):
+    name: str = Field(max_length=253, description="For example app.example.com or *.example.com")
+    type: Literal["A", "AAAA", "CNAME"] = "A"
+    content: str = Field(default="", max_length=253, description="IP address, or the name a CNAME leads to; this server when empty")
+    proxied: bool = Field(default=False, description="Let visitors come through Cloudflare. Not for remote desktops, games and other ports")
+
+    _validate_name = field_validator("name")(schemas._domain)
+
+
+@tool("apply", "Create a DNS record", NewRecord)
+def create_dns_record(db, values, _caller):
+    """Create a record at Cloudflare at once, without a trial. Not needed for a site that is about to be
+    published where records are created by themselves. Records that exist are never changed."""
+    if values.type == "CNAME" and not values.content:
+        raise Problem("Say where the CNAME leads.")
+    return {"created": dns.create(db, values.name, values.type, values.content.strip().rstrip("."), values.proxied)}
+
+
+class OldRecord(schemas.StrictModel):
+    name: str = Field(max_length=253)
+    type: Literal["", "A", "AAAA", "CNAME"] = ""
+
+
+@tool("apply", "Delete a DNS record", OldRecord, destructive=True)
+def delete_dns_record(db, values, _caller):
+    """Delete a record at Cloudflare at once. Works only for records that this manager created."""
+    return {"deleted": dns.remove(db, values.name.strip().lower().rstrip("."), values.type)}
+
+
 class Apply(schemas.StrictModel):
     version: str = Field(min_length=16, max_length=16, description="`version` from review_changes")
     minutes: int = Field(default=10, ge=2, le=15, description="How long the owner has to keep the configuration")
@@ -733,7 +808,7 @@ def apply_changes(db, values, _caller):
         result = changes.apply(db, confirm_seconds=values.minutes * 60, finalize=_finalize_storage)
     return {
         "applied": result["ok"], "rolled_back": result["rolled_back"], "sites_that_stopped": result["broken"],
-        "sites_checked": len(result["sites"]),
+        "sites_checked": len(result["sites"]), "dns": result["dns"],
         "owner_must_confirm_within_minutes": values.minutes if result["pending"] else None,
         "you_may_keep_it": bool(result["pending"]) and mcp.allows(db, mcp.MAY_KEEP),
     }

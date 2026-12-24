@@ -3,8 +3,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import changes, engines, models, restore, storage
-from ..engines import haproxy
+from .. import changes, dns, engines, models, restore, storage
+from ..engines import applied, haproxy
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 
@@ -75,7 +75,10 @@ def _apply(db: Session, reload_service: bool) -> dict:
     with FRONTEND_WRITE_LOCK:
         _refuse_during_trial()
         config, state = _generate(db)
+        running = applied.tables()
         ok, message = restore.apply_generated(config, state, reload_service)
+        if ok and reload_service:
+            dns.follow(db, running, applied.tables())
         if not ok:
             raise HTTPException(400, message)
         return {"ok": True, "message": message + _finalize_storage(db, config)}
@@ -149,7 +152,9 @@ def restore_backup(
             }
 
         try:
+            running = applied.tables()
             generated = restore.apply_restore_point(db, backup_path)
+            dns.follow(db, running, applied.tables())
         except restore.RestoreError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {
