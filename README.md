@@ -83,6 +83,10 @@ a phone.
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
   the request, and what the web server answers.
+- **AI assistants**: Claude and other programs that speak MCP look after the
+  server with you. Ask from your phone why a site does not open, or have a new
+  one published. You decide per key whether they may only look, prepare changes,
+  or apply them on trial. [How to connect](docs/ASSISTANTS.md)
 - **Telegram bot**: messages about trouble, and buttons to keep or undo a
   change, close a service for maintenance or see who is blocked.
 - **Import** of an existing `haproxy.cfg`. What has no field is kept in extra
@@ -98,6 +102,7 @@ a phone.
 ![Requests](docs/images/requests.png)
 ![People and what they may open](docs/images/people.png)
 ![Route check](docs/images/route.png)
+![Keys and permissions of AI assistants](docs/images/assistants.png)
 ![Page with the services open to a visitor](docs/images/visitor.png)
 ![Status page](docs/images/status.png)
 
@@ -192,7 +197,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.0.0 bash
+  | sudo RPM_REF=v4.1.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -233,6 +238,7 @@ statistics socket.
 
 - [HAProxy, nginx and Caddy: changing, updating, differences](docs/SERVERS.md)
 - [Protection, sign-in page and status page](docs/ACCESS.md)
+- [AI assistants: connecting Claude, permissions, safety](docs/ASSISTANTS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
 - [Authentication and account recovery](docs/AUTHENTICATION.md)
 - [Certificates, HTTP-01 and Cloudflare DNS-01](docs/CERTIFICATES.md)

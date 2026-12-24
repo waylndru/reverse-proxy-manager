@@ -1038,6 +1038,24 @@ class PortalSettings(StrictModel):
         return self
 
 
+class AssistantSettings(StrictModel):
+    host: str = Field(default="", max_length=253)
+    anywhere: bool = False
+
+    _validate_host = field_validator("host")(_host_or_empty)
+
+
+class AccessKeyCreate(StrictModel):
+    name: str
+    level: Literal["read", "draft", "apply"] = "draft"
+    days: int = Field(default=365, ge=0, le=3650)  # 0: until it is deleted
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 80)
+
+
 class PortalUserCreate(StrictModel):
     username: str = Field(min_length=1, max_length=64)
     display_name: str = Field(default="", max_length=100)

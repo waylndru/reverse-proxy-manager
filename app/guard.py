@@ -9,7 +9,7 @@ from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
-from . import auth, journal, models, protection, runtime
+from . import auth, journal, mcp, models, protection, runtime
 from .accesslog import access_log
 from .database import SessionLocal
 
@@ -53,6 +53,8 @@ def exempt_reason(db: Session, address: str) -> str | None:
         return "local"
     if _in_networks(address, load_settings(db)["guard_allow"]):
         return "allowed"
+    if mcp.is_cloud(address) and mcp.public_host(db):
+        return "allowed"  # shared by everybody who uses Claude, the owner of this server included
     recent = auth.utcnow() - timedelta(days=30)
     signed_in = [
         row.ip_address for row in db.query(models.UserSession).filter(

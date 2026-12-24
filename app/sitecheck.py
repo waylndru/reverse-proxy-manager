@@ -128,7 +128,7 @@ def targets(db: Session) -> list[dict]:
     """Every published host name together with the listener serving it."""
     found: dict[tuple[str, int], dict] = {}
     settings = {row.key: row.value for row in db.query(models.GlobalConfig)}
-    own = [settings.get(key) for key in ("portal_host", "status_host") if settings.get(key)]
+    own = [settings.get(key) for key in ("portal_host", "status_host", "mcp_host") if settings.get(key)]
     frontends = db.query(models.Frontend).filter(models.Frontend.enabled.is_(True)).all()
     for frontend in frontends:
         if frontend.mode != "http":

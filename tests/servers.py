@@ -245,7 +245,71 @@ def manage(name: str, server: str = "") -> None:
         call("POST", "/api/runtime/server", {"backend": "packets", "server": "main", "state": "ready"})
         time.sleep(1)
         assert ask_udp(), f"{name} does not use the server again"
+    assistants(server or name)
     working(server or name)
+
+
+assistant_key = ""
+
+
+def ask_assistant(tool: str, address: str = BASE, host: str = "", key: str = "", **arguments):
+    """One question by the Model Context Protocol, without a browser session."""
+    request = urllib.request.Request(f"{address}/mcp", data=json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments},
+    }).encode(), headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {key or assistant_key}",
+        "X-Real-IP": "8.8.8.8", **({"Host": host} if host else {}),
+    })
+    handler = urllib.request.HTTPSHandler(context=context)
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), handler).open(request, timeout=90) as response:
+            result = json.load(response)["result"]
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    text = result["content"][0]["text"]
+    return text if result["isError"] else json.loads(text)
+
+
+def assistants(name: str) -> None:
+    """An assistant comes to its public address, prepares a site and applies it on trial."""
+    global assistant_key
+    public, host = "https://127.0.0.1:8443", "mcp.example.com"
+    if not assistant_key:
+        assistant_key = call("POST", "/api/assistants/keys", {"name": "Test", "level": "apply"})["token"]
+        certificate = call("POST", "/api/certificates", {"domain": host, "cert_type": "self-signed"})
+        call("POST", "/api/frontends", {
+            "name": "secure", "bind_address": "*", "bind_port": 8443, "mode": "http", "ssl_enabled": True,
+            "ssl_cert_id": certificate["id"],
+        })
+        call("PUT", "/api/assistants", {"host": host})
+        assert call("POST", "/api/changes/apply", {})["ok"]
+    # The address in the header is written by the web server, not by the visitor.
+    seen = ask_assistant("overview", public, host)
+    assert isinstance(seen, dict) and seen["web_server"]["answers"], (name, seen)
+    assert ask_assistant("overview", public, host, key="rpm_wrong") == 401
+    assert ask_assistant("overview", public, "other.example.com") != 200
+    for path in ("/", "/api/status", "/static/js/app.js"):
+        request = urllib.request.Request(public + path, headers={"Host": host})
+        try:
+            urllib.request.urlopen(request, context=context, timeout=5)
+            raise AssertionError(f"{name} shows {path} of the manager to everybody")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404, (path, exc.code)
+    new = f"by-assistant-{name}.example.com"
+    made = ask_assistant("publish_site", public, host, hostname=new, target="http://127.0.0.1:9000", entry="web")
+    assert made["prepared"] and not made["problem"], made
+    assert page(host=new)[0] != 200
+    review = ask_assistant("review_changes", public, host)
+    assert review["waiting_to_be_applied"] and review["changes"], review
+    result = ask_assistant("apply_changes", public, host, version=review["version"], minutes=2)
+    assert isinstance(result, dict) and result["applied"] and result["owner_must_confirm_within_minutes"] == 2, result
+    assert page(host=new)[0] == 200, f"{name}: the site of the assistant does not open"
+    assert ask_assistant("undo_changes", public, host) == {"undone": True}
+    time.sleep(1)
+    assert page(host=new)[0] != 200, f"{name}: the trial was not undone"
+    call("POST", "/api/changes/discard", {})
+    assert not call("GET", "/api/changes")["dirty"]
+    print("   an assistant prepares, applies and undoes a change", flush=True)
 
 
 def sessions_stay() -> None:

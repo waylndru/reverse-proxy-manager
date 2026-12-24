@@ -8,6 +8,7 @@ import { Entries } from './pages/entries.js';
 import { Requests } from './pages/requests.js';
 import { Guard, blockClient } from './pages/guard.js';
 import { People } from './pages/people.js';
+import { Assistants } from './pages/assistants.js';
 import { Certificates } from './pages/certificates.js';
 import { Changes } from './pages/changes.js';
 import { Trace } from './pages/trace.js';
@@ -15,7 +16,7 @@ import { Settings } from './pages/settings.js';
 
 const PAGES = [
   ['overview', 'Map', Overview], ['services', 'Services', Services], ['entries', 'Entry points', Entries],
-  ['requests', 'Requests', Requests], ['guard', 'Protection', Guard], ['people', 'People', People],
+  ['requests', 'Requests', Requests], ['guard', 'Protection', Guard], ['people', 'People', People], ['assistants', 'Assistants', Assistants],
   ['trace', 'Route check', Trace], ['certificates', 'Certificates', Certificates],
   ['changes', 'Changes', Changes], ['settings', 'Settings', Settings],
 ];

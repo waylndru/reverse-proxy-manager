@@ -22,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import auth, journal, models, passes, protection, runtime
+from . import auth, journal, mcp, models, passes, protection, runtime
 from .database import SessionLocal
 from .engines import applied
 from .watch import site_watch
@@ -432,7 +432,24 @@ async def asset(request: Request) -> Response:
     return FileResponse(found[0], media_type=found[1], headers={"Cache-Control": "max-age=3600"})
 
 
+def _mcp_problem(request: Request) -> Response | None:
+    """The address of the assistants serves nothing else, and only those allowed to come."""
+    with SessionLocal() as db:
+        portal = load_portal(db)
+        host = request.headers.get("host", "").partition(":")[0].lower()
+        if not portal or not portal.mcp_host or host != portal.mcp_host:
+            return PlainTextResponse("Not found", 404)
+        if not mcp.may_connect(db, _client(request)):
+            return PlainTextResponse("This network may not connect", 403)
+    return None
+
+
+async def assistants(request: Request) -> Response:
+    return await run_in_threadpool(_mcp_problem, request) or await mcp.endpoint(request, _client(request))
+
+
 app = Starlette(routes=[
+    Route("/mcp", assistants, methods=["GET", "POST", "DELETE"]),
     Route("/", home), Route("/login", login, methods=["POST"]), Route("/login", login_again),
     Route("/logout", logout, methods=["POST"]), Route("/_portal/{name}", asset),
     Route("/check", check),

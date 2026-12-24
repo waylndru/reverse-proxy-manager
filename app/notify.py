@@ -48,6 +48,7 @@ TEXT = {
 }
 REASONS_RU = {
     "requested in Telegram": "по кнопке в Telegram",
+    "requested by an assistant": "по просьбе помощника",
     "cancelled by the administrator": "по кнопке в менеджере",
     "not confirmed in time": "её не подтвердили вовремя",
     "no answer from ": "не отвечает ",

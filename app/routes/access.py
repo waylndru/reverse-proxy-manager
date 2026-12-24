@@ -5,7 +5,7 @@ import ipaddress
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from .. import auth, guard, metrics, models, portal, runtime, schemas
+from .. import auth, guard, mcp, metrics, models, portal, runtime, schemas
 from ..database import get_db
 
 router = APIRouter()
@@ -88,6 +88,9 @@ def portal_state(db: Session = Depends(get_db)):
 def update_portal(body: schemas.PortalSettings, db: Session = Depends(get_db)):
     if not body.host and db.query(models.Backend).filter_by(sso=True).first():
         raise HTTPException(400, "Some services still ask visitors to sign in. Switch that off first.")
+    taken = mcp.public_host(db)
+    if taken and taken in {body.host, body.status_host}:
+        raise HTTPException(400, f"'{taken}' is already the address for assistants")
     for key, value in {
         "portal_host": body.host, "portal_domain": body.domain, "status_host": body.status_host,
     }.items():

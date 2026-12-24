@@ -5,14 +5,14 @@ const TEXT = {
   no_listener: 'Nothing listens on port {port}', listener: 'Port {port} is served by {name}', passthrough: 'Passed to {address} without decrypting ({name})',
   plain_on_tls: 'Plain HTTP came to an encrypted port', tls_on_plain: 'HTTPS came to a port without encryption', certificate: 'Certificate {domain} fits',
   certificate_mismatch: 'No certificate covers {host}, the default one is shown', certificate_rejected: 'No certificate covers {host}, the connection is refused',
-  acme: 'Answered by Let’s Encrypt validation', redirect: 'Sent to {location}', extra_config: 'These extra directives may also apply, their conditions are not simulated', extra_applies: 'Extra directives of the entry point apply to this address', extra_answer: 'An extra directive of the entry point answers by itself',
+  own_page: '{host} is a page of the manager itself', acme: 'Answered by Let’s Encrypt validation', redirect: 'Sent to {location}', extra_config: 'These extra directives may also apply, their conditions are not simulated', extra_applies: 'Extra directives of the entry point apply to this address', extra_answer: 'An extra directive of the entry point answers by itself',
   not_rdp: 'This entry point is not for remote desktops', only_rdp: 'This entry point is for remote desktops: check rdp://{host}',
   default: 'No rule matched, everything else goes to {name}', no_route: 'No rule matched and there is no default service', backend: 'Service {name} takes the request', backend_disabled: 'Service {name} is switched off',
   networks: 'Only some networks may enter', rate_limit: 'No more than {limit} requests a minute from one address', sign_in: 'The visitor signs in at {host} first', password: 'The visitor is asked for a password', maintenance: 'The service is closed for maintenance',
   server: 'Server {name}, {address}', no_servers: 'No server is able to answer',
 };
-const OUTCOME = { backend: 'The request reaches {name}', refused: 'The connection is refused', 503: 'The visitor gets error 503', 403: 'The visitor gets error 403', 400: 'The visitor gets error 400', 301: 'The visitor is sent to HTTPS', passthrough: 'The connection goes through untouched', acme: 'Let’s Encrypt gets its answer' };
-const good = new Set(['backend', '301', 'passthrough', 'acme']);
+const OUTCOME = { backend: 'The request reaches {name}', refused: 'The connection is refused', 503: 'The visitor gets error 503', 403: 'The visitor gets error 403', 400: 'The visitor gets error 400', 301: 'The visitor is sent to HTTPS', passthrough: 'The connection goes through untouched', acme: 'Let’s Encrypt gets its answer', own: 'The manager answers' };
+const good = new Set(['backend', '301', 'passthrough', 'acme', 'own']);
 
 const nameOf = name => { const backend = store.backends.find(item => item.name === name); return backend ? titleOf(backend) : name; };
 function describe(step, request) {

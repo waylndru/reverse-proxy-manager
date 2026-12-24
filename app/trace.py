@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from . import certificate_sets, conditions, models, sitecheck
+from . import certificate_sets, conditions, models, protection, sitecheck
 from .metrics import collector
 from .safety import tls_domains_overlap
 
@@ -210,6 +210,11 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
                 return _with_live(result, frontend, host, port, path, tls, live)
             if certain:
                 step("extra_applies", "info", lines=certain[:5])
+            portal = protection.portal_settings({row.key: row.value for row in db.query(models.GlobalConfig)})
+            if portal and frontend.mode == "http" and tls and host in portal.hosts:
+                step("own_page")
+                result["outcome"] = "own"
+                return _with_live(result, frontend, host, port, path, tls, live)
             chosen = None
             for rule in sorted(frontend.routing_rules, key=lambda item: (item.priority, item.id)):
                 matched = rule_matches(rule, host, path, host if tls or frontend.rdp else "")
