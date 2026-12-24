@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -88,12 +90,20 @@ class InsightTests(ServiceFixture):
             ("stats_enabled", "true"), ("stats_user", "admin"), ("stats_pass", "admin"),
         ))
         self.db.commit()
-        for text, expected, unexpected in (
-            ("global\n  daemon\n", "not_applied", "proxy_unreachable"),
-            (haproxy.generate_config(self.db), "proxy_unreachable", "not_applied"),
+        package = "global\n  daemon\n"
+        for text, applied, expected, unexpected in (
+            (package, False, "not_applied", "proxy_unreachable"),
+            (package, True, "proxy_unreachable", "not_applied"),
+            (f"stats socket {haproxy.MONITOR_SOCKET}\n", False, "proxy_unreachable", "not_applied"),
+            ("", False, "proxy_unreachable", "not_applied"),  # it could not be read
         ):
-            with patch.object(insights.collector, "snapshot", silent), patch.object(insights.engines, "read_live", return_value=text), \
-                    patch.object(insights.engines, "live", return_value="haproxy"):
+            with (
+                tempfile.TemporaryDirectory() as folder, patch.object(insights.restore, "APPLIED_DIR", Path(folder)),
+                patch.object(insights.collector, "snapshot", silent), patch.object(insights.engines, "read_live", return_value=text),
+                patch.object(insights.engines, "live", return_value="haproxy"),
+            ):
+                if applied:
+                    (Path(folder) / "state.json").write_text("{}")
                 codes = {code for code, _target in self.codes()}
             self.assertIn(expected, codes)
             self.assertNotIn(unexpected, codes)

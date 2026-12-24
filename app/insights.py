@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import engines, models, protection, runtime, trace
+from . import engines, models, protection, restore, runtime, trace
 from .engines import haproxy
 from .metrics import collector
 from .accesslog import access_log
@@ -33,6 +33,14 @@ def _hides(earlier: models.RoutingRule, later: models.RoutingRule) -> bool:
     return earlier.rule_type == later.rule_type and first == second
 
 
+def _never_applied() -> bool:
+    """On a new installation HAProxy still has the file of its package. An unreadable file proves nothing."""
+    if (restore.APPLIED_DIR / "state.json").exists() or engines.live() != "haproxy":
+        return False
+    config = engines.read_live()
+    return bool(config) and haproxy.MONITOR_SOCKET not in config
+
+
 def collect(db: Session) -> list[dict]:
     found: list[dict] = []
 
@@ -46,8 +54,7 @@ def collect(db: Session) -> list[dict]:
     settings = {row.key: row.value for row in db.query(models.GlobalConfig).all()}
     snapshot = collector.snapshot
 
-    # On a new installation HAProxy still has the file of its package.
-    untouched = not snapshot["ok"] and engines.live() == "haproxy" and haproxy.MONITOR_SOCKET not in engines.read_live()
+    untouched = not snapshot["ok"] and _never_applied()
     if untouched:
         if snapshot["ts"]:
             add("not_applied", "info", "changes")
