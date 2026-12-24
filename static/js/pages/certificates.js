@@ -22,11 +22,12 @@ function IssueDialog({ providers, onClose }) {
     const body = { domain: domain.replace(/^\*\./, ''), san_domains: [...(domain.startsWith('*.') ? [domain] : []), ...rest].join(','), cert_type: form.kind, email: encrypt ? form.email : '', challenge_type: dns ? 'dns-01' : 'http-01', dns_provider_id: dns ? Number(form.provider) : null, propagation_seconds: form.wait };
     if (encrypt) localStorage.setItem('rpm.email', form.email);
     try {
-      let state = { ...(await api('/certificates/jobs', 'POST', body)), status: 'queued' };
+      const { job_id: id } = await api('/certificates/jobs', 'POST', body);
+      let state = { status: 'queued', stage: '', detail: '' };
       setJob(state);
       while (!['completed', 'failed'].includes(state.status)) {
         await new Promise(resolve => setTimeout(resolve, 1000));
-        state = await api(`/certificates/jobs/${state.job_id}`);
+        state = await api(`/certificates/jobs/${id}`);
         setJob(state);
       }
       if (state.status === 'completed') { await refresh(); setTimeout(onClose, 700); }

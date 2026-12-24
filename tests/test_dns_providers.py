@@ -147,6 +147,7 @@ class DNSProviderApiTests(unittest.TestCase):
         status = self.client.get(f"/api/certificates/jobs/{job_id}")
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.json()["status"], "queued")
+        self.assertEqual(status.json()["job_id"], job_id)
         self.assertNotIn("user_id", status.json())
 
     def test_certificate_job_worker_records_completion(self):
