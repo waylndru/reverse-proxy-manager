@@ -1,12 +1,15 @@
+import contextlib
 import secrets
 import threading
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import changes, engines, models, restore, schemas, ssl_manager
 from ..database import SessionLocal, get_db
+from ..locks import FRONTEND_WRITE_LOCK
 
 router = APIRouter()
 CERTIFICATE_JOB_LOCK = threading.RLock()
@@ -35,6 +38,29 @@ def _update_certificate_job(job_id: str | None, **changes) -> None:
         if job:
             job.update(changes)
             job["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _save_certificate(db: Session, cert: models.Certificate) -> models.Certificate:
+    """Without a record nobody could see or delete the certificate, so it goes again if that fails."""
+    lineage = cert.lineage_name if cert.cert_type == "letsencrypt" else None
+    paths = cert.cert_path, cert.key_path, cert.combined_path
+    try:
+        with FRONTEND_WRITE_LOCK:
+            db.add(cert)
+            db.commit()
+    except Exception as exc:
+        db.rollback()
+        if lineage:
+            with contextlib.suppress(RuntimeError):
+                ssl_manager.delete_letsencrypt_lineage(lineage)
+        ssl_manager.delete_cert_files(*paths)
+        if isinstance(exc, IntegrityError):
+            raise HTTPException(
+                409, "The certificate could not be saved and was removed again: its DNS account was deleted meanwhile",
+            ) from exc
+        raise
+    db.refresh(cert)
+    return cert
 
 
 def _create_certificate_record(
@@ -126,10 +152,7 @@ def _create_certificate_record(
         lineage_name=result.get("lineage_name"),
         propagation_seconds=data.propagation_seconds,
     )
-    db.add(cert)
-    db.commit()
-    db.refresh(cert)
-    return cert
+    return _save_certificate(db, cert)
 
 
 @router.post("/api/certificates", response_model=schemas.CertificateOut)
@@ -247,10 +270,7 @@ def upload_certificate(data: schemas.CertUpload, db: Session = Depends(get_db)):
         cert_path=result["cert_path"], key_path=result["key_path"],
         combined_path=result["combined_path"], expires_at=result["expires_at"],
     )
-    db.add(cert)
-    db.commit()
-    db.refresh(cert)
-    return cert
+    return _save_certificate(db, cert)
 
 
 @router.post("/api/certificates/renew")
@@ -263,59 +283,67 @@ def renew_certificates():
 
 @router.delete("/api/certificates/{cert_id}")
 def delete_certificate(cert_id: int, db: Session = Depends(get_db)):
-    cert = db.get(models.Certificate, cert_id)
-    if not cert:
-        raise HTTPException(404, "Certificate not found")
+    with FRONTEND_WRITE_LOCK:
+        cert = db.get(models.Certificate, cert_id)
+        if not cert:
+            raise HTTPException(404, "Certificate not found")
 
-    direct_refs = db.query(models.Frontend).filter(
-        models.Frontend.ssl_cert_id == cert_id
-    ).count()
-    set_refs = db.query(models.FrontendCertificate).join(
-        models.Frontend,
-        models.Frontend.id == models.FrontendCertificate.frontend_id,
-    ).filter(
-        models.FrontendCertificate.certificate_id == cert_id,
-        models.Frontend.certificate_set_id.is_(None),
-    ).count()
-    named_set_refs = db.query(models.CertificateSetCertificate).filter(
-        models.CertificateSetCertificate.certificate_id == cert_id
-    ).count()
-    if direct_refs + set_refs + named_set_refs > 0:
-        raise HTTPException(
-            400,
-            "Certificate is used by a frontend or certificate set",
-        )
-
-    if changes.pending() is not None or restore.APPLYING_PATH.exists():
-        raise HTTPException(409, "The previous configuration may still need it: keep or undo the last change first")
-    if cert.combined_path and engines.uses_file(cert.combined_path):
-        raise HTTPException(
-            409,
-            "Certificate is still used by the running web server configuration; "
-            "apply the configuration first",
-        )
-
-    # Migration v4 intentionally keeps the old frontend-owned links so a
-    # database backup can still be opened by the previous release. Once a
-    # named set no longer contains this certificate, those shadow links are
-    # no longer effective and must not prevent the certificate row from being
-    # removed.
-    for link in list(cert.frontend_links):
-        if link.frontend.certificate_set_id is not None:
-            db.delete(link)
-    db.flush()
-    db.expire(cert, ["frontend_links"])
-
-    try:
-        lineage_shared = db.query(models.Certificate).filter(
-            models.Certificate.lineage_name == cert.lineage_name,
-            models.Certificate.id != cert.id,
+        direct_refs = db.query(models.Frontend).filter(
+            models.Frontend.ssl_cert_id == cert_id
         ).count()
-        if cert.cert_type == "letsencrypt" and cert.lineage_name and not lineage_shared:
-            ssl_manager.delete_letsencrypt_lineage(cert.lineage_name)
-        ssl_manager.delete_cert_files(cert.cert_path, cert.key_path, cert.combined_path)
-    except RuntimeError as exc:
-        raise HTTPException(500, str(exc)) from exc
-    db.delete(cert)
-    db.commit()
+        set_refs = db.query(models.FrontendCertificate).join(
+            models.Frontend,
+            models.Frontend.id == models.FrontendCertificate.frontend_id,
+        ).filter(
+            models.FrontendCertificate.certificate_id == cert_id,
+            models.Frontend.certificate_set_id.is_(None),
+        ).count()
+        named_set_refs = db.query(models.CertificateSetCertificate).filter(
+            models.CertificateSetCertificate.certificate_id == cert_id
+        ).count()
+        if direct_refs + set_refs + named_set_refs > 0:
+            raise HTTPException(
+                400,
+                "Certificate is used by a frontend or certificate set",
+            )
+
+        if changes.pending() is not None or restore.APPLYING_PATH.exists():
+            raise HTTPException(409, "The previous configuration may still need it: keep or undo the last change first")
+        if cert.combined_path and engines.uses_file(cert.combined_path):
+            raise HTTPException(
+                409,
+                "Certificate is still used by the running web server configuration; "
+                "apply the configuration first",
+            )
+
+        # Migration v4 intentionally keeps the old frontend-owned links so a
+        # database backup can still be opened by the previous release. Once a
+        # named set no longer contains this certificate, those shadow links are
+        # no longer effective and must not prevent the certificate row from being
+        # removed.
+        for link in list(cert.frontend_links):
+            if link.frontend.certificate_set_id is not None:
+                db.delete(link)
+        db.flush()
+        db.expire(cert, ["frontend_links"])
+        values = {column.key: getattr(cert, column.key) for column in models.Certificate.__table__.columns if column.key != "id"}
+        db.delete(cert)
+        # From here on nobody can choose it any more, while Certbot takes its time.
+        db.commit()
+        # Records of old releases may share the certificate at Certbot and the files.
+        lineage = values["lineage_name"] if values["cert_type"] == "letsencrypt" else None
+        if lineage and db.query(models.Certificate).filter_by(lineage_name=lineage).count():
+            lineage = None
+
+    if lineage:
+        try:
+            ssl_manager.delete_letsencrypt_lineage(lineage)
+        except RuntimeError as exc:
+            with FRONTEND_WRITE_LOCK:
+                db.add(models.Certificate(**values))
+                db.commit()
+            raise HTTPException(500, str(exc)) from exc
+    with FRONTEND_WRITE_LOCK:
+        if not db.query(models.Certificate).filter_by(cert_path=values["cert_path"]).count():
+            ssl_manager.delete_cert_files(values["cert_path"], values["key_path"], values["combined_path"])
     return {"ok": True}

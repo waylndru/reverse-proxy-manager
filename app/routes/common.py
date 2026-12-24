@@ -4,6 +4,55 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from .. import models, protection, schemas
+from ..safety import names_match
+
+
+def reserved_name(name: str) -> bool:
+    """Names the generated configuration uses itself."""
+    return name in {"stats", "acme_challenge"} or name.startswith("rpm_")
+
+
+def refuse_reserved_name(name: str) -> None:
+    if reserved_name(name):
+        raise HTTPException(400, f"The name '{name}' is used by the manager itself; choose another one")
+
+
+def rule_host(rule) -> str:
+    """The host name a rule asks for, or nothing."""
+    return ((rule.match_value if rule.rule_type == "host" else rule.match_host) or "").lower()
+
+
+def rule_hides(earlier: models.RoutingRule, later: models.RoutingRule) -> bool:
+    """Whether every request meant for the later rule already goes to the earlier one."""
+    first, second = earlier.match_value.lower(), later.match_value.lower()
+    if "sni" in {earlier.rule_type, later.rule_type}:
+        return earlier.rule_type == later.rule_type and names_match(first, second)
+    host = rule_host(earlier)
+    if host and not names_match(host, rule_host(later)):
+        return False
+    if earlier.rule_type == "host":
+        return True
+    if earlier.rule_type == "path":
+        return later.rule_type == "path" and first == second
+    return ("/" if later.rule_type == "host" else second).startswith(first)
+
+
+def own_hosts(db: Session) -> list[str]:
+    """Names whose pages the manager serves itself on every HTTPS entry point."""
+    portal = protection.portal_settings({row.key: row.value for row in db.query(models.GlobalConfig)})
+    return portal.hosts if portal else []
+
+
+def refuse_lost_name(db: Session, host: str, frontend_id: int | None) -> None:
+    """On an entry with HTTPS both of these come before any rule."""
+    host = host.lower()
+    if host in own_hosts(db):
+        raise HTTPException(409, f"'{host}' is the address of a page of the manager itself; choose another name")
+    for route in db.query(models.PassthroughRoute).filter_by(frontend_id=frontend_id, enabled=True):
+        if host and any(names_match(domain, host) for domain in route.domains):
+            raise HTTPException(
+                409, f"'{host}' is passed through encrypted by '{route.name}'; remove it there first",
+            )
 
 
 def _next_clone_name(db: Session, model, source_name: str) -> str:

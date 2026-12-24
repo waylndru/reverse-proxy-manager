@@ -9,7 +9,7 @@ from ..locks import FRONTEND_WRITE_LOCK
 from ..safety import bind_addresses_overlap, protocols
 from ..topology import statistics_port
 from .common import _frontend_passthrough_blockers
-from .common import _next_clone_name
+from .common import _next_clone_name, refuse_lost_name, refuse_reserved_name, rule_host
 
 router = APIRouter()
 
@@ -137,18 +137,24 @@ def _validate_frontend_references(db: Session, data: schemas.FrontendCreate) -> 
         if (backend.mode == "udp") != (data.mode == "udp"):
             raise HTTPException(400, "A UDP entry and its service must both be UDP")
     for rule in data.routing_rules:
-        if db.get(models.Backend, rule.backend_id) is None:
+        backend = db.get(models.Backend, rule.backend_id)
+        if backend is None:
             raise HTTPException(400, f"Backend '{rule.backend_id}' not found")
+        if (backend.mode == "udp") != (data.mode == "udp"):
+            raise HTTPException(400, "A UDP entry and its service must both be UDP")
 
 
-def _check_rules(data: schemas.FrontendCreate, known: set[tuple] = frozenset()) -> None:
+def _check_rules(db: Session, data: schemas.FrontendCreate, frontend: models.Frontend | None = None) -> None:
+    known = {(rule.rule_type, rule.match_value, rule.match_host) for rule in frontend.routing_rules} if frontend else ()
     for rule in data.routing_rules:
-        if (rule.rule_type, rule.match_value) in known:
+        if (rule.rule_type, rule.match_value, rule.match_host) in known:
             continue
         try:
             rule.refuse_hopeless()
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if data.mode == "http" and data.ssl_enabled:
+            refuse_lost_name(db, rule_host(rule), frontend.id if frontend else None)
 
 
 def _refuse_to_lose_passthrough(db: Session, frontend: models.Frontend, data: schemas.FrontendCreate) -> None:
@@ -165,6 +171,7 @@ def _refuse_to_lose_passthrough(db: Session, frontend: models.Frontend, data: sc
 
 def _refuse_name_of_service(db: Session, name: str) -> None:
     """HAProxy 3.3 no longer accepts an entry and a service with the same name."""
+    refuse_reserved_name(name)
     if db.query(models.Backend).filter_by(name=name).first():
         raise HTTPException(400, f"A service is already called '{name}'; give the entry point another name")
 
@@ -204,7 +211,7 @@ def create_frontend(data: schemas.FrontendCreate, db: Session = Depends(get_db))
             _raise_bind_conflict(db, data.bind_address, data.bind_port, wanted=protocols(data))
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
-        _check_rules(data)
+        _check_rules(db, data)
 
         fe = models.Frontend(
             name=data.name, bind_address=data.bind_address, bind_port=data.bind_port,
@@ -253,7 +260,7 @@ def update_frontend(frontend_id: int, data: schemas.FrontendCreate, db: Session 
         _refuse_to_lose_passthrough(db, fe, data)
         _frontend_certificates(db, data)
         _validate_frontend_references(db, data)
-        _check_rules(data, {(rule.rule_type, rule.match_value) for rule in fe.routing_rules})
+        _check_rules(db, data, fe)
 
         for key in ["name", "bind_address", "bind_port", "mode", "ssl_enabled",
                     "ssl_crt_list", "ssl_strict_sni", "http_to_https", "http3", "rdp",
@@ -322,21 +329,22 @@ def set_frontend_enabled(
 
 @router.delete("/api/frontends/{frontend_id}")
 def delete_frontend(frontend_id: int, db: Session = Depends(get_db)):
-    fe = db.get(models.Frontend, frontend_id)
-    if not fe:
-        raise HTTPException(404, "Frontend not found")
-    blockers = _frontend_passthrough_blockers(db, [fe])
-    if blockers:
-        raise HTTPException(
-            409,
-            {
-                "message": "Frontend is used by passthrough routes",
-                "blockers": blockers,
-            },
-        )
-    db.delete(fe)
-    db.commit()
-    return {"ok": True}
+    with FRONTEND_WRITE_LOCK:
+        fe = db.get(models.Frontend, frontend_id)
+        if not fe:
+            raise HTTPException(404, "Frontend not found")
+        blockers = _frontend_passthrough_blockers(db, [fe])
+        if blockers:
+            raise HTTPException(
+                409,
+                {
+                    "message": "Frontend is used by passthrough routes",
+                    "blockers": blockers,
+                },
+            )
+        db.delete(fe)
+        db.commit()
+        return {"ok": True}
 
 
 @router.get("/api/frontends/bind-check")
@@ -352,6 +360,8 @@ def check_frontend_bind(
     conflict = _frontend_bind_conflict(
         db, bind_address, bind_port, exclude_id, {"udp"} if udp else {"tcp"}
     )
+    if not conflict and not udp and bind_port == statistics_port(db):
+        return {"available": False, "conflict": {"id": None, "name": "stats", "bind_address": "*", "bind_port": bind_port}}
     if not conflict:
         return {"available": True, "conflict": None}
     return {

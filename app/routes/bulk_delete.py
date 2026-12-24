@@ -131,14 +131,15 @@ def confirm_backend_bulk_delete(data: schemas.BulkDeleteConfirm, db: Session = D
     if data.confirmation != expected_phrase:
         raise HTTPException(400, f"Type '{expected_phrase}' exactly to confirm")
     ids = [item["id"] for item in payload["items"]]
-    backends = _selected_rows(db, models.Backend, ids)
-    current_items = [{"id": backend.id, "name": backend.name} for backend in backends]
-    if current_items != payload["items"]:
-        raise HTTPException(409, "Selected backends changed; preview the deletion again")
-    blockers = _backend_delete_blockers(db, backends)
-    if blockers:
-        raise HTTPException(409, {"message": "Backends are now in use", "blockers": blockers})
-    for backend in backends:
-        db.delete(backend)
-    db.commit()
+    with FRONTEND_WRITE_LOCK:
+        backends = _selected_rows(db, models.Backend, ids)
+        current_items = [{"id": backend.id, "name": backend.name} for backend in backends]
+        if current_items != payload["items"]:
+            raise HTTPException(409, "Selected backends changed; preview the deletion again")
+        blockers = _backend_delete_blockers(db, backends)
+        if blockers:
+            raise HTTPException(409, {"message": "Backends are now in use", "blockers": blockers})
+        for backend in backends:
+            db.delete(backend)
+        db.commit()
     return {"ok": True, "deleted": current_items}
