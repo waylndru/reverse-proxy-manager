@@ -36,7 +36,7 @@ well.
 | Level | Can |
 | --- | --- |
 | Look | See services, addresses, requests, events, certificates, blocked clients and waiting changes, and follow an address through the web server |
-| Prepare changes | Also publish, change and delete services, addresses and ports, choose which service of an entry point gets unknown names, test an application in your network, and discard what is prepared. Nothing reaches visitors: the changes wait on the **Changes** page |
+| Prepare changes | Also publish, change and delete services, addresses and ports, choose which service of an entry point gets unknown names, test an application in your network, and discard what is prepared. Nothing reaches visitors: the changes wait on the **Changes** page. The title of a service cannot be changed, because the sign-in and status pages show it at once |
 | Apply changes | Also apply what was reviewed, undo it, create DNS records and delete those the manager created, block and unblock clients, and pause a server |
 
 Changes applied by an assistant are always on trial. All sites are checked before
@@ -45,7 +45,11 @@ the manager or in Telegram within the given time (10 minutes by default). An
 assistant cannot press it, unless you switch on **May keep changes without you**
 next to the keys: useful when you can only reach the assistant, but then nothing
 returns by itself after a mistake that the check of the sites does not see.
-Blocking clients, pausing servers and DNS records work at once.
+Blocking clients, pausing servers, titles and DNS records work at once.
+
+If somebody changed the configuration file by hand, an assistant does not
+overwrite it: the owner applies on the **Changes** page, which shows the
+difference.
 
 "Publish the wiki on 10.0.0.5:8080 as wiki.example.com" is enough when a
 certificate covers the name and the manager may
@@ -64,7 +68,8 @@ certificate covers the name and the manager may
 - Never shown: passwords, private keys, DNS tokens, access keys and the text of
   your own directives. An error message of the web server may quote the line it
   complains about.
-- Not possible at all: publishing the manager's own ports, changing the web server itself, certificates, users,
+- Not possible at all: publishing the manager's own ports (for their numbers an
+  application has to be given by its IP address, not by a name), changing the web server itself, certificates, users,
   settings, keys and copies.
 - Requests contain text written by strangers, who may try to talk an assistant
   into something. The assistant is told so, but that is no guarantee. Give the

@@ -76,7 +76,8 @@ The signing key is kept in `data/portal/`. It is part of encrypted copies.
 Give the page a name such as `status.example.com` in **People, Public pages**
 and tick the services to show in the last column of the table. Everybody can
 open it without signing in. It shows the names for people, the current state
-and availability by day, and never addresses, servers or figures.
+and availability by day, and never addresses, servers or figures. A title and
+the tick act at once; everything else is shown once it is applied.
 
 Both pages are served by the manager on `127.0.0.1:8405` and published by the
 web server. If the whole server is down, so is the status page.

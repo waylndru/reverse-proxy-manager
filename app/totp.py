@@ -27,6 +27,8 @@ def code_at(secret: str, step: int) -> str:
 
 def matching_step(secret: str, code: str, now: float | None = None) -> int | None:
     """Accept the neighbouring codes too: phone clocks are rarely exact."""
+    if not code.isascii():
+        return None  # digits of other scripts pass isdigit() and cannot be compared
     current = int(time.time() if now is None else now) // STEP
     for step in (current, current - 1, current + 1):
         if hmac.compare_digest(code_at(secret, step), code):
@@ -51,7 +53,7 @@ def new_recovery_codes() -> tuple[list[str], str]:
 def verify(user: models.User, value: str) -> str | None:
     """Check a code and spend it; returns "code", "recovery" or None."""
     value = value.strip().lower().replace(" ", "")
-    if value.isdigit() and len(value) == 6:
+    if value.isascii() and value.isdigit() and len(value) == 6:
         step = matching_step(user.totp_secret, value)
         if step is None or step <= user.totp_last_step:
             return None

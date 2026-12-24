@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from .. import assistant, auth, journal, mcp, models, schemas, trace
 from ..database import get_db
+from ..safety import names_match
 
 router = APIRouter()
 
@@ -44,7 +45,12 @@ def update_assistants(body: schemas.AssistantSettings, db: Session = Depends(get
         names = {
             (rule.match_value if rule.rule_type == "host" else rule.match_host or "").lower() for rule in rules
         }
-        if body.host in names or body.host in {values.get("portal_host"), values.get("status_host")}:
+        # Names that are passed on encrypted never get as far as the manager.
+        passed = any(
+            names_match(name.lower(), body.host) for route in db.query(models.PassthroughRoute).join(models.Frontend)
+            .filter(models.Frontend.bind_port == 443) for name in route.domains
+        )
+        if passed or body.host in names or body.host in {values.get("portal_host"), values.get("status_host")}:
             raise HTTPException(400, f"'{body.host}' is already in use; assistants need an address of their own")
     row = db.query(models.GlobalConfig).filter_by(key="mcp_host").first()
     if row:
