@@ -35,7 +35,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="3.2.2")
+app = FastAPI(title="Reverse Proxy Manager", version="4.0.0")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
@@ -83,7 +83,7 @@ def _security_headers(response, path: str) -> None:
     elif path.startswith("/static/"):
         # Revalidate, so an update never mixes old scripts with a new page.
         response.headers["Cache-Control"] = "no-cache"
-    if os.environ.get("HPM_HSTS", "").lower() in {"1", "true", "yes"}:
+    if os.environ.get("RPM_HSTS", "").lower() in {"1", "true", "yes"}:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
@@ -141,7 +141,7 @@ app.add_middleware(Compression, minimum_size=1000, compresslevel=5)
 @app.on_event("startup")
 def startup():
     init_db()
-    if os.environ.get("HPM_DISABLE_ACME_SERVER", "").lower() not in {"1", "true", "yes"}:
+    if os.environ.get("RPM_DISABLE_ACME_SERVER", "").lower() not in {"1", "true", "yes"}:
         threading.Thread(target=acme_server.start_acme_server, daemon=True).start()
     db = next(get_db())
     for key, value in models.DEFAULT_SETTINGS.items():
@@ -152,7 +152,7 @@ def startup():
     restore.record_live_state_if_unchanged(db)
     db.close()
     changes.start_guard()
-    if os.environ.get("HPM_DISABLE_COLLECTORS", "").lower() not in {"1", "true", "yes"}:
+    if os.environ.get("RPM_DISABLE_COLLECTORS", "").lower() not in {"1", "true", "yes"}:
         notify.start()
         guard.start()
         access_log.start()

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models, schemas
+from .. import models, schemas, storage
 from ..config_parser import parse_haproxy_config, read_current_config
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
@@ -71,7 +71,7 @@ def _attach_certificate(db: Session, frontend: models.Frontend, path: str | None
         match = re.fullmatch(r"set-(\d+)-[a-f0-9]{16}\.txt", Path(path).name)
         if (
             match
-            and Path(path).parent == haproxy.CRT_LIST_DIR
+            and Path(path).parent == storage.CRT_LIST_DIR
             and db.get(models.CertificateSet, int(match[1]))
         ):
             frontend.certificate_set_id = int(match[1])

@@ -1,7 +1,7 @@
 # Authentication and account recovery
 
-Reverse Proxy Manager requires a server-side owner account before the Web UI can be
-used. Account creation and emergency recovery are deliberately available only
+Reverse Proxy Manager requires a server-side owner account before the Web UI can
+be used. Account creation and emergency recovery are deliberately available only
 from the server console; the login page does not advertise a recovery path.
 
 The first authentication release supports one `owner` account. The database
@@ -14,14 +14,14 @@ The interactive installer offers to create the owner. An unattended
 installation remains inaccessible until an administrator runs:
 
 ```bash
-sudo haproxy-managerctl user create
+sudo reverse-proxy-managerctl user create
 ```
 
 The command prompts for the username, display name and password. Username and
 display name can be supplied explicitly:
 
 ```bash
-sudo haproxy-managerctl user create \
+sudo reverse-proxy-managerctl user create \
   --username admin \
   --display-name "Administrator"
 ```
@@ -56,8 +56,8 @@ requests additionally require a matching CSRF token.
 
 After a successful login, the server sets:
 
-- `hpm_session` — an `HttpOnly`, `SameSite=Strict` opaque session cookie;
-- `hpm_csrf` — a `SameSite=Strict` CSRF cookie whose value must also be sent in
+- `rpm_session` — an `HttpOnly`, `SameSite=Strict` opaque session cookie;
+- `rpm_csrf` — a `SameSite=Strict` CSRF cookie whose value must also be sent in
   the `X-CSRF-Token` header for writes.
 
 Only hashes of the opaque session and CSRF tokens are stored in SQLite.
@@ -67,9 +67,9 @@ Sessions have:
 - a twelve-hour idle timeout;
 - a five-minute database touch interval to avoid a write on every request.
 
-Set `HPM_COOKIE_SECURE=true` in `/etc/default/haproxy-manager` when the manager
-is always reached through HTTPS. With the default `auto` value, the `Secure`
-cookie flag follows the request scheme.
+Set `RPM_COOKIE_SECURE=true` in `/etc/default/reverse-proxy-manager` when the
+manager is always reached through HTTPS. With the default `auto` value, the
+`Secure` cookie flag follows the request scheme.
 
 ## Login throttling
 
@@ -97,26 +97,27 @@ forgotten after 24 hours without failures. `user reset-password` and
 `user unlock` clear the counters of all addresses:
 
 ```bash
-sudo haproxy-managerctl user unlock admin
+sudo reverse-proxy-managerctl user unlock admin
 ```
 
 Behind a reverse proxy every client would share the proxy's address. List the
-proxy in `HPM_TRUSTED_PROXIES` so that its `X-Forwarded-For` header is used.
+proxy in `RPM_TRUSTED_PROXIES` so that its `X-Forwarded-For` header is used.
 The header is ignored from any other source.
 
 ## HTTPS
 
 The production service (`python -m app.server`) serves HTTPS by default. It is
-configured in `/etc/default/haproxy-manager`; restart the service afterwards:
+configured in `/etc/default/reverse-proxy-manager`; restart the service
+afterwards:
 
 | Variable | Meaning |
 | --- | --- |
-| `HPM_TLS` | `true` (default) or `false` for plain HTTP |
-| `HPM_TLS_CERT`, `HPM_TLS_KEY` | PEM chain and key to use, readable by the service account |
-| `HPM_HOST` | Listen address, default `0.0.0.0` |
-| `HPM_TRUSTED_PROXIES` | Comma-separated reverse-proxy addresses |
+| `RPM_TLS` | `true` (default) or `false` for plain HTTP |
+| `RPM_TLS_CERT`, `RPM_TLS_KEY` | PEM chain and key to use, readable by the service account |
+| `RPM_HOST` | Listen address, default `0.0.0.0` |
+| `RPM_TRUSTED_PROXIES` | Comma-separated reverse-proxy addresses |
 
-Without `HPM_TLS_CERT` a self-signed certificate is created in `data/tls/` and
+Without `RPM_TLS_CERT` a self-signed certificate is created in `data/tls/` and
 replaced at service start when it expires within 30 days. Browsers show a
 warning for it; compare the fingerprint printed by the installer.
 
@@ -143,19 +144,19 @@ sessions are retained or revoked according to the selected option.
 
 **Settings, Account** connects any authenticator application by scanning a
 picture. After that the login asks for a six-digit code as well. A code works
-once. Eight recovery codes are shown a single time during setup, and each of them
-replaces one code from the phone.
+once. Eight recovery codes are shown a single time during setup, and each of
+them replaces one code from the phone.
 
 If both the phone and the recovery codes are lost, use the server console:
 
 ```bash
-sudo haproxy-managerctl user disable-second-factor admin
+sudo reverse-proxy-managerctl user disable-second-factor admin
 ```
 
 ## Accounts of visitors
 
-People added on the **People** page can open services behind the sign-in page and
-nothing else. They are stored apart from the owner and cannot sign in to the
+People added on the **People** page can open services behind the sign-in page
+and nothing else. They are stored apart from the owner and cannot sign in to the
 manager. See [Protection, sign-in page and status page](ACCESS.md).
 
 ## Lost-password recovery
@@ -163,7 +164,7 @@ manager. See [Protection, sign-in page and status page](ACCESS.md).
 Run the reset from a trusted server console:
 
 ```bash
-sudo haproxy-managerctl user reset-password admin
+sudo reverse-proxy-managerctl user reset-password admin
 ```
 
 The command validates the new password, clears the failed-attempt counter and
@@ -173,8 +174,8 @@ revocation.
 For automation or an unambiguous incident-response procedure:
 
 ```bash
-sudo haproxy-managerctl user reset-password admin --revoke-sessions
-sudo haproxy-managerctl user reset-password admin --keep-sessions
+sudo reverse-proxy-managerctl user reset-password admin --revoke-sessions
+sudo reverse-proxy-managerctl user reset-password admin --keep-sessions
 ```
 
 For a suspected credential compromise, use `--revoke-sessions`.
@@ -184,7 +185,7 @@ For a suspected credential compromise, use `--revoke-sessions`.
 Authentication events are stored in the `security_events` table inside:
 
 ```text
-/opt/haproxy-manager/data/haproxy_manager.db
+/opt/reverse-proxy-manager/data/reverse_proxy_manager.db
 ```
 
 Recorded event types currently include:
@@ -193,26 +194,30 @@ Recorded event types currently include:
 - `profile_changed`;
 - `password_change_failed`, `password_changed`, `password_reset_cli`;
 - `session_revoked`, `sessions_revoked_cli`;
-- `user_created_cli`, `user_unlocked_cli`.
+- `user_created_cli`, `user_unlocked_cli`;
+- `second_factor_enabled`, `second_factor_disabled`, `second_factor_failed`,
+  `second_factor_change_failed`, `second_factor_disabled_cli`;
+- `portal_login`, `portal_login_failed` for visitors on the sign-in page.
 
 Read them without opening SQLite directly:
 
 ```bash
-sudo haproxy-managerctl audit list
-sudo haproxy-managerctl audit list --username admin
-sudo haproxy-managerctl audit list --event login_failed --limit 100
-sudo haproxy-managerctl audit list --verbose --json
+sudo reverse-proxy-managerctl audit list
+sudo reverse-proxy-managerctl audit list --username admin
+sudo reverse-proxy-managerctl audit list --event login_failed --limit 100
+sudo reverse-proxy-managerctl audit list --verbose --json
 ```
 
-See [CLI reference](CLI.md) for every option and [Logging and diagnostics](LOGGING.md)
-for application, HAProxy, Certbot and system-service logs.
+See [CLI reference](CLI.md) for every option and
+[Logging and diagnostics](LOGGING.md) for application, web server, Certbot and
+system-service logs.
 
 ## Security boundaries
 
 - The CLI wrapper is root-only and switches to the unprivileged
-  `haproxy-manager` service account for database access.
-- Web authentication never writes or applies the HAProxy configuration.
+  `reverse-proxy-manager` service account for database access.
+- Web authentication never writes or applies the web server configuration.
 - Frontend/backend edits continue to change only desired state. The live
-  HAProxy configuration changes only after an explicit Apply action.
+  configuration changes only after an explicit Apply action.
 - Do not expose the manager's port to an untrusted network. Restrict it to a
   management network or VPN even when HTTPS is enabled.

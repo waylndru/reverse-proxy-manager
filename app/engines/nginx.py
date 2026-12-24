@@ -10,13 +10,13 @@ import re
 
 from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names, dns_name_matches
-from ..haproxy import RDP_TIMEOUT, _internal_tls_port, _target, alt_svc
+from ..topology import RDP_TIMEOUT, alt_svc, internal_tls_port, target
 from .extras import ALWAYS, Answer, Condition, HeaderChange, milliseconds
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
 
-BLOCKED_HTTP = "# hpm:blocked-http"
-BLOCKED_STREAM = "# hpm:blocked-stream"
-AUTH_PATH = "/.hpm-auth"
+BLOCKED_HTTP = "# rpm:blocked-http"
+BLOCKED_STREAM = "# rpm:blocked-stream"
+AUTH_PATH = "/.rpm-auth"
 NOWHERE = "127.0.0.1:9"  # discard: refuses at once
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 MAX_WORKER_CONNECTIONS = 20_000
@@ -38,7 +38,7 @@ def quote(text: str, variables: bool = False) -> str:
     """A quoted string. A dollar sign can only be written through a variable."""
     text = text.replace("\\", "\\\\").replace('"', '\\"')
     if not variables:
-        text = text.replace("$", "${hpm_dollar}")
+        text = text.replace("$", "${rpm_dollar}")
     return f'"{text}"'
 
 
@@ -51,7 +51,7 @@ def _expression(parts: tuple) -> str:
     text = ""
     for part in parts:
         if isinstance(part, str):
-            text += part.replace("$", "${hpm_dollar}")
+            text += part.replace("$", "${rpm_dollar}")
         else:
             kind = part[1]
             text += (
@@ -72,7 +72,7 @@ class Writer:
     def _variable(self, key: object, lines) -> str:
         """Define a mapping once and return the variable that holds its result."""
         if key not in self._variables:
-            name = f"$hpm_v{len(self._variables) + 1}"
+            name = f"$rpm_v{len(self._variables) + 1}"
             self._variables[key] = name
             self.maps += [line.replace("@", name, 1) if index == 0 else line for index, line in enumerate(lines)]
         return self._variables[key]
@@ -125,13 +125,13 @@ class Writer:
         return [f"if ({variable}) {{", f"    {action}", "}"] if variable else [action]
 
     def page_path(self, answer: Answer) -> str:
-        return f"/.hpm-page-{self.pages.setdefault(answer, len(self.pages) + 1)}"
+        return f"/.rpm-page-{self.pages.setdefault(answer, len(self.pages) + 1)}"
 
     def page(self, answer: Answer, owner: str = "") -> list[str]:
         """The parser takes at most 4 KB per parameter, so long pages are joined from pieces."""
         lines = [f"location = {self.page_path(answer)} {{", "    internal;"]
         if owner:
-            lines.append(f"    set $hpm_be {quote(owner)};")
+            lines.append(f"    set $rpm_be {quote(owner)};")
         lines.append(f"    default_type {quote(answer.content_type)};")
         lines += [f"    add_header {name} {_expression(value)} always;" for name, value in answer.headers]
         if answer.headers and self.alt_svc:
@@ -148,8 +148,8 @@ class Writer:
                 piece = ""
         pieces.append(piece)
         for index, piece in enumerate(pieces):
-            lines.append(f"    set $hpm_part{index} {quote(piece)};")
-        text = "".join(f"$hpm_part{index}" for index in range(len(pieces)))
+            lines.append(f"    set $rpm_part{index} {quote(piece)};")
+        text = "".join(f"$rpm_part{index}" for index in range(len(pieces)))
         return [*lines, f'    return {answer.status} "{text}";', "}"]
 
     # --- services ------------------------------------------------------------
@@ -179,8 +179,8 @@ class Writer:
             if server.weight == 0:
                 options += " down"
             lines.append(
-                f"    server {_target(server.address, server.port)}{options}; "
-                f"# hpm:{service.name}/{server.name}"
+                f"    server {target(server.address, server.port)}{options}; "
+                f"# rpm:{service.name}/{server.name}"
             )
         if backend.mode == "http":
             lines += ["    keepalive 16;", "    keepalive_timeout 30s;"]
@@ -234,27 +234,27 @@ class Writer:
     def service(self, service: Service, site: Site) -> list[str]:
         """The inside of a location that leads to a service."""
         backend, plan = service.backend, self.plan
-        lines = [f"set $hpm_be {quote(service.name)};"]
+        lines = [f"set $rpm_be {quote(service.name)};"]
         if backend.networks:
             lines += [*(f"allow {network};" for network in backend.networks), "deny all;"]
         if backend.rate_limit:
-            lines.append(f"limit_req zone=hpm_rate_{backend.id} burst={max(1, backend.rate_limit)} nodelay;")
+            lines.append(f"limit_req zone=rpm_rate_{backend.id} burst={max(1, backend.rate_limit)} nodelay;")
         if service.asks:
             lines += [
                 f"auth_request {AUTH_PATH}-{backend.id};",
-                "auth_request_set $hpm_sign_in $upstream_http_x_hpm_location;",
-                "auth_request_set $hpm_user $upstream_http_remote_user;",
-                "error_page 401 = @hpm_sign_in;",
+                "auth_request_set $rpm_sign_in $upstream_http_x_rpm_location;",
+                "auth_request_set $rpm_user $upstream_http_remote_user;",
+                "error_page 401 = @rpm_sign_in;",
             ]
         page = service.page
         if page or not service.servers and not service.native:
             page = page or Answer(ALWAYS, 503)
-            return [*lines, f"try_files /.hpm-none {self.page_path(page)};"]
-        headers = {"Host": "$http_host", "Upgrade": "$http_upgrade", "Connection": "$hpm_connection"}
+            return [*lines, f"try_files /.rpm-none {self.page_path(page)};"]
+        headers = {"Host": "$http_host", "Upgrade": "$http_upgrade", "Connection": "$rpm_connection"}
         if plan.portal and plan.portal.host:
-            headers["Cookie"] = "$hpm_cookie"
+            headers["Cookie"] = "$rpm_cookie"
         if backend.sso:
-            headers["Remote-User"] = "$hpm_user"
+            headers["Remote-User"] = "$rpm_user"
         if backend.auth_credentials:
             headers["Authorization"] = '""'
         response = self._header_changes(site.extras.headers, headers)
@@ -305,10 +305,10 @@ class Writer:
             f"    proxy_set_header Host {protection.CHECK_HOST};",
             '    proxy_set_header Content-Length "";',
             '    proxy_set_header Connection "";', '    proxy_set_header Upgrade "";',
-            f"    proxy_set_header X-Hpm-Service {service.backend.id};",
-            "    proxy_set_header X-Hpm-Host $http_host;",
-            "    proxy_set_header X-Hpm-Uri $request_uri;",
-            "    proxy_set_header X-Hpm-Method $request_method;",
+            f"    proxy_set_header X-Rpm-Service {service.backend.id};",
+            "    proxy_set_header X-Rpm-Host $http_host;",
+            "    proxy_set_header X-Rpm-Uri $request_uri;",
+            "    proxy_set_header X-Rpm-Method $request_method;",
             "    proxy_set_header X-Real-IP $remote_addr;",
             "}",
         ]
@@ -321,13 +321,13 @@ class Writer:
         if site.acme:
             address, port = site.acme_targets.get(host, ACME_ADDRESS)
             lines += [
-                f"location ^~ {ACME_PREFIX} {{", '    set $hpm_be "acme_challenge";',
-                "    proxy_set_header Host $http_host;", f"    proxy_pass http://{_target(address, port)};", "}",
+                f"location ^~ {ACME_PREFIX} {{", '    set $rpm_be "acme_challenge";',
+                "    proxy_set_header Host $http_host;", f"    proxy_pass http://{target(address, port)};", "}",
             ]
         if host in site.portal_hosts:
             address, port = protection.PORTAL_ADDRESS
             return [
-                *lines, "location / {", f'    set $hpm_be "{protection.PORTAL_BACKEND}";',
+                *lines, "location / {", f'    set $rpm_be "{protection.PORTAL_BACKEND}";',
                 "    proxy_set_header Host $http_host;", "    proxy_set_header X-Real-IP $remote_addr;",
                 f"    proxy_pass http://{address}:{port};", "}",
             ]
@@ -358,7 +358,7 @@ class Writer:
                 lines += self.page(service.page or Answer(ALWAYS, 503), service.name)
         if any(service.asks for service in used):
             lines += [
-                "location @hpm_sign_in {", "    if ($hpm_sign_in) {", "        return 302 $hpm_sign_in;", "    }", "    return 401;", "}",
+                "location @rpm_sign_in {", "    if ($rpm_sign_in) {", "        return 302 $rpm_sign_in;", "    }", "    return 401;", "}",
             ]
         return lines
 
@@ -386,8 +386,8 @@ class Writer:
         if site.passthrough:
             lines += ["set_real_ip_from 127.0.0.1;", "real_ip_header proxy_protocol;"]
         lines += [
-            f"set $hpm_fe {quote(frontend.name)};", 'set $hpm_be "";',
-            "if ($hpm_blocked) {", "    return 444;", "}",
+            f"set $rpm_fe {quote(frontend.name)};", 'set $rpm_be "";',
+            "if ($rpm_blocked) {", "    return 444;", "}",
         ]
         answers = [for_host(answer, host) for answer in site.answers] if host else site.answers
         answers = [answer for answer in answers if answer]
@@ -404,10 +404,10 @@ class Writer:
     def site(self, site: Site) -> list[str]:
         frontend = site.frontend
         if site.passthrough:
-            listen = f"127.0.0.1:{_internal_tls_port(frontend.id)}"
+            listen = f"127.0.0.1:{internal_tls_port(frontend.id)}"
         else:
             address = "" if frontend.bind_address in {"*", "0.0.0.0", ""} else frontend.bind_address.strip("[]")
-            listen = _target(address, frontend.bind_port) if address else str(frontend.bind_port)
+            listen = target(address, frontend.bind_port) if address else str(frontend.bind_port)
         options = ""
         if site.tls:
             options += " ssl http2"
@@ -440,25 +440,25 @@ class Writer:
     def dispatcher(self, site: Site) -> list[str]:
         """Shares a port between sites and connections that stay encrypted."""
         frontend = site.frontend
-        inside = f"hpm_tls_terminate_{frontend.id}"
+        inside = f"rpm_tls_terminate_{frontend.id}"
         lines = [
-            f"upstream {inside} {{", f"    server 127.0.0.1:{_internal_tls_port(frontend.id)};", "}",
+            f"upstream {inside} {{", f"    server 127.0.0.1:{internal_tls_port(frontend.id)};", "}",
         ]
         names = []
         for route in site.passthrough:
             port = passthrough_port(route.id)
             lines += [
-                f"upstream hpm_pt_tls_{route.id} {{", f"    server 127.0.0.1:{port};", "}",
+                f"upstream rpm_pt_tls_{route.id} {{", f"    server 127.0.0.1:{port};", "}",
                 "server {", f"    listen 127.0.0.1:{port} proxy_protocol;",
-                f"    proxy_pass {_target(route.target_address, route.target_port)};",
+                f"    proxy_pass {target(route.target_address, route.target_port)};",
                 *self._stream_timeouts(None), "}",
             ]
-            names += [f"    {name} hpm_pt_tls_{route.id};" for name in route.domains]
-        variable = f"$hpm_to_{frontend.id}"
+            names += [f"    {name} rpm_pt_tls_{route.id};" for name in route.domains]
+        variable = f"$rpm_to_{frontend.id}"
         return [
             *lines, *stream_log(frontend, variable), f"map $ssl_preread_server_name {variable} {{", "    hostnames;", f"    default {inside};", *names, "}",
             "server {", f"    listen {self._stream_address(frontend)};", "    ssl_preread on;", "    proxy_protocol on;",
-            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {variable};",
+            f"    access_log {LOG_TARGET} rpm_{frontend.id};", f"    proxy_pass {variable};",
             *self._stream_timeouts(None), "}", "",
         ]
 
@@ -466,7 +466,7 @@ class Writer:
     def _stream_address(frontend) -> str:
         if frontend.bind_address in {"*", "0.0.0.0", ""}:
             return str(frontend.bind_port)
-        return _target(frontend.bind_address.strip("[]"), frontend.bind_port)
+        return target(frontend.bind_address.strip("[]"), frontend.bind_port)
 
     def _stream_timeouts(self, service: Service | None) -> list[str]:
         return [
@@ -480,7 +480,7 @@ class Writer:
             return NOWHERE
         if not service.backend.networks:
             return service.name
-        return f"$hpm_gate_{service.backend.id}"
+        return f"$rpm_gate_{service.backend.id}"
 
     @staticmethod
     def _refusals(stream: Stream) -> list[str]:
@@ -525,7 +525,7 @@ class Writer:
             self.plan.note("different", "stream_certificates", frontend.name)
 
         target = self._stream_target
-        variable = f"$hpm_to_{frontend.id}"
+        variable = f"$rpm_to_{frontend.id}"
         source = "$ssl_server_name" if stream.tls else "$ssl_preread_server_name"
         first: dict[str, Service] = {}
         for route in stream.routes:
@@ -549,7 +549,7 @@ class Writer:
             lines += ["    proxy_ssl on;", *(f"    {line}" for line in options)]
         slowest = max(stream.services, key=lambda item: self.plan.timeout("tunnel", item))
         lines += [
-            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {variable};",
+            f"    access_log {LOG_TARGET} rpm_{frontend.id};", f"    proxy_pass {variable};",
             *self._stream_timeouts(slowest), *(f"    {line}" for line in stream.native.splitlines()), "}", "",
         ]
         return lines
@@ -564,7 +564,7 @@ class Writer:
             *stream_log(frontend, service.name), "server {",
             f"    listen {self._stream_address(frontend)} udp reuseport;",
             *(f"    allow {network};" for network in networks), *(["    deny all;"] if networks else []),
-            f"    access_log {LOG_TARGET} hpm_{frontend.id};", f"    proxy_pass {service.name};",
+            f"    access_log {LOG_TARGET} rpm_{frontend.id};", f"    proxy_pass {service.name};",
             f"    proxy_timeout {service.backend.udp_timeout}s;",
             *(f"    {line}" for text in (service.native, stream.native) for line in text.splitlines()), "}", "",
         ]
@@ -577,9 +577,9 @@ class Writer:
             if backend.mode != "tcp" or not backend.networks or not service.servers:
                 continue
             lines += [
-                f"geo $hpm_net_{backend.id} {{", "    default 0;",
+                f"geo $rpm_net_{backend.id} {{", "    default 0;",
                 *(f"    {network} 1;" for network in backend.networks), "}",
-                f"map $hpm_net_{backend.id} $hpm_gate_{backend.id} {{", f"    1 {service.name};",
+                f"map $rpm_net_{backend.id} $rpm_gate_{backend.id} {{", f"    1 {service.name};",
                 f"    default {NOWHERE};", "}",
             ]
         return [*lines, ""] if lines else []
@@ -593,18 +593,18 @@ def _indent(lines: list[str]) -> list[str]:
     return [f"    {line}" if line else "" for line in lines]
 
 
-LOG_FORMAT = """log_format hpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$hpm_fe","be":"$hpm_be",'
+LOG_FORMAT = """log_format rpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$rpm_fe","be":"$rpm_be",'
     '"to":"$upstream_addr","tls":"$https","status":"$status","bytes":"$bytes_sent","time":"$request_time",'
     '"wait":"$upstream_header_time","http":"$server_protocol","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
     '"path":"$request_uri"}';""".splitlines()
-LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=hpm"
-ACCESS_LOG = f"access_log {LOG_TARGET} hpm;"
+LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=rpm"
+ACCESS_LOG = f"access_log {LOG_TARGET} rpm;"
 
 
 def stream_log(frontend, target: str) -> list[str]:
     """Each listener names its target itself: ``set`` runs before the name is known here."""
     return [
-        f"""log_format hpm_{frontend.id} escape=json '{{"type":"{frontend.mode}","ip":"$remote_addr","fe":"{frontend.name}",'""",
+        f"""log_format rpm_{frontend.id} escape=json '{{"type":"{frontend.mode}","ip":"$remote_addr","fe":"{frontend.name}",'""",
         f"""    '"be":"{target}","to":"$upstream_addr","tls":"$ssl_protocol","status":"$status",'""",
         """    '"bytes":"$bytes_sent","in":"$bytes_received","time":"$session_time","wait":"$upstream_connect_time"}';""",
     ]
@@ -633,30 +633,30 @@ def generate(plan: Plan) -> str:
         "ssl_protocols TLSv1.2 TLSv1.3;",
         "ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
         "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;",
-        "ssl_session_cache shared:hpm:5m;", "ssl_session_timeout 1h;", "limit_req_status 429;",
+        "ssl_session_cache shared:rpm:5m;", "ssl_session_timeout 1h;", "limit_req_status 429;",
         "",
-        "geo $hpm_dollar {", '    default "$";', "}",
-        "geo $hpm_blocked {", "    default 0;", f"    {BLOCKED_HTTP}", "}",
-        "map $http_upgrade $hpm_connection {", "    default upgrade;", "    '' '';", "}",
+        "geo $rpm_dollar {", '    default "$";', "}",
+        "geo $rpm_blocked {", "    default 0;", f"    {BLOCKED_HTTP}", "}",
+        "map $http_upgrade $rpm_connection {", "    default upgrade;", "    '' '';", "}",
     ]
     if plan.portal and plan.portal.host:
         # Applications must never see the pass that opens all the others.
         http += [
-            "map $http_cookie $hpm_cookie {", "    default $http_cookie;",
-            f'    "~^(?<hpm_before>(?:.*;\\\\s*)?){passes.COOKIE}=[^;]*(?:;\\\\s*(?<hpm_after>.*))?$" $hpm_before$hpm_after;', "}",
+            "map $http_cookie $rpm_cookie {", "    default $http_cookie;",
+            f'    "~^(?<rpm_before>(?:.*;\\\\s*)?){passes.COOKIE}=[^;]*(?:;\\\\s*(?<rpm_after>.*))?$" $rpm_before$rpm_after;', "}",
         ]
     http += writer.maps
     http += [
-        f"limit_req_zone $binary_remote_addr zone=hpm_rate_{service.backend.id}:2m rate={service.backend.rate_limit}r/m;"
+        f"limit_req_zone $binary_remote_addr zone=rpm_rate_{service.backend.id}:2m rate={service.backend.rate_limit}r/m;"
         for service in http_services if service.backend.rate_limit
     ]
     http += ["", *(line for service in http_services for line in writer.upstream(service)), *sites]
 
     if any(site.http3 for site in plan.sites):
         # With HTTP/3 the name only arrives as :authority, which leaves $http_host empty.
-        http = [line.replace("$http_host", "$hpm_host") for line in http] + [
-            "map $server_port $hpm_authority {", "    443 $host;", "    default $host:$server_port;", "}",
-            "map $http_host $hpm_host {", "    '' $hpm_authority;", "    default $http_host;", "}",
+        http = [line.replace("$http_host", "$rpm_host") for line in http] + [
+            "map $server_port $rpm_authority {", "    443 $host;", "    default $host:$server_port;", "}",
+            "map $http_host $rpm_host {", "    '' $rpm_authority;", "    default $http_host;", "}",
         ]
 
     streams = [service for service in plan.services.values() if service.backend.mode != "http"]
@@ -702,7 +702,7 @@ def generate_datagrams(plan: Plan) -> str:
     ])
 
 
-SERVER_LINE = re.compile(r"^(\s*server .+?)( down)?; # hpm:(\S+)$")
+SERVER_LINE = re.compile(r"^(\s*server .+?)( down)?; # rpm:(\S+)$")
 
 
 def activate(config: str, blocked: list[str], down: set[str]) -> str:
@@ -711,7 +711,7 @@ def activate(config: str, blocked: list[str], down: set[str]) -> str:
     for line in config.split("\n"):
         match = SERVER_LINE.match(line)
         if match and match[3] in down:
-            line = f"{match[1]} down; # hpm:{match[3]}"
+            line = f"{match[1]} down; # rpm:{match[3]}"
         indent = line[: len(line) - len(line.lstrip())]
         if line.strip() == BLOCKED_HTTP:
             lines += [f"{indent}{address} 1;" for address in blocked]

@@ -1,7 +1,7 @@
 """Looks at published sites the way visitors see them.
 
 An open port proves little: the application behind it may answer every request
-with an error. Each site is therefore opened through HAProxy once a minute, and
+with an error. Each site is therefore opened through the web server once a minute, and
 the answers given to real visitors count as well.
 """
 
@@ -22,7 +22,7 @@ FAILURES_BEFORE_EVENT = 2
 
 
 def _behind_a_gate(db: Session, item: dict, result: dict) -> dict:
-    """HAProxy answers for a protected service itself, so ask the service."""
+    """The web server answers for a protected service itself, so ask the service."""
     backend = db.get(models.Backend, item["backend_id"]) if item.get("backend_id") else None
     if not backend or not (backend.sso or backend.auth_credentials or backend.networks):
         return result
@@ -133,7 +133,7 @@ def slower_than_usual() -> dict[str, dict]:
     """Services whose answers take several times longer than in the last week."""
     result = {}
     for name, (current, requests, usual) in journal.response_times(WINDOW_SECONDS).items():
-        if name.startswith(("*", "in:", "hpm_", "site:")) or requests < 20 or len(usual) < 24:
+        if name.startswith(("*", "in:", "rpm_", "site:")) or requests < 20 or len(usual) < 24:
             continue
         if collector.snapshot["proxies"].get(name, {}).get("backend", {}).get("mode", "http") != "http":
             continue  # there it is the length of a session, and long ones are nothing bad

@@ -9,7 +9,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app import changes, config_parser, engines, haproxy, models, schemas, trace
+from app import changes, config_parser, engines, models, schemas, trace
+from app.engines import haproxy
 from app.engines import health, logs, stats
 from app.routes import backends, frontends, services
 from tests.test_privileged_certificates import helper
@@ -129,7 +130,7 @@ class Http3Tests(DatagramFixture):
         entry = self.db.query(models.Frontend).filter_by(mode="http").first()
         certificate = models.Certificate(
             domain="shop.example.com", cert_type="custom", cert_path="/x/c.pem", key_path="/x/k.pem",
-            combined_path="/opt/haproxy-manager/data/certs/x/combined.pem",
+            combined_path="/opt/reverse-proxy-manager/data/certs/x/combined.pem",
         )
         self.db.add(certificate)
         self.db.flush()

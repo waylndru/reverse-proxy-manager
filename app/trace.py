@@ -229,7 +229,7 @@ def trace(db: Session, url: str, source: str = "", live: bool = True) -> dict:
 def _with_live(
     result: dict, frontend: models.Frontend, host: str, port: int, path: str, tls: bool, live: bool,
 ) -> dict:
-    """Add what HAProxy itself answers to the same request."""
+    """Add what the web server itself answers to the same request."""
     if live and frontend.mode == "http":
         result["live"] = sitecheck.probe(
             sitecheck.local_address(frontend.bind_address), port,

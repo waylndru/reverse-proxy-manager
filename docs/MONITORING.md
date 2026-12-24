@@ -4,17 +4,17 @@
 
 | Source | Used for | Appears |
 | --- | --- | --- |
-| `/run/haproxy/haproxy-manager.sock` | State, rates, sessions, server checks | After the first apply |
+| HAProxy socket `/run/haproxy/reverse-proxy-manager.sock` | State, rates, sessions, server checks | After the first apply |
 | HAProxy statistics page on localhost | The same, with less detail | Until then, if the page is enabled |
 | Access log copy, UDP `127.0.0.1:8403` | Requests page, traffic by host name | After the first apply |
 
 nginx and Caddy have no such socket. For them requests and bytes are counted
 from the access log, open connections come from the system, and the manager
-checks the servers itself: three failures take a server out, two answers bring it
-back. UDP ports are counted and checked this way for HAProxy too.
+checks the servers itself: three failures take a server out, two answers bring
+it back. UDP ports are counted and checked this way for HAProxy too.
 
-The socket has the `user` level: it can read statistics and nothing else.
-Draining or stopping a server goes through the privileged helper.
+The HAProxy socket has the `user` level: it can read statistics and nothing
+else. Draining or stopping a server goes through the privileged helper.
 
 The manager reads statistics every 2 seconds while somebody is watching and
 every 10 seconds otherwise.
@@ -22,9 +22,9 @@ every 10 seconds otherwise.
 ## When a service counts as working
 
 A server that accepts connections may still answer every request with an error.
-So the manager opens every published site through the web server once a minute, and
-also counts the answers real visitors get. For a service behind a sign-in or a
-network limit it asks the server directly.
+So the manager opens every published site through the web server once a minute,
+and also counts the answers real visitors get. For a service behind a sign-in or
+a network limit it asks the server directly.
 
 - **Not answering**: no server passes its check, or the site gives no answer.
 - **Answers with an error**: the site returns a 5xx code twice in a row, or most
@@ -74,10 +74,10 @@ be switched on.
 ### Telegram buttons
 
 With **Let the bot take commands** switched on, the bot understands `/status`,
-`/services`, `/blocked` and `/undo`, and asks whether to keep a change that waits
-for confirmation. It obeys only the configured chat, so anybody who can write
-there can close services: use a private chat. The manager asks Telegram for new
-messages itself, no port has to be open.
+`/services`, `/blocked` and `/undo`, and asks whether to keep a change that
+waits for confirmation. It obeys only the configured chat, so anybody who can
+write there can close services: use a private chat. The manager asks Telegram
+for new messages itself, no port has to be open.
 
 ## Applying with a safety net
 
@@ -93,8 +93,9 @@ messages itself, no port has to be open.
 ## Limits worth knowing
 
 - A password at the door is stored as SHA-512 crypt. HAProxy verifies it on
-  every request, which costs processor time on busy sites.
-- The request rate is counted per IPv4 address or full IPv6 address and starts
-  from zero after a reload.
+  every request, which costs processor time on busy sites. For nginx and Caddy
+  the manager verifies it and remembers a correct one for ten minutes.
+- The request rate is counted per IPv4 address or full IPv6 address. With
+  HAProxy it starts from zero after a reload.
 - Services behind TLS passthrough show connections only, because their requests
   are encrypted.

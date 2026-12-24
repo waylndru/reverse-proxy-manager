@@ -8,7 +8,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.routes import settings as settings_routes
-from app import haproxy, models, schemas
+from app import models, schemas, storage
+from app.engines import haproxy
 
 
 class StorageLifecycleTests(unittest.TestCase):
@@ -24,9 +25,9 @@ class StorageLifecycleTests(unittest.TestCase):
                 path.write_text(f"config {index}", encoding="utf-8")
                 os.utime(path, (100 - index, 100 - index))
 
-            with patch.object(haproxy, "BACKUP_DIR", backup_dir):
-                backups = haproxy.get_backups()
-                deleted = haproxy.prune_backups(5)
+            with patch.object(storage, "BACKUP_DIR", backup_dir):
+                backups = storage.get_backups()
+                deleted = storage.prune_backups(5)
 
             self.assertEqual(
                 [item["filename"] for item in backups],
@@ -63,9 +64,9 @@ class StorageLifecycleTests(unittest.TestCase):
             )
 
             with (
-                patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir),
-                patch.object(haproxy, "BACKUP_DIR", backup_dir),
-                patch.object(haproxy, "HAPROXY_CONFIG", str(live_config)),
+                patch.object(storage, "CRT_LIST_DIR", crt_list_dir),
+                patch.object(storage, "BACKUP_DIR", backup_dir),
+                patch.object(haproxy, "CONFIG", str(live_config)),
             ):
                 deleted = haproxy.cleanup_crt_lists()
 
@@ -80,10 +81,10 @@ class StorageLifecycleTests(unittest.TestCase):
         db = Session(engine)
         try:
             with (
-                patch.object(haproxy, "prune_backups", return_value=7) as prune,
+                patch.object(storage, "prune_backups", return_value=7) as prune,
                 patch.object(haproxy, "cleanup_crt_lists", return_value=3),
                 patch.object(
-                    haproxy,
+                    storage,
                     "storage_summary",
                     return_value={
                         "config_backup_count": 5,

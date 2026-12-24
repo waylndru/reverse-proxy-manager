@@ -20,7 +20,7 @@ export function snapshotAt(timeline, index) {
     if (hosts.some(host => standing(host) === false) || (errors * timeline.step >= 5 && errors >= rate / 2)) trouble[backend.name] = { kind: 'answers' };
   }
   for (const route of store.passthrough) {
-    const name = `hpm_pt_tls_${route.id}`;
+    const name = `rpm_pt_tls_${route.id}`;
     if (at(name, 'req') != null) proxies[name] = { backend: { rps: at(name, 'req'), cps: at(name, 'req') }, servers: { passthrough_target: { up: standing(name) } } };
   }
   return { ok: true, proxies, trouble, index, total: { rps: at('*', 'req'), out: at('*', 'bout') } };

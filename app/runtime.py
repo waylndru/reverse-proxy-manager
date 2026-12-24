@@ -13,7 +13,8 @@ from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
-from . import auth, engines, haproxy, metrics, models, protection
+from . import auth, engines, metrics, models, protection, storage
+from .engines import haproxy
 from .database import SessionLocal
 from .engines import applied
 from .engines.health import prober
@@ -54,7 +55,7 @@ def table_sizes() -> dict[str, int]:
 
 # What the administrator chose until the next apply, by "service/server".
 _chosen: dict[str, str] = {}
-CHOSEN_PATH = haproxy.DATA_DIR / "servers.json"
+CHOSEN_PATH = storage.DATA_DIR / "servers.json"
 
 
 def _load_chosen() -> None:

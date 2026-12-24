@@ -21,13 +21,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.lock
       - name: Check shell scripts
-        run: bash -n bootstrap.sh install.sh run.sh tests/install.sh scripts/haproxy-managerctl
+        run: bash -n bootstrap.sh install.sh run.sh tests/install.sh scripts/reverse-proxy-managerctl
       - name: Check browser JavaScript
         run: node tests/check_static_js.mjs
       - name: Parse Python sources
         run: |
           python -m compileall -q app tests
-          python -c 'compile(open("scripts/haproxy-manager-privileged").read(), "helper", "exec")'
+          python -c 'compile(open("scripts/reverse-proxy-manager-privileged").read(), "helper", "exec")'
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
@@ -40,7 +40,7 @@ jobs:
       matrix:
         include:
           - { system: "ubuntu:24.04", from: v2.0.0 }
-          - { system: "debian:12", from: v2.1.0 }
+          - { system: "debian:12", from: v3.2.2 }
           - { system: "debian:13", from: v2.2.0 }
     steps:
       - uses: actions/checkout@v7
@@ -53,4 +53,4 @@ jobs:
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /tmp:exec -v "$PWD:/source:ro" clean
           timeout 60 docker exec machine sh -c 'until systemctl list-units >/dev/null 2>&1; do sleep 1; done'
       - name: Install, update, break an update, change the web server
-        run: docker exec -e HPM_DISPOSABLE=yes machine timeout 1500 bash /source/tests/install.sh ${{ matrix.from }}
+        run: docker exec -e RPM_DISPOSABLE=yes machine timeout 1500 bash /source/tests/install.sh ${{ matrix.from }}

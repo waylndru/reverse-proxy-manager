@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-INSTALL_DIR="/opt/haproxy-manager"
-SERVICE_USER="haproxy-manager"
-SERVICE_GROUP="haproxy-manager"
+INSTALL_DIR="/opt/reverse-proxy-manager"
+SERVICE_USER="reverse-proxy-manager"
+SERVICE_GROUP="reverse-proxy-manager"
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PORT_ARG=""
 NON_INTERACTIVE=false
@@ -15,12 +15,25 @@ TLS_ARG=""
 BACKUP_DIR=""
 CHANGED=false
 FINISHED=false
-BACKUP_ROOT="/var/backups/haproxy-manager"
-ENV_FILE="/etc/default/haproxy-manager"
+BACKUP_ROOT="/var/backups/reverse-proxy-manager"
+ENV_FILE="/etc/default/reverse-proxy-manager"
 SERVER_USER="reverse-proxy-caddy"
 SERVER_LIBRARY="/usr/local/lib/reverse-proxy-manager"
 SERVER_ETC="/etc/reverse-proxy-manager"
 MIN_HAPROXY="2.6"
+# Version 3 and older used another name for everything; such an installation is
+# taken over. Nothing of it changes until the new service answers.
+OLD_NAME="haproxy-manager"
+OLD_DIR="/opt/$OLD_NAME"
+OLD_ENV="/etc/default/$OLD_NAME"
+OLD_BACKUPS="/var/backups/$OLD_NAME"
+OLD_DATABASE="haproxy_manager.db"
+MOVING=false
+MOVING_MARK="$INSTALL_DIR/.moving"  # holds the backup while a move is not finished
+PREVIOUS_SERVICE="reverse-proxy-manager"
+PREVIOUS_DIR="$INSTALL_DIR"
+PREVIOUS_ENV="$ENV_FILE"
+PREVIOUS_DATABASE="reverse_proxy_manager.db"
 MIN_PYTHON="3.10"
 
 usage() {
@@ -41,7 +54,7 @@ Options:
   --yes, -y            Confirm installation/update
   --help, -h           Show this help
 
-The installer always uses /opt/haproxy-manager. On updates it creates a backup
+The installer always uses /opt/reverse-proxy-manager. On updates it creates a backup
 and preserves data/, including the SQLite database, certificates and backups.
 If the new version does not start, the previous one is put back.
 EOF
@@ -98,15 +111,15 @@ done
 (( EUID == 0 )) || die "run this installer as root (for example: sudo bash install.sh)"
 
 required_files=(
-    app/main.py app/models.py app/schemas.py app/haproxy.py app/ssl_manager.py
+    app/main.py app/models.py app/schemas.py app/engines/haproxy.py app/storage.py app/topology.py app/legacy.py app/ssl_manager.py
     app/database.py app/migrations.py app/auth.py app/auth_routes.py app/cli.py
     app/config_parser.py app/certificate_sets.py app/privileged.py app/__init__.py
     app/restore.py app/server.py app/acme_server.py app/locks.py app/routes/__init__.py
     static/index.html static/css/app.css static/js/app.js static/js/core.js static/vendor/preact-htm.js
     static/css/portal.css static/js/map.js static/js/timebar.js static/fonts/onest-latin.woff2 static/fonts/onest-cyrillic.woff2
-    app/changes.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/haproxy-manager-privileged
-    scripts/haproxy-managerctl
-    deploy/haproxy-manager.service deploy/haproxy-manager.sudoers
+    app/changes.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/reverse-proxy-manager-privileged
+    scripts/reverse-proxy-managerctl
+    deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
     README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
     docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md
 )
@@ -114,7 +127,15 @@ for file in "${required_files[@]}"; do
     [[ -f "$SOURCE_DIR/$file" ]] || die "installation source is incomplete: missing $SOURCE_DIR/$file"
 done
 
-if [[ "$SOURCE_DIR" != "$INSTALL_DIR" &&
+if [[ -f "$OLD_DIR/app/main.py" && ( ! -f "$INSTALL_DIR/app/main.py" || -f "$MOVING_MARK" ) ]]; then
+    [[ "$SOURCE_DIR" != "$OLD_DIR" && "$SOURCE_DIR" != "$INSTALL_DIR" ]] ||
+        die "run the installer from another directory: the program moves from $OLD_DIR to $INSTALL_DIR"
+    MOVING=true
+    PREVIOUS_SERVICE="$OLD_NAME"
+    PREVIOUS_DIR="$OLD_DIR"
+    PREVIOUS_ENV="$OLD_ENV"
+    PREVIOUS_DATABASE="$OLD_DATABASE"
+elif [[ "$SOURCE_DIR" != "$INSTALL_DIR" &&
       -d "$INSTALL_DIR" &&
       -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" &&
       ! -f "$INSTALL_DIR/app/main.py" ]]; then
@@ -122,16 +143,16 @@ if [[ "$SOURCE_DIR" != "$INSTALL_DIR" &&
 fi
 
 EXISTING_PORT=""
-if [[ -r /etc/default/haproxy-manager ]]; then
-    EXISTING_PORT="$(sed -n 's/^PORT=\([0-9]\{1,5\}\)$/\1/p' /etc/default/haproxy-manager | head -n 1)"
+if [[ -r "$PREVIOUS_ENV" ]]; then
+    EXISTING_PORT="$(sed -n 's/^PORT=\([0-9]\{1,5\}\)$/\1/p' "$PREVIOUS_ENV" | head -n 1)"
 fi
 DEFAULT_PORT="${EXISTING_PORT:-8888}"
 PORT="${PORT_ARG:-$DEFAULT_PORT}"
 ACTION="Install"
-[[ -f "$INSTALL_DIR/app/main.py" ]] && ACTION="Update"
+[[ -f "$PREVIOUS_DIR/app/main.py" ]] && ACTION="Update"
 EXISTING_TLS=""
-if [[ -r /etc/default/haproxy-manager ]]; then
-    EXISTING_TLS="$(sed -n 's/^HPM_TLS=\(true\|false\)$/\1/p' /etc/default/haproxy-manager | head -n 1)"
+if [[ -r "$PREVIOUS_ENV" ]]; then
+    EXISTING_TLS="$(sed -n 's/^[A-Z]*_TLS=\(true\|false\)$/\1/p' "$PREVIOUS_ENV" | head -n 1)"
 fi
 TLS="${TLS_ARG:-$EXISTING_TLS}"
 
@@ -157,7 +178,7 @@ fi
     die "port must be an integer between 1 and 65535"
 
 if [[ "$ACTION" == "Update" && -n "$SERVER_ARG" ]]; then
-    die "--server is for new installations; use the Web UI or: haproxy-managerctl server use $SERVER_ARG"
+    die "--server is for new installations; use the Web UI or: reverse-proxy-managerctl server use $SERVER_ARG"
 fi
 if [[ -z "$TLS" ]]; then
     # An unattended update must not change the URL behind the administrator's back.
@@ -168,7 +189,7 @@ SCHEME=http
 
 CURRENT_MANAGER_PORT=false
 if [[ "$PORT" == "$EXISTING_PORT" ]] &&
-   systemctl is-active --quiet haproxy-manager 2>/dev/null; then
+   { systemctl is-active --quiet "$PREVIOUS_SERVICE" 2>/dev/null || [[ -f "$MOVING_MARK" ]]; }; then
     CURRENT_MANAGER_PORT=true
 fi
 if [[ "$CURRENT_MANAGER_PORT" == false ]] && command -v ss >/dev/null 2>&1; then
@@ -185,6 +206,9 @@ echo "Action:      $ACTION"
 echo "Install dir: $INSTALL_DIR"
 echo "Web UI:      $SCHEME, port $PORT"
 echo "Data:        preserved during updates"
+if [[ "$MOVING" == true ]]; then
+    echo "Moves from:  $OLD_DIR (its service, command and folders get the new name too)"
+fi
 
 if [[ "$ASSUME_YES" == false ]]; then
     printf '\nContinue? [Y/n] ' > /dev/tty
@@ -201,10 +225,10 @@ setting() {
 
 service_answers() {
     # Where the service listens, according to its settings file.
-    local host port scheme=http attempt
-    host="$(setting HPM_HOST)"
+    local host port scheme=http attempt ENV_FILE="${1:-$ENV_FILE}"
+    host="$(setting '[A-Z]*_HOST')"
     port="$(setting PORT)"
-    [[ "$(setting HPM_TLS)" == false ]] || scheme=https
+    [[ "$(setting '[A-Z]*_TLS')" == false ]] || scheme=https
     case "$host" in
         ""|0.0.0.0|::) host=127.0.0.1 ;;
         *:*) host="[$host]" ;;
@@ -220,23 +244,23 @@ service_answers() {
 
 install_system_files() {
     install -o root -g root -m 0755 \
-        "$INSTALL_DIR/scripts/haproxy-manager-privileged" \
-        /usr/local/sbin/haproxy-manager-privileged
-    visudo -cqf "$INSTALL_DIR/deploy/haproxy-manager.sudoers"
+        "$INSTALL_DIR/scripts/reverse-proxy-manager-privileged" \
+        /usr/local/sbin/reverse-proxy-manager-privileged
+    visudo -cqf "$INSTALL_DIR/deploy/reverse-proxy-manager.sudoers"
     install -o root -g root -m 0440 \
-        "$INSTALL_DIR/deploy/haproxy-manager.sudoers" \
-        /etc/sudoers.d/haproxy-manager
+        "$INSTALL_DIR/deploy/reverse-proxy-manager.sudoers" \
+        /etc/sudoers.d/reverse-proxy-manager
     install -o root -g root -m 0755 \
-        "$INSTALL_DIR/scripts/haproxy-managerctl" \
-        /usr/local/sbin/haproxy-managerctl
+        "$INSTALL_DIR/scripts/reverse-proxy-managerctl" \
+        /usr/local/sbin/reverse-proxy-managerctl
     install -o root -g root -m 0644 \
-        "$INSTALL_DIR/deploy/haproxy-manager.service" \
-        /etc/systemd/system/haproxy-manager.service
+        "$INSTALL_DIR/deploy/reverse-proxy-manager.service" \
+        /etc/systemd/system/reverse-proxy-manager.service
     # Before systemd 254 these options also forbid sudo, and with it the helper.
     if systemd-run --quiet --collect --wait --pipe -p User="$SERVICE_USER" -p LockPersonality=yes \
         grep -Eq '^NoNewPrivs:\s+1' /proc/self/status 2>/dev/null; then
         sed -Ei '/^(PrivateDevices|ProtectHostname|ProtectClock|ProtectKernel[A-Za-z]*|RestrictRealtime|LockPersonality|MemoryDenyWriteExecute|RestrictAddressFamilies|SystemCallArchitectures)=/d' \
-            /etc/systemd/system/haproxy-manager.service
+            /etc/systemd/system/reverse-proxy-manager.service
     fi
     # Older versions, which an unsuccessful update puts back, do not have these.
     if [[ -d "$INSTALL_DIR/deploy/units" ]]; then
@@ -260,9 +284,125 @@ install_system_files() {
     systemctl daemon-reload
 }
 
+# The configurations of the web servers, as far as there are any.
+server_configs() {
+    local file
+    for file in /etc/haproxy/haproxy.cfg "$SERVER_ETC"/{nginx,caddy,udp}/*.{conf,json}; do
+        [[ ! -f "$file" ]] || printf '%s\n' "$file"
+    done
+}
+
+reload_servers() {
+    local unit
+    for unit in haproxy reverse-proxy-{nginx,caddy,udp}; do
+        ! systemctl is-active --quiet "$unit" || systemctl reload "$unit" || return 1
+    done
+    # The program for RDP by name reads files that have moved. Remote Desktop
+    # clients connect again by themselves.
+    ! systemctl is-active --quiet reverse-proxy-rdp.service || systemctl restart reverse-proxy-rdp.service
+}
+
+# Files outside the program that the service reads by its group: own_files FROM TO
+own_files() {
+    local file
+    [[ ! -d /var/www/acme ]] || find /var/www/acme -group "$1" -exec chgrp "$2" {} +
+    for file in "$(setting RPM_TLS_CERT)" "$(setting RPM_TLS_KEY)"; do
+        [[ ! -f "$file" || "$(stat -Lc %G "$file")" != "$1" ]] || chgrp "$2" "$file"
+    done
+}
+
+# Everything outside the folder of the program that carries the old name.
+take_over() {
+    local file group files=()
+    mapfile -t files < <(server_configs)
+    echo "      Taking over the settings, the certificates and the configuration in use..."
+    # What somebody allowed the old account to read, such as a certificate of the Web UI.
+    for group in $(id -nG "$OLD_NAME" 2>/dev/null); do
+        [[ "$group" == "$OLD_NAME" ]] || usermod --append --groups "$group" "$SERVICE_USER"
+    done
+    own_files "$OLD_NAME" "$SERVICE_GROUP"
+    if [[ -d "/etc/letsencrypt/$OLD_NAME" ]]; then
+        cp -a "/etc/letsencrypt/$OLD_NAME" /etc/letsencrypt/reverse-proxy-manager
+    fi
+    for file in /etc/letsencrypt/renewal/*.conf; do
+        [[ ! -f "$file" ]] || python3 -I "$INSTALL_DIR/app/legacy.py" settings "$file"
+    done
+    if [[ -d "/etc/systemd/system/$OLD_NAME.service.d" ]]; then
+        cp -a "/etc/systemd/system/$OLD_NAME.service.d" /etc/systemd/system/reverse-proxy-manager.service.d
+        find /etc/systemd/system/reverse-proxy-manager.service.d -type f -name '*.conf' \
+            -exec python3 -I "$INSTALL_DIR/app/legacy.py" settings {} +
+        systemctl daemon-reload
+    fi
+    ((${#files[@]})) || return 0
+    python3 -I "$INSTALL_DIR/app/legacy.py" servers "$INSTALL_DIR/data" "${files[@]}"
+    for file in "${files[@]}"; do
+        # Readable for the manager as before; the files of Caddy keep their group.
+        [[ "$(stat -c %G "$file")" != "$OLD_NAME" ]] || chgrp "$SERVICE_GROUP" "$file"
+        case "$file" in
+            /etc/haproxy/*) ! systemctl is-active --quiet haproxy || haproxy -c -q -f "$file" ;;
+            */nginx/active.conf) ! systemctl is-active --quiet reverse-proxy-nginx || nginx -q -t -c "$file" ;;
+            */udp/active.conf) ! systemctl is-active --quiet reverse-proxy-udp || nginx -q -t -c "$file" ;;
+        esac
+    done
+    reload_servers
+}
+
+# The new service answers: what is left of the old one goes away. Nothing here may
+# undo a finished update, so a leftover is only reported.
+remove_old_name() {
+    set +e
+    rm -f -- "$MOVING_MARK"
+    systemctl disable --quiet "$OLD_NAME" 2>/dev/null
+    # Not part of the archive, and somebody may have work of their own in it.
+    [[ ! -e "$OLD_DIR/.git" ]] || mv "$OLD_DIR/.git" "$BACKUP_DIR/git"
+    rm -rf -- "/etc/systemd/system/$OLD_NAME.service" "/etc/systemd/system/$OLD_NAME.service.d" \
+        "/etc/sudoers.d/$OLD_NAME" "/usr/local/sbin/$OLD_NAME-privileged" "/usr/local/sbin/${OLD_NAME}ctl" \
+        "/etc/letsencrypt/renewal-hooks/deploy/$OLD_NAME" "/etc/letsencrypt/$OLD_NAME" \
+        "/run/$OLD_NAME.lock" "/run/haproxy/$OLD_NAME.sock" "$OLD_ENV" "$OLD_DIR"
+    systemctl daemon-reload
+    systemctl reset-failed "$OLD_NAME" 2>/dev/null
+    if [[ -d "$OLD_BACKUPS" ]]; then
+        find "$OLD_BACKUPS" -mindepth 1 -maxdepth 1 -exec mv -n -t "$BACKUP_ROOT" {} +
+        rmdir "$OLD_BACKUPS"
+    fi
+    # A program that still ends its last connections does not matter.
+    ! id "$OLD_NAME" >/dev/null 2>&1 || userdel --force "$OLD_NAME" 2>/dev/null
+    ! getent group "$OLD_NAME" >/dev/null || groupdel "$OLD_NAME"
+    set -e
+}
+
+# The other way round: the old installation was not touched, so only what was put
+# beside it and the shared files have to be undone.
+return_to_old_name() {
+    local failed=0
+    systemctl disable --quiet --now reverse-proxy-manager >/dev/null 2>&1
+    ! id "$SERVICE_USER" >/dev/null 2>&1 || own_files "$SERVICE_GROUP" "$OLD_NAME"
+    # First the files in use, and only then what they no longer need.
+    tar -xpzf "$BACKUP_DIR/system.tar.gz" -C / || return 1
+    systemctl daemon-reload
+    reload_servers || failed=1
+    if ((failed == 0)); then
+        rm -rf -- /etc/letsencrypt/reverse-proxy-manager "$INSTALL_DIR"
+    fi
+    rm -rf -- /etc/systemd/system/reverse-proxy-manager.service{,.d} \
+        /etc/sudoers.d/reverse-proxy-manager /usr/local/sbin/reverse-proxy-manager{-privileged,ctl} \
+        /etc/letsencrypt/renewal-hooks/deploy/reverse-proxy-manager "$ENV_FILE"
+    systemctl daemon-reload
+    ! id "$SERVICE_USER" >/dev/null 2>&1 || userdel --force "$SERVICE_USER" 2>/dev/null
+    if [[ "$WAS_ACTIVE" == true ]]; then
+        systemctl start "$OLD_NAME" && service_answers "$OLD_ENV" || failed=1
+    fi
+    return "$failed"
+}
+
 restore_previous() {
+    if [[ "$MOVING" == true ]]; then
+        # Inside a trap a bare "return" would give the status from before it.
+        return_to_old_name && return 0
+        return 1
+    fi
     # Files of the project, the database and the settings, exactly as they were.
-    systemctl stop haproxy-manager >/dev/null 2>&1
+    systemctl stop reverse-proxy-manager >/dev/null 2>&1
     local files="$BACKUP_DIR/restore"
     mkdir -p "$files" &&
         tar -xzf "$BACKUP_DIR/project.tar.gz" -C "$files" --exclude=./data &&
@@ -273,22 +413,24 @@ restore_previous() {
         rm -rf -- "$INSTALL_DIR/venv"
         mv "$INSTALL_DIR/venv.old" "$INSTALL_DIR/venv" || return 1
     fi
-    if [[ -f "$BACKUP_DIR/haproxy_manager.db" ]]; then
-        rm -f -- "$INSTALL_DIR"/data/haproxy_manager.db-{wal,shm,journal}
+    if [[ -f "$BACKUP_DIR/reverse_proxy_manager.db" ]]; then
+        rm -f -- "$INSTALL_DIR"/data/reverse_proxy_manager.db-{wal,shm,journal}
         install -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0600 \
-            "$BACKUP_DIR/haproxy_manager.db" "$INSTALL_DIR/data/haproxy_manager.db" || return 1
+            "$BACKUP_DIR/reverse_proxy_manager.db" "$INSTALL_DIR/data/reverse_proxy_manager.db" || return 1
     fi
     if [[ -f "$BACKUP_DIR/environment" ]]; then
         install -o root -g root -m 0644 "$BACKUP_DIR/environment" "$ENV_FILE" || return 1
     fi
     install_system_files || return 1
     [[ "$WAS_ACTIVE" == true ]] || return 0
-    systemctl restart haproxy-manager || return 1
+    systemctl restart reverse-proxy-manager || return 1
     service_answers
 }
 
 on_exit() {
     local status=$?
+    # A second Ctrl-C must not leave this half done.
+    trap '' INT TERM HUP
     [[ -z "$ENV_TMP" ]] || rm -f -- "$ENV_TMP"
     rm -rf -- "$INSTALL_DIR/venv.new"
     [[ "$FINISHED" == false ]] || return 0
@@ -305,9 +447,11 @@ on_exit() {
             echo "That did not work either. The previous version is in $BACKUP_DIR" >&2
         fi
     elif [[ "$WAS_ACTIVE" == true ]]; then
-        systemctl start haproxy-manager
+        systemctl start "$PREVIOUS_SERVICE"
         echo "The installed version was not changed." >&2
     fi
+    # It was empty before, or the installer would have refused to start.
+    [[ -f "$INSTALL_DIR/app/main.py" ]] || rm -rf -- "$INSTALL_DIR"
     exit "$status"
 }
 trap on_exit EXIT
@@ -316,6 +460,16 @@ trap 'exit 130' INT TERM HUP
 older_than() {
     [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" != "$2" ]]
 }
+
+if [[ -f "$MOVING_MARK" ]]; then
+    echo "The last move was interrupted; putting the old version back first..."
+    BACKUP_DIR="$(cat "$MOVING_MARK")"
+    [[ -f "$BACKUP_DIR/system.tar.gz" ]] || die "the backup $BACKUP_DIR is not complete"
+    ! systemctl is-enabled --quiet "$OLD_NAME" || WAS_ACTIVE=true
+    return_to_old_name || die "that did not work; the previous version is in $BACKUP_DIR"
+    WAS_ACTIVE=false
+    BACKUP_DIR=""
+fi
 
 echo "[1/9] Checking system packages..."
 export DEBIAN_FRONTEND=noninteractive
@@ -338,7 +492,12 @@ if ((${#missing[@]})); then
 fi
 certbot plugins 2>/dev/null | grep -q 'dns-cloudflare' ||
     die "Certbot Cloudflare plugin was installed but is not available"
-if command -v haproxy >/dev/null; then
+uses_haproxy() {
+    [[ "${SERVER_ARG:-haproxy}" == haproxy ]] &&
+        ! systemctl is-enabled --quiet reverse-proxy-nginx 2>/dev/null &&
+        ! systemctl is-enabled --quiet reverse-proxy-caddy 2>/dev/null
+}
+if uses_haproxy && command -v haproxy >/dev/null; then
     HAPROXY_VERSION="$(haproxy -v | sed -nE 's/^HA-?Proxy version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
     [[ -n "$HAPROXY_VERSION" ]] || die "cannot tell the version of HAProxy"
     ! older_than "$HAPROXY_VERSION" "$MIN_HAPROXY" ||
@@ -370,13 +529,15 @@ install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
     "$INSTALL_DIR/data/certs" \
     "$INSTALL_DIR/data/backups" \
     "$INSTALL_DIR/data/tmp"
-install -d -m 0755 /run/haproxy
+# Also without HAProxy: the service may write there once somebody installs it.
+install -d -m 0755 /run/haproxy /etc/haproxy
 # Written by Certbot (root), only read by the service.
-install -d -m 0750 -o root -g "$SERVICE_GROUP" \
+# While a move may still fail they stay with the old account.
+[[ "$MOVING" == true && -d /var/www/acme ]] || install -d -m 0750 -o root -g "$SERVICE_GROUP" \
     /var/www/acme /var/www/acme/.well-known /var/www/acme/.well-known/acme-challenge
 install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
 
-if systemctl is-active --quiet haproxy-manager 2>/dev/null; then
+if systemctl is-active --quiet "$PREVIOUS_SERVICE" 2>/dev/null; then
     WAS_ACTIVE=true
 fi
 
@@ -394,18 +555,19 @@ else
     chmod -R go+rX "$VENV.new"
 fi
 
-[[ "$WAS_ACTIVE" == false ]] || systemctl stop haproxy-manager
+# Also one that keeps failing and is about to be started again.
+[[ "$ACTION" == Install ]] || systemctl stop "$PREVIOUS_SERVICE"
 if [[ "$ACTION" == "Update" ]]; then
     install -d -m 0700 -o root -g root "$BACKUP_ROOT"
     BACKUP_DIR="$(mktemp -d "$BACKUP_ROOT/pre-update-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
     echo "[4/9] Backing up the existing installation to $BACKUP_DIR..."
     tar --exclude='./venv' --exclude='./venv.*' --exclude='./data/tmp' --exclude='./.git' \
-        -czf "$BACKUP_DIR/project.tar.gz" -C "$INSTALL_DIR" .
+        -czf "$BACKUP_DIR/project.tar.gz" -C "$PREVIOUS_DIR" .
     chmod 0600 "$BACKUP_DIR/project.tar.gz"
-    if [[ -f "$INSTALL_DIR/data/haproxy_manager.db" ]]; then
+    if [[ -f "$PREVIOUS_DIR/data/$PREVIOUS_DATABASE" ]]; then
         python3 - \
-            "$INSTALL_DIR/data/haproxy_manager.db" \
-            "$BACKUP_DIR/haproxy_manager.db" <<'PY'
+            "$PREVIOUS_DIR/data/$PREVIOUS_DATABASE" \
+            "$BACKUP_DIR/$PREVIOUS_DATABASE" <<'PY'
 import sqlite3
 import sys
 
@@ -416,10 +578,19 @@ with target:
 target.close()
 source.close()
 PY
-        chmod 0600 "$BACKUP_DIR/haproxy_manager.db"
+        chmod 0600 "$BACKUP_DIR/$PREVIOUS_DATABASE"
     fi
-    [[ ! -f "$ENV_FILE" ]] || install -m 0600 "$ENV_FILE" "$BACKUP_DIR/environment"
+    [[ ! -f "$PREVIOUS_ENV" ]] || install -m 0600 "$PREVIOUS_ENV" "$BACKUP_DIR/environment"
+    if [[ "$MOVING" == true ]]; then
+        shared=()
+        while IFS= read -r file; do
+            shared+=("${file#/}")
+        done < <(server_configs; find /etc/letsencrypt/renewal /etc/systemd/system -maxdepth 1 -type f \
+            \( -name '*.conf' -o -name 'reverse-proxy-*' \) 2>/dev/null)
+        (umask 0077; tar -czf "$BACKUP_DIR/system.tar.gz" -C / --files-from <(printf '%s\n' "${shared[@]}"))
+    fi
     CHANGED=true
+    [[ "$MOVING" == false ]] || printf '%s\n' "$BACKUP_DIR" > "$MOVING_MARK"
 else
     echo "[4/9] No previous installation to back up."
 fi
@@ -432,10 +603,21 @@ if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
         --exclude '/venv.*' \
         --exclude '/.git' \
         --exclude '/.env' \
+        --exclude '/.moving' \
         --exclude '__pycache__/' \
         "$SOURCE_DIR/" "$INSTALL_DIR/"
 else
     echo "[5/9] Application files are already in $INSTALL_DIR."
+fi
+if [[ "$MOVING" == true ]]; then
+    cp -a "$OLD_DIR/data/." "$INSTALL_DIR/data/"
+    rm -rf -- "$INSTALL_DIR/data/tmp"
+    install -d "$INSTALL_DIR/data/tmp"
+    python3 -I "$INSTALL_DIR/app/legacy.py" data "$INSTALL_DIR/data"
+    if [[ -f "$OLD_ENV" ]]; then
+        install -o root -g root -m 0644 "$OLD_ENV" "$ENV_FILE"
+        python3 -I "$INSTALL_DIR/app/legacy.py" settings "$ENV_FILE"
+    fi
 fi
 if [[ -d "$VENV.new" ]]; then
     [[ ! -d "$VENV" ]] || mv "$VENV" "$VENV.old"
@@ -468,12 +650,12 @@ find \
     "$INSTALL_DIR/deploy" \
     "$INSTALL_DIR/docs" \
     -type f -exec chmod 0644 {} +
-chmod 0755 "$INSTALL_DIR/scripts/haproxy-manager-privileged"
-chmod 0755 "$INSTALL_DIR/scripts/haproxy-managerctl"
+chmod 0755 "$INSTALL_DIR/scripts/reverse-proxy-manager-privileged"
+chmod 0755 "$INSTALL_DIR/scripts/reverse-proxy-managerctl"
 chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/data"
 find "$INSTALL_DIR/data" -type d -exec chmod 0750 {} +
-if [[ -f "$INSTALL_DIR/data/haproxy_manager.db" ]]; then
-    chmod 0600 "$INSTALL_DIR/data/haproxy_manager.db"
+if [[ -f "$INSTALL_DIR/data/reverse_proxy_manager.db" ]]; then
+    chmod 0600 "$INSTALL_DIR/data/reverse_proxy_manager.db"
 fi
 for private in backups tls portal offsite; do
     if [[ -d "$INSTALL_DIR/data/$private" ]]; then
@@ -489,42 +671,44 @@ if [[ -f /etc/haproxy/haproxy.cfg ]]; then
 fi
 
 echo "[8/9] Saving the settings of the service..."
-ENV_TMP="$(mktemp /tmp/haproxy-manager-env.XXXXXX)"
+ENV_TMP="$(mktemp /tmp/reverse-proxy-manager-env.XXXXXX)"
 if [[ -f "$ENV_FILE" ]]; then
-    grep -vE '^(PORT|HPM_TLS)=' "$ENV_FILE" > "$ENV_TMP" || true
+    grep -vE '^(PORT|RPM_TLS)=' "$ENV_FILE" > "$ENV_TMP" || true
 fi
-printf 'PORT=%s\nHPM_TLS=%s\n' "$PORT" "$TLS" >> "$ENV_TMP"
+printf 'PORT=%s\nRPM_TLS=%s\n' "$PORT" "$TLS" >> "$ENV_TMP"
 install -o root -g root -m 0644 "$ENV_TMP" "$ENV_FILE"
 rm -f -- "$ENV_TMP"
 ENV_TMP=""
-/usr/local/sbin/haproxy-manager-privileged install-hook
+/usr/local/sbin/reverse-proxy-manager-privileged install-hook
+[[ "$MOVING" == false ]] || take_over
 
 AUTH_CONFIGURED=true
-if ! /usr/local/sbin/haproxy-managerctl user exists; then
+if ! /usr/local/sbin/reverse-proxy-managerctl user exists; then
     AUTH_CONFIGURED=false
     if [[ "$NON_INTERACTIVE" == false ]] &&
        { [[ -t 0 ]] || [[ -t 1 ]] || [[ -t 2 ]]; }; then
         echo
         echo "No owner account exists. Create it now."
-        if /usr/local/sbin/haproxy-managerctl user create < /dev/tty > /dev/tty; then
+        if /usr/local/sbin/reverse-proxy-managerctl user create < /dev/tty > /dev/tty; then
             AUTH_CONFIGURED=true
         fi
     fi
 fi
 
-systemctl enable haproxy-manager >/dev/null
+systemctl enable reverse-proxy-manager >/dev/null
 
 echo "[9/9] Starting service and checking the API..."
-systemctl restart haproxy-manager
+systemctl restart reverse-proxy-manager
 if ! service_answers; then
-    systemctl --no-pager --full status haproxy-manager >&2 || true
-    journalctl -u haproxy-manager -n 50 --no-pager >&2 || true
+    systemctl --no-pager --full status reverse-proxy-manager >&2 || true
+    journalctl -u reverse-proxy-manager -n 50 --no-pager >&2 || true
     die "service did not become ready on port $PORT"
 fi
 
 FINISHED=true
+[[ "$MOVING" == false ]] || remove_old_name
 if [[ -n "$SERVER_ARG" && "$SERVER_ARG" != haproxy ]]; then
-    /usr/local/sbin/haproxy-managerctl server use "$SERVER_ARG" ||
+    /usr/local/sbin/reverse-proxy-managerctl server use "$SERVER_ARG" ||
         echo "WARNING: $SERVER_ARG is not in use yet; choose it in the Web UI under Settings." >&2
 fi
 rm -rf -- "$VENV.old"
@@ -534,8 +718,8 @@ SERVER_IP="${SERVER_IP:-127.0.0.1}"
 echo
 echo "=== $ACTION complete ==="
 echo "Reverse Proxy Manager: $SCHEME://$SERVER_IP:$PORT"
-if [[ "$TLS" == true && -n "$(setting HPM_TLS_CERT)" ]]; then
-    echo "Certificate: $(setting HPM_TLS_CERT)"
+if [[ "$TLS" == true && -n "$(setting RPM_TLS_CERT)" ]]; then
+    echo "Certificate: $(setting RPM_TLS_CERT)"
 elif [[ "$TLS" == true ]]; then
     echo "The certificate is self-signed; its fingerprint:"
     openssl x509 -noout -fingerprint -sha256 -in "$INSTALL_DIR/data/tls/cert.pem" 2>/dev/null || true
@@ -547,6 +731,11 @@ if [[ "$ACTION" == "Update" ]]; then
     echo "Pre-update backup: $BACKUP_DIR"
     echo "All backups in $BACKUP_ROOT use $(du -sh "$BACKUP_ROOT" | cut -f1); remove the ones you no longer need."
     echo
+    if [[ "$MOVING" == true ]]; then
+        echo
+        echo "Everything is called reverse-proxy-manager now: the service, the folders in /opt and"
+        echo "/var/backups, and the command, which is sudo reverse-proxy-managerctl. Please sign in again."
+    fi
     echo "The web server still runs its previous configuration. Open Changes in the Web UI:"
     echo "if this version generates something new, it is shown there and waits for Apply."
 fi
@@ -554,13 +743,13 @@ if [[ "$AUTH_CONFIGURED" == false ]]; then
     echo
     echo "Authentication is not configured; Web UI access is locked."
     echo "Create the owner account on the server:"
-    echo "  sudo haproxy-managerctl user create"
+    echo "  sudo reverse-proxy-managerctl user create"
 fi
 echo
 echo "Commands:"
-echo "  systemctl status haproxy-manager"
-echo "  systemctl restart haproxy-manager"
-echo "  journalctl -u haproxy-manager -f"
-echo "  sudo haproxy-managerctl --help"
+echo "  systemctl status reverse-proxy-manager"
+echo "  systemctl restart reverse-proxy-manager"
+echo "  journalctl -u reverse-proxy-manager -f"
+echo "  sudo reverse-proxy-managerctl --help"
 echo
 echo "Documentation: $INSTALL_DIR/README.md and $INSTALL_DIR/docs/"

@@ -11,7 +11,8 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models
+from .. import models
+from . import haproxy
 from ..privileged import PrivilegedOperationError, run_helper
 
 NAMES = ("haproxy", "nginx", "caddy")
@@ -59,7 +60,7 @@ def of_backup(filename: str) -> str:
 
 
 def config_path(name: str) -> Path:
-    return Path(haproxy.HAPROXY_CONFIG) if name == "haproxy" else CONFIGS[name]
+    return Path(haproxy.CONFIG) if name == "haproxy" else CONFIGS[name]
 
 
 def read_live() -> str:
@@ -171,7 +172,7 @@ def is_running() -> bool:
 def control(action: str) -> tuple[bool, str]:
     name = live()
     if name == "haproxy":
-        return haproxy._control_haproxy(action)
+        return haproxy.control(action)
     return _run("engine-control", json_input={"engine": name, "action": action}, timeout=40)
 
 

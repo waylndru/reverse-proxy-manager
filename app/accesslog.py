@@ -33,7 +33,7 @@ def _decode(value: str) -> str:
 
 
 def parse_line(line: str) -> dict | None:
-    if line.startswith("{") or " hpm: {" in line[:60]:
+    if line.startswith("{") or " rpm: {" in line[:60]:
         return logs.parse(line)
     match = HTTP_RE.search(line)
     if match:
@@ -54,9 +54,9 @@ def parse_line(line: str) -> dict | None:
         }
     match = TCP_RE.search(line)
     if match:
-        if match["be"].startswith("hpm_tls_terminate_"):
+        if match["be"].startswith("rpm_tls_terminate_"):
             return None  # the decrypted half is logged as requests
-        if match["be"].startswith("hpm_rdp_") or match["fe"].startswith("hpm_rdp_"):
+        if match["be"].startswith("rpm_rdp_") or match["fe"].startswith("rpm_rdp_"):
             return None  # the RDP dispatcher describes these itself
         return {
             "type": "tcp", "ip": match["ip"].removeprefix("::ffff:"), "fe": match["fe"],

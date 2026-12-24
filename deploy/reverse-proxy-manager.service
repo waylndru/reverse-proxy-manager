@@ -5,14 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=haproxy-manager
-Group=haproxy-manager
-WorkingDirectory=/opt/haproxy-manager
+User=reverse-proxy-manager
+Group=reverse-proxy-manager
+WorkingDirectory=/opt/reverse-proxy-manager
 Environment=PORT=8888
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=-/etc/default/haproxy-manager
-ExecStart=/opt/haproxy-manager/venv/bin/python -m app.server
+EnvironmentFile=-/etc/default/reverse-proxy-manager
+ExecStart=/opt/reverse-proxy-manager/venv/bin/python -m app.server
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
@@ -34,7 +34,7 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
-ReadWritePaths=/opt/haproxy-manager/data
+ReadWritePaths=/opt/reverse-proxy-manager/data
 ReadWritePaths=/var/www/acme
 ReadWritePaths=/etc/haproxy
 ReadWritePaths=/etc/letsencrypt

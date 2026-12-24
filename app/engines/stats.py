@@ -145,7 +145,7 @@ class Traffic:
                 ])
         for route in tables.get("passthrough_routes", []):
             if route["enabled"] and not only_udp:
-                service(f"hpm_pt_tls_{route['id']}", "tcp",
+                service(f"rpm_pt_tls_{route['id']}", "tcp",
                         [("passthrough_target", route["target_address"], route["target_port"])])
         return rows
 

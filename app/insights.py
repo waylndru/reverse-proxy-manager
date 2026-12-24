@@ -45,7 +45,7 @@ def collect(db: Session) -> list[dict]:
     snapshot = collector.snapshot
 
     if snapshot["ts"] and not snapshot["ok"]:
-        add("haproxy_unreachable", "critical", "changes")
+        add("proxy_unreachable", "critical", "changes")
     elif snapshot.get("source") == "page":
         add("live_data_limited", "info", "changes")
 

@@ -28,9 +28,9 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import engines, haproxy, ssl_manager
+from . import engines, ssl_manager, storage
 
-APPLIED_DIR = haproxy.DATA_DIR / "applied"
+APPLIED_DIR = storage.DATA_DIR / "applied"
 MAX_STATE_BYTES = 10_000_000
 
 # Order used to DELETE rows: children before parents. Inserts run in reverse.
@@ -67,7 +67,7 @@ def export_state(db: Session) -> dict:
         rows = db.execute(text(f'SELECT * FROM "{table}"')).mappings().all()
         tables[table] = [dict(row) for row in rows]
     return {
-        "version": haproxy.STATE_VERSION,
+        "version": storage.STATE_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "tables": tables,
         "certificate_files": [],
@@ -151,7 +151,7 @@ def attach_applied_state(backup_path: Path) -> bool:
 
 
 def _backup_names() -> set[str]:
-    return {path.name for path in haproxy.backup_files()}
+    return {path.name for path in storage.backup_files()}
 
 
 def apply_generated(
@@ -161,7 +161,7 @@ def apply_generated(
     known = _backup_names()
     ok, message = engines.apply(engine or engines.of_state(state), config, reload_service, take_over)
     for name in _backup_names() - known:
-        attach_applied_state(haproxy.BACKUP_DIR / name)
+        attach_applied_state(storage.BACKUP_DIR / name)
     if ok and state is not None:
         try:
             record_applied_state(config, state)
@@ -195,7 +195,7 @@ def load_state(path: Path) -> dict:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RestoreError(f"Restore point snapshot is unreadable: {exc}") from exc
-    if not isinstance(state, dict) or state.get("version") != haproxy.STATE_VERSION:
+    if not isinstance(state, dict) or state.get("version") != storage.STATE_VERSION:
         raise RestoreError("Unsupported restore point snapshot version")
     tables = state.get("tables")
     if not isinstance(tables, dict):

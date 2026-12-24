@@ -11,7 +11,7 @@ const REASONS = {
 };
 const tone = status => (status >= 500 || status <= 0 ? 'bad' : status >= 400 ? 'warn' : status >= 300 ? 'idle' : 'ok');
 const serviceOf = name => store.backends.find(backend => backend.name === name);
-const serviceName = name => (name.startsWith('hpm_pt_tls_') ? store.passthrough.find(route => `hpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name === 'hpm_portal' ? t('Sign-in page') : serviceOf(name) ? titleOf(serviceOf(name)) : name.startsWith('hpm_') || store.frontends.some(item => item.name === name) ? '–' : name);
+const serviceName = name => (name.startsWith('rpm_pt_tls_') ? store.passthrough.find(route => `rpm_pt_tls_${route.id}` === name)?.name || name : name === 'acme_challenge' ? 'Let’s Encrypt' : name === 'rpm_portal' ? t('Sign-in page') : serviceOf(name) ? titleOf(serviceOf(name)) : name.startsWith('rpm_') || store.frontends.some(item => item.name === name) ? '–' : name);
 const matches = (entry, { q, status, backend }) => (!status || (entry.type === 'http' && (status === '0' ? entry.status <= 0 : String(entry.status)[0] === status[0])))
   && (!backend || entry.be === backend) && (!q || `${entry.ip} ${entry.host}${entry.path} ${entry.method} ${entry.be} ${entry.ua} ${entry.http ? `HTTP/${entry.http}` : entry.type}`.toLowerCase().includes(q.toLowerCase()));
 

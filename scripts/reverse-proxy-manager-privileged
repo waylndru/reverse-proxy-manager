@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Small root helper for HAProxy Manager.
+"""Small root helper for Reverse Proxy Manager.
 
 This file must be installed as root:root, mode 0755. It intentionally accepts
 only a fixed command set and bounded input over stdin.
@@ -33,19 +33,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-APP_USER = "haproxy-manager"
-APP_GROUP = "haproxy-manager"
-APP_DIR = Path("/opt/haproxy-manager")
+APP_USER = "reverse-proxy-manager"
+APP_GROUP = "reverse-proxy-manager"
+APP_DIR = Path("/opt/reverse-proxy-manager")
 DATA_DIR = APP_DIR / "data"
 BACKUP_DIR = DATA_DIR / "backups"
 CERT_DIR = DATA_DIR / "certs"
 HAPROXY_CONFIG = Path("/etc/haproxy/haproxy.cfg")
-LOCK_PATH = Path("/run/haproxy-manager.lock")
+LOCK_PATH = Path("/run/reverse-proxy-manager.lock")
 ACME_WEBROOT = Path("/var/www/acme")
 LE_LIVE_DIR = Path("/etc/letsencrypt/live")
 LE_RENEWAL_DIR = Path("/etc/letsencrypt/renewal")
-CF_CREDENTIAL_DIR = Path("/etc/letsencrypt/haproxy-manager/cloudflare")
-DEPLOY_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/haproxy-manager")
+CF_CREDENTIAL_DIR = Path("/etc/letsencrypt/reverse-proxy-manager/cloudflare")
+DEPLOY_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/reverse-proxy-manager")
 HAPROXY = "/usr/sbin/haproxy"
 SYSTEMCTL = "/usr/bin/systemctl"
 CERTBOT = "/usr/bin/certbot"
@@ -236,7 +236,7 @@ def secure_temp_config(config_text: str) -> Path:
     uid = 0
     _, gid = app_ids()
     descriptor, raw_path = tempfile.mkstemp(
-        prefix=".haproxy-manager-",
+        prefix=".reverse-proxy-manager-",
         suffix=".cfg",
         dir=HAPROXY_CONFIG.parent,
         text=True,
@@ -292,12 +292,12 @@ FIXED_GLOBAL = {
 }
 STATS_SOCKET = ["socket", "/run/haproxy/admin.sock", "mode", "660", "level", "admin"]
 MONITOR_SOCKET = [
-    "socket", "/run/haproxy/haproxy-manager.sock", "mode", "660",
+    "socket", "/run/haproxy/reverse-proxy-manager.sock", "mode", "660",
     "group", APP_GROUP, "level", "user",
 ]
 RUNTIME_TABLES = {
-    "hpm_blocked": re.compile(r"[0-9a-f:.]{3,45}"),
-    "hpm_revoked": re.compile(r"[A-Za-z0-9_-]{8,40}"),
+    "rpm_blocked": re.compile(r"[0-9a-f:.]{3,45}"),
+    "rpm_revoked": re.compile(r"[A-Za-z0-9_-]{8,40}"),
 }
 OBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfiles"}
@@ -638,7 +638,7 @@ def check_nginx_policy(text: str) -> None:
             except OSError as exc:
                 raise HelperError(f"Certificate {path} cannot be read: {exc.strerror}") from exc
         elif name == "access_log":
-            if arguments[:1] not in (["off"], [f"syslog:server={ACCESS_LOG_ADDRESS},nohostname,tag=hpm"]):
+            if arguments[:1] not in (["off"], [f"syslog:server={ACCESS_LOG_ADDRESS},nohostname,tag=rpm"]):
                 raise HelperError("Only the managed access log is allowed")
         elif name in NGINX_DENIED or NGINX_FILES.search(name) or not (name in NGINX_ALLOWED or name.startswith(NGINX_PREFIXES)):
             raise HelperError(f"nginx directive '{name}' is not allowed")
@@ -1259,7 +1259,7 @@ def engine_install(now: bool) -> None:
         result = subprocess.run(
             [
                 SYSTEMD_RUN, "--quiet", "--collect", "--wait", "--pipe", "--unit=reverse-proxy-install",
-                "--property=TimeoutStopSec=600", "/usr/local/sbin/haproxy-manager-privileged", "engine-install-now",
+                "--property=TimeoutStopSec=600", "/usr/local/sbin/reverse-proxy-manager-privileged", "engine-install-now",
             ],
             input=json.dumps(request), capture_output=True, text=True, timeout=900, check=False,
         )
@@ -1398,7 +1398,7 @@ def cloudflare_request(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
-        "User-Agent": "haproxy-manager",
+        "User-Agent": "reverse-proxy-manager",
     }
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
@@ -1457,7 +1457,7 @@ def verify_cloudflare_token(token: str, zones: list[str], prove_write: bool) -> 
             raise HelperError(f"Cloudflare returned no ID for zone '{zone}'")
         if prove_write:
             marker = secrets.token_hex(12)
-            record_name = f"_haproxy-manager-check-{marker}.{zone}"
+            record_name = f"_reverse-proxy-manager-check-{marker}.{zone}"
             created = cloudflare_request(
                 token,
                 "POST",
@@ -1681,7 +1681,7 @@ def install_deploy_hook() -> None:
     DEPLOY_HOOK.parent.mkdir(parents=True, exist_ok=True)
     content = (
         "#!/bin/sh\n"
-        "exec /usr/local/sbin/haproxy-manager-privileged sync-renewed\n"
+        "exec /usr/local/sbin/reverse-proxy-manager-privileged sync-renewed\n"
     )
     DEPLOY_HOOK.write_text(content, encoding="utf-8")
     os.chown(DEPLOY_HOOK, 0, 0)

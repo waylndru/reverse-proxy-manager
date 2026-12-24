@@ -1,7 +1,8 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models, schemas
+from .. import models, schemas, storage
+from ..engines import haproxy
 from ..database import get_db
 
 router = APIRouter()
@@ -13,7 +14,7 @@ def get_settings(db: Session = Depends(get_db)):
     result = {c.key: c.value for c in configs}
     result["stats_pass_set"] = bool(result.get("stats_pass"))
     result.pop("stats_pass", None)
-    result["storage"] = haproxy.storage_summary()
+    result["storage"] = storage.storage_summary()
     return result
 
 
@@ -29,11 +30,11 @@ def update_settings(data: schemas.SettingsUpdate, db: Session = Depends(get_db))
         else:
             db.add(models.GlobalConfig(key=key, value=str(value)))
     db.commit()
-    removed_backups = haproxy.prune_backups(data.config_backup_limit)
+    removed_backups = storage.prune_backups(data.config_backup_limit)
     removed_lists = haproxy.cleanup_crt_lists()
     return {
         "ok": True,
         "removed_backups": removed_backups,
         "removed_crt_lists": removed_lists,
-        "storage": haproxy.storage_summary(),
+        "storage": storage.storage_summary(),
     }

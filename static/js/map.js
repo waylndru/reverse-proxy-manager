@@ -43,10 +43,10 @@ export function buildNetwork({ frontends, backends, passthrough, live }) {
       }), stop);
     };
     for (const route of passthrough.filter(item => item.enabled && item.frontend_id === frontend.id)) {
-      const proxy = live?.proxies?.[`hpm_pt_tls_${route.id}`];
+      const proxy = live?.proxies?.[`rpm_pt_tls_${route.id}`];
       const up = proxy?.servers.passthrough_target?.up ?? null;
       route.domains.forEach(domain => board(`p${route.id}`, () => ({
-        name: route.name, proxy: `hpm_pt_tls_${route.id}`, href: `#/entries/${frontend.id}`, colour: 'var(--line-sealed)', sealed: true, guarded: true,
+        name: route.name, proxy: `rpm_pt_tls_${route.id}`, href: `#/entries/${frontend.id}`, colour: 'var(--line-sealed)', sealed: true, guarded: true,
         state: up === false ? 'down' : up ? 'up' : 'unknown', rate: proxy?.backend?.cps || 0,
         servers: [{ name: route.name, address: `${route.target_address}:${route.target_port}`, up }],
       }), domain));

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPOSITORY="${HPM_REPO:-waylndru/reverse-proxy-manager}"
-REF="${HPM_REF:-}"
+REPOSITORY="${RPM_REPO:-waylndru/reverse-proxy-manager}"
+REF="${RPM_REF:-}"
 TEMP_DIR=""
 
 usage() {
@@ -16,11 +16,11 @@ Installer options may be appended after "bash -s --", for example:
   curl -fsSL URL/bootstrap.sh | sudo bash -s -- --non-interactive --yes --port 8888
 
 A certain version instead of the latest release:
-  curl -fsSL URL/bootstrap.sh | sudo HPM_REF=v2.2.0 bash
+  curl -fsSL URL/bootstrap.sh | sudo RPM_REF=v4.0.0 bash
 
 Environment:
-  HPM_REPO   GitHub owner/repository (default: waylndru/reverse-proxy-manager)
-  HPM_REF    branch, tag or commit (default: the latest release)
+  RPM_REPO   GitHub owner/repository (default: waylndru/reverse-proxy-manager)
+  RPM_REF    branch, tag or commit (default: the latest release)
   GH_TOKEN   optional GitHub token for a private repository
 EOF
 }
@@ -46,11 +46,11 @@ command -v tar >/dev/null 2>&1 || {
     exit 1
 }
 [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
-    echo "ERROR: invalid HPM_REPO value" >&2
+    echo "ERROR: invalid RPM_REPO value" >&2
     exit 1
 }
 [[ "$REF" =~ ^[A-Za-z0-9._/-]*$ ]] || {
-    echo "ERROR: invalid HPM_REF value" >&2
+    echo "ERROR: invalid RPM_REF value" >&2
     exit 1
 }
 

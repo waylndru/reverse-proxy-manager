@@ -299,7 +299,7 @@ export default {
   "requests": "запросы",
   "to visitors": "посетителям",
   "connections": "подключения",
-  "Import the configuration HAProxy already has, or create the first entry point.": "Импортируйте то, что уже настроено в HAProxy, или создайте первый вход.",
+  "Import an existing HAProxy configuration, or create the first entry point.": "Импортируйте готовую конфигурацию HAProxy или создайте первый вход.",
   "Import a configuration": "Импортировать конфигурацию",
   "Create an entry point": "Создать вход",
   "1 h": "1 ч",

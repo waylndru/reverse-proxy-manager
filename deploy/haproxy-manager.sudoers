@@ -1,1 +1,0 @@
-haproxy-manager ALL=(root) NOPASSWD: /usr/local/sbin/haproxy-manager-privileged *

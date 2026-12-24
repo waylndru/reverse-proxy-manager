@@ -41,7 +41,7 @@ def wanted() -> dict[str, dict]:
             }
     for route in tables.get("passthrough_routes", []):
         if route["enabled"] and route["health_check"] and not checks_itself:
-            result[f"hpm_pt_tls_{route['id']}/passthrough_target"] = {
+            result[f"rpm_pt_tls_{route['id']}/passthrough_target"] = {
                 "address": route["target_address"], "port": route["target_port"], "every": 2.0,
                 "tls": False, "path": "",
             }

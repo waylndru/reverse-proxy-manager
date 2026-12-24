@@ -119,13 +119,13 @@ function Editor({ frontend }) {
   };
   const remove = async () => { if (await confirmAction({ title: t('Delete {name}?', { name: frontend.name }), text: t('{engine} keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/frontends/${frontend.id}`, 'DELETE'), t('Deleted'))) { location.hash = '#/entries'; await refresh(); } };
   const clone = async () => { const copy = await attempt(() => api(`/frontends/${frontend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/entries/${copy.id}`; } };
-  const stats = frontend && (store.live?.proxies[`hpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
+  const stats = frontend && (store.live?.proxies[`rpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
   return html`<header class="page-head"><div class="gate-title">${frontend && html`<span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>`}<div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p>${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div></div>
       ${frontend && html`<div class="actions"><${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div>`}</header>
     <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
     ${frontend?.mode === 'http' && frontend.ssl_enabled && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
-    ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`hpm_terminated_${frontend.id}`] ? `hpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
+    ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`rpm_terminated_${frontend.id}`] ? `rpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
 }
 
 export function Entries({ target }) {

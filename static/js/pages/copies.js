@@ -14,12 +14,12 @@ export function Copies() {
   const save = async () => { const { password, ...rest } = form; const answer = await attempt(() => api('/offsite', 'PUT', { ...rest, ...(password || !data.password_set ? { password } : {}) }), t('Saved')); if (answer) reload(); return answer; };
   const run = async () => { if (await save()) { await attempt(() => api('/offsite/run', 'POST'), t('The copy is stored')); reload(); } };
   const download = async () => {
-    const token = document.cookie.match(/(?:^|; )hpm_csrf=([^;]+)/)?.[1];
+    const token = document.cookie.match(/(?:^|; )rpm_csrf=([^;]+)/)?.[1];
     const response = await fetch('/api/offsite/download', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token ? decodeURIComponent(token) : '' }, body: JSON.stringify({ passphrase: phrase }) });
     if (!response.ok) { toast(t('The copy could not be made'), 'bad'); return; }
     const link = document.createElement('a');
     link.href = URL.createObjectURL(await response.blob());
-    link.download = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'haproxy-manager.tar.gz.enc';
+    link.download = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'reverse-proxy-manager.tar.gz.enc';
     link.click(); URL.revokeObjectURL(link.href); setPhrase('');
   };
   const last = data.last || {};
@@ -35,7 +35,7 @@ export function Copies() {
         <${Field} label=${t('Hour of the day')}><${Num} min="0" max="23" value=${form.hour} onInput=${hour => change({ hour })} /><//></div>
         ${form.kind === 'sftp' && key && html`<${Field} wide label=${t('Add this key to authorized_keys on that machine')}><span class="key-line"><code>${key}</code><${Copy} text=${key} /></span><//>`}`}
       <footer class="form-foot">${form.kind && html`<${Action} onClick=${run}>${t('Save and send now')}<//>`}<button class="button primary" type="submit">${t('Save')}</button></footer></form>
-    <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await download(); }}><h2>${t('Download a copy')}</h2><p>${t('The same encrypted file, straight to this computer. To restore it on a new server:')}</p><pre>sudo haproxy-managerctl copy restore haproxy-manager-….tar.gz.enc</pre>
+    <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await download(); }}><h2>${t('Download a copy')}</h2><p>${t('The same encrypted file, straight to this computer. To restore it on a new server:')}</p><pre>sudo reverse-proxy-managerctl copy restore reverse-proxy-manager-….tar.gz.enc</pre>
       <${Field} label=${t('Passphrase for the encryption')} hint=${t('At least 10 characters')}><${Text} type="password" autocomplete="new-password" minlength="10" value=${phrase} onInput=${setPhrase} required /><//>
       <footer class="form-foot"><button class="button" type="submit">${t('Download')}</button></footer></form>`;
 }

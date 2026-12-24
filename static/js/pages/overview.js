@@ -83,7 +83,7 @@ export function Overview() {
   return html`${head}
     ${!past && html`<${Alerts} insights=${urgent.filter(item => item !== main)} />`}
     <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} past=${past} />${timeline?.proxies['*'] && html`<${TimeBar} timeline=${timeline} moment=${past ? moment : null} onChange=${setMoment} />`}` : html`
-      <div class="empty"><h3>${t('The map is empty')}</h3><p>${t('Import the configuration HAProxy already has, or create the first entry point.')}</p>
+      <div class="empty"><h3>${t('The map is empty')}</h3><p>${t('Import an existing HAProxy configuration, or create the first entry point.')}</p>
       <a class="button primary" href="#/settings/import">${t('Import a configuration')}</a> <a class="button" href="#/entries/new">${t('Create an entry point')}</a></div>`}</section>
     <div class="columns"><${History} />
       <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${events} limit=${7} />

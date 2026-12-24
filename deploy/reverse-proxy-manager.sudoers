@@ -1,0 +1,1 @@
+reverse-proxy-manager ALL=(root) NOPASSWD: /usr/local/sbin/reverse-proxy-manager-privileged *

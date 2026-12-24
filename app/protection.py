@@ -9,13 +9,13 @@ from dataclasses import dataclass
 from . import models, passes
 
 # Runtime tables: filled over the admin socket, so nothing has to be reloaded.
-BLOCKED_TABLE = "hpm_blocked"
-REVOKED_TABLE = "hpm_revoked"
-PORTAL_BACKEND = "hpm_portal"
+BLOCKED_TABLE = "rpm_blocked"
+REVOKED_TABLE = "rpm_revoked"
+PORTAL_BACKEND = "rpm_portal"
 PORTAL_ADDRESS = ("127.0.0.1", 8405)
 # Host name under which nginx and Caddy ask whether a request may pass. Visitors only
 # ever reach the portal through the names of the sign-in and status pages.
-CHECK_HOST = "check.hpm.internal"
+CHECK_HOST = "check.rpm.internal"
 _IS_BLOCKED = f"{{ src,ipmask(32,64),in_table({BLOCKED_TABLE}) }}"
 BLOCKED_CONNECTION = f"tcp-request connection reject if {_IS_BLOCKED}"
 BLOCKED_REQUEST = f"http-request reject if {_IS_BLOCKED}"
@@ -99,25 +99,25 @@ def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
     """Check the signed pass inside HAProxy; the manager is not asked per request."""
     cookie, key = passes.COOKIE, passes.public_key_path()
     lines = [
-        f"    http-request set-var(txn.hpm_pass) req.cook({cookie})",
-        "    http-request set-var(txn.hpm_ok) bool(true) "
-        f"if {{ var(txn.hpm_pass),jwt_verify(RS256,{key}) -m int 1 }}",
-        "    http-request set-var(txn.hpm_until) var(txn.hpm_pass),jwt_payload_query('$.exp','int')",
-        "    http-request set-var(txn.hpm_session) var(txn.hpm_pass),jwt_payload_query('$.sid')",
-        "    http-request set-var(txn.hpm_user) var(txn.hpm_pass),jwt_payload_query('$.sub')",
-        "    http-request unset-var(txn.hpm_ok) if { date,sub(txn.hpm_until) -m int ge 0 }",
-        f"    http-request unset-var(txn.hpm_ok) if {{ var(txn.hpm_session),in_table({REVOKED_TABLE}) }}",
+        f"    http-request set-var(txn.rpm_pass) req.cook({cookie})",
+        "    http-request set-var(txn.rpm_ok) bool(true) "
+        f"if {{ var(txn.rpm_pass),jwt_verify(RS256,{key}) -m int 1 }}",
+        "    http-request set-var(txn.rpm_until) var(txn.rpm_pass),jwt_payload_query('$.exp','int')",
+        "    http-request set-var(txn.rpm_session) var(txn.rpm_pass),jwt_payload_query('$.sid')",
+        "    http-request set-var(txn.rpm_user) var(txn.rpm_pass),jwt_payload_query('$.sub')",
+        "    http-request unset-var(txn.rpm_ok) if { date,sub(txn.rpm_until) -m int ge 0 }",
+        f"    http-request unset-var(txn.rpm_ok) if {{ var(txn.rpm_session),in_table({REVOKED_TABLE}) }}",
     ]
-    signed_in = "{ var(txn.hpm_ok) -m bool }"
+    signed_in = "{ var(txn.rpm_ok) -m bool }"
     ask = f"!{signed_in}"
     if backend.sso_open_paths:
         # An application may read "/api/../admin" differently, so odd paths stay closed.
         lines += [
-            f"    acl hpm_open path_beg {backend.sso_open_paths}",
-            r"    acl hpm_odd path_sub -i .. // %2e %2f %5c \\",
-            "    http-request set-var(txn.hpm_open) bool(true) if hpm_open !hpm_odd",
+            f"    acl rpm_open path_beg {backend.sso_open_paths}",
+            r"    acl rpm_odd path_sub -i .. // %2e %2f %5c \\",
+            "    http-request set-var(txn.rpm_open) bool(true) if rpm_open !rpm_odd",
         ]
-        ask += " !{ var(txn.hpm_open) -m bool }"
+        ask += " !{ var(txn.rpm_open) -m bool }"
     lines += [
         f"    http-request redirect code 302 location https://{portal.host}/?to="
         "https%%3A%%2F%%2F%[req.hdr(host),url_enc]%[pathq,url_enc] "
@@ -127,11 +127,11 @@ def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
     if backend.sso_users:
         lines.append(
             f"    http-request deny deny_status 403 if {signed_in} "
-            f"!{{ var(txn.hpm_user) -m str {backend.sso_users} }}"
+            f"!{{ var(txn.rpm_user) -m str {backend.sso_users} }}"
         )
     lines += [
         "    http-request del-header Remote-User",
-        f"    http-request set-header Remote-User %[var(txn.hpm_user)] if {signed_in}",
+        f"    http-request set-header Remote-User %[var(txn.rpm_user)] if {signed_in}",
     ]
     return lines
 
@@ -169,7 +169,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def userlist_name(backend: models.Backend) -> str:
-    return f"hpm_users_{backend.id}"
+    return f"rpm_users_{backend.id}"
 
 
 def userlist_lines(backends: list[models.Backend]) -> list[str]:

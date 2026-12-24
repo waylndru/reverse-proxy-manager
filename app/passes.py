@@ -1,4 +1,4 @@
-"""Signed passes for the sign-in page. HAProxy verifies them with the public key."""
+"""Signed passes for the sign-in page. HAProxy verifies them with the public key, nginx and Caddy ask the manager."""
 
 import base64
 import json
@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
-COOKIE = "hpm_pass"
+COOKIE = "rpm_pass"
 KEY_DIR: Path = Path(__file__).resolve().parent.parent / "data" / "portal"
 
 

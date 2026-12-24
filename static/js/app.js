@@ -27,8 +27,8 @@ const readRoute = () => {
 };
 
 export function setTheme(theme) {
-  if (theme === 'auto') { localStorage.removeItem('hpm.theme'); delete document.documentElement.dataset.theme; }
-  else { localStorage.setItem('hpm.theme', theme); document.documentElement.dataset.theme = theme; }
+  if (theme === 'auto') { localStorage.removeItem('rpm.theme'); delete document.documentElement.dataset.theme; }
+  else { localStorage.setItem('rpm.theme', theme); document.documentElement.dataset.theme = theme; }
 }
 
 function Login() {
@@ -50,7 +50,7 @@ function Login() {
   return html`<main class="login"><svg class="login-lines" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <g fill="none" stroke-width="16" stroke-linejoin="round">${[[0, 370, 60], [5, 390, 220], [6, 410, 560], [9, 430, 720]].map(([line, y, end]) => html`<path style=${{ stroke: `var(--line-${line})` }} d=${`M600 ${y}H${800 - Math.abs(400 - y) * 0.42}L${800 - Math.abs(400 - y) * 0.42 + Math.abs(end - y)} ${end}H1300M600 ${y}H${400 + Math.abs(400 - y) * 0.42}L${400 + Math.abs(400 - y) * 0.42 - Math.abs(end - y)} ${end}H-100`} />`)}</g></svg>
     <form onSubmit=${event => { event.preventDefault(); submit(); }}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>Reverse Proxy Manager</h1>
-    ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo haproxy-managerctl user create</pre>` : step === 'code' ? html`
+    ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo reverse-proxy-managerctl user create</pre>` : step === 'code' ? html`
     <p>${t('Type the code from your phone. A recovery code works too.')}</p>
     <${Field} label=${t('Code from the phone')} error=${error}><${Text} key="code" class="code-input" inputmode="numeric" autocomplete="one-time-code" value=${form.code} onInput=${code => setForm({ ...form, code })} autofocus required /><//>
     <button class="button primary" type="submit">${t('Sign in')}</button><button type="button" class="link" onClick=${() => { setStep('password'); setError(''); }}>${t('Back')}</button>` : html`
@@ -172,7 +172,7 @@ async function start() {
 async function boot() {
   render(html`<${Shell} />`, document.getElementById('app'));
   const { configured } = await api('/auth/state').catch(() => ({ configured: true }));
-  const signedIn = document.cookie.includes('hpm_csrf=');
+  const signedIn = document.cookie.includes('rpm_csrf=');
   const user = signedIn ? await api('/auth/me').catch(() => null) : null;
   update({ configured, user });
   if (user) await start();

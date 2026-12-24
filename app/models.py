@@ -425,7 +425,7 @@ class AppSetting(Base):
 
 
 class BlockedClient(Base):
-    """A client turned away by HAProxy; kept after expiry to lengthen repeats."""
+    """A client turned away by the web server; kept after expiry to lengthen repeats."""
 
     __tablename__ = "blocked_clients"
 
@@ -468,7 +468,7 @@ class PortalSession(Base):
 
 
 class RevokedPortalSession(Base):
-    """Passes that HAProxy must refuse although their signature is still valid."""
+    """Passes that must be refused although their signature is still valid."""
 
     __tablename__ = "revoked_portal_sessions"
 

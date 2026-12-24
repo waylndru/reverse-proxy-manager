@@ -33,7 +33,7 @@ opener = urllib.request.build_opener(
 
 
 def call(method: str, path: str, body=None, expect: int = 200):
-    token = next((cookie.value for cookie in jar if cookie.name == "hpm_csrf"), "")
+    token = next((cookie.value for cookie in jar if cookie.name == "rpm_csrf"), "")
     request = urllib.request.Request(
         BASE + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "X-CSRF-Token": token},
@@ -253,7 +253,7 @@ def sessions_stay() -> None:
     print("an open RDP session outlives the manager and a change", flush=True)
     with desktop("one.example.com") as session:
         assert said(session) == b"one says hi"
-        subprocess.run(["systemctl", "restart", "haproxy-manager.service"], check=True)
+        subprocess.run(["systemctl", "restart", "reverse-proxy-manager.service"], check=True)
         for _ in range(60):
             time.sleep(1)
             try:

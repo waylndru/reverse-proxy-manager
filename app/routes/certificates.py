@@ -113,7 +113,7 @@ def _create_certificate_record(
         job_id,
         status="running",
         stage="Certificate received; saving metadata",
-        detail="The HAProxy configuration is not being applied.",
+        detail="The web server configuration is not being applied.",
         progress=90,
     )
     cert = models.Certificate(
@@ -287,7 +287,7 @@ def delete_certificate(cert_id: int, db: Session = Depends(get_db)):
     if cert.combined_path and engines.uses_file(cert.combined_path):
         raise HTTPException(
             409,
-            "Certificate is still used by the running HAProxy configuration; "
+            "Certificate is still used by the running web server configuration; "
             "apply the configuration first",
         )
 

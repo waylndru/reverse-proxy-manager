@@ -82,7 +82,7 @@ def download_copy(body: schemas.PassphraseRequest):
         content = offsite.create(body.passphrase)
     except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
-    name = time.strftime("haproxy-manager-%Y%m%d-%H%M%S.tar.gz.enc", time.gmtime())
+    name = time.strftime("reverse-proxy-manager-%Y%m%d-%H%M%S.tar.gz.enc", time.gmtime())
     return Response(content, media_type="application/octet-stream", headers={
         "Content-Disposition": f'attachment; filename="{name}"',
     })

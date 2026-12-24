@@ -13,15 +13,15 @@ from .database import SessionLocal
 KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "notify_language",
         "bot_enabled", "notify_weekly")
 EVENTS = {
-    "server_down", "server_up", "haproxy_down", "haproxy_up",
+    "server_down", "server_up", "proxy_down", "proxy_up",
     "certificate_expiring", "rolled_back", "site_down", "site_up", "copy_failed", "applied",
 }
 TEXT = {
     "en": {
         "server_down": "🔴 {subject} is down. {check}",
         "server_up": "🟢 {subject} is back.",
-        "haproxy_down": "🔴 {engine} does not respond.",
-        "haproxy_up": "🟢 {engine} responds again.",
+        "proxy_down": "🔴 {engine} does not respond.",
+        "proxy_up": "🟢 {engine} responds again.",
         "certificate_expiring": "🟡 The certificate for {subject} expires in {days} days.",
         "rolled_back": "🟡 The new {engine} configuration was rolled back: {reason}.",
         "site_down": "🔴 {subject} answers with an error: {status} {error}",
@@ -34,8 +34,8 @@ TEXT = {
     "ru": {
         "server_down": "🔴 {subject} не отвечает. {check}",
         "server_up": "🟢 {subject} снова работает.",
-        "haproxy_down": "🔴 {engine} не отвечает.",
-        "haproxy_up": "🟢 {engine} снова отвечает.",
+        "proxy_down": "🔴 {engine} не отвечает.",
+        "proxy_up": "🟢 {engine} снова отвечает.",
         "certificate_expiring": "🟡 Сертификат {subject} истекает через {days} дн.",
         "rolled_back": "🟡 Новая конфигурация {engine} отменена: {reason}.",
         "site_down": "🔴 {subject} отвечает с ошибкой: {status} {error}",
@@ -52,7 +52,7 @@ REASONS_RU = {
     "not confirmed in time": "её не подтвердили вовремя",
     "no answer from ": "не отвечает ",
 }
-TELEGRAM_API = os.environ.get("HPM_TELEGRAM_API", "https://api.telegram.org")
+TELEGRAM_API = os.environ.get("RPM_TELEGRAM_API", "https://api.telegram.org")
 _queue: queue.Queue = queue.Queue(maxsize=500)
 
 
@@ -79,7 +79,7 @@ def message(event: dict, language: str) -> str:
 def _post(url: str, payload: dict) -> None:
     request = urllib.request.Request(
         url, data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "haproxy-manager"},
+        headers={"Content-Type": "application/json", "User-Agent": "reverse-proxy-manager"},
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         response.read(10_000)

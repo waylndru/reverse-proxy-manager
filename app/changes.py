@@ -8,12 +8,12 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import engines, haproxy, journal, models, restore, runtime, sitecheck, trace
+from . import engines, journal, models, restore, runtime, sitecheck, storage, trace
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
 from .watch import site_watch
 
-PENDING_PATH = haproxy.DATA_DIR / "pending.json"
+PENDING_PATH = storage.DATA_DIR / "pending.json"
 IGNORED_FIELDS = {
     "id", "created_at", "updated_at", "frontend_id", "backend_id", "priority",
     "title", "status_page",
@@ -198,7 +198,7 @@ def confirm() -> bool:
 
 def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
     """Reinstall the previous live file. Saved edits stay, so they can be fixed."""
-    backup = haproxy.BACKUP_DIR / Path(backup_name).name
+    backup = storage.BACKUP_DIR / Path(backup_name).name
     try:
         config = backup.read_text(encoding="utf-8")
     except OSError as exc:

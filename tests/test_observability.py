@@ -159,7 +159,7 @@ class StateTests(JournalFixture):
             }
             return [
                 {**common, "proxy": "web", "server": "FRONTEND", "kind": "frontend", "mode": "tcp", "req": 0, "latency": 0},
-                {**common, "proxy": "hpm_terminated_1", "server": "FRONTEND", "kind": "frontend", "mode": "http", "req": requests, "latency": 0},
+                {**common, "proxy": "rpm_terminated_1", "server": "FRONTEND", "kind": "frontend", "mode": "http", "req": requests, "latency": 0},
                 {**common, "proxy": "shop", "server": "BACKEND", "kind": "backend", "mode": "http", "req": requests, "latency": 40},
             ]
 

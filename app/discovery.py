@@ -109,7 +109,7 @@ def _is_own(address: str) -> bool:
 def _run(network: ipaddress.IPv4Network, known: dict[tuple[str, int], str], own_ports: set[int]) -> None:
     hosts = [str(host) for host in network.hosts()]
     own = {host for host in hosts if _is_own(host)}
-    # HAProxy and the manager themselves are not applications to publish.
+    # The web server and the manager themselves are not applications to publish.
     targets = [(host, port) for host in hosts for port in PORTS if host not in own or port not in own_ports]
     state["total"] = len(targets)
     try:

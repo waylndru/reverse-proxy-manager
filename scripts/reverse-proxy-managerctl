@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: run haproxy-managerctl with sudo" >&2
+    echo "ERROR: run reverse-proxy-managerctl with sudo" >&2
     exit 1
 fi
 
@@ -10,15 +10,15 @@ if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" !
     # Resolve the path before leaving the caller's directory.
     set -- "$1" "$2" "$(realpath -- "$3")"
 fi
-cd /opt/haproxy-manager
+cd /opt/reverse-proxy-manager
 if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" != "-" ]]; then
     [[ -r "$3" && -f "$3" ]] || { echo "ERROR: cannot read $3" >&2; exit 1; }
-    systemctl stop haproxy-manager
+    systemctl stop reverse-proxy-manager
     status=0
-    /usr/sbin/runuser -u haproxy-manager -- \
-        /opt/haproxy-manager/venv/bin/python -m app.cli copy restore < "$3" || status=$?
-    systemctl start haproxy-manager
+    /usr/sbin/runuser -u reverse-proxy-manager -- \
+        /opt/reverse-proxy-manager/venv/bin/python -m app.cli copy restore < "$3" || status=$?
+    systemctl start reverse-proxy-manager
     exit "$status"
 fi
-exec /usr/sbin/runuser -u haproxy-manager -- \
-    /opt/haproxy-manager/venv/bin/python -m app.cli "$@"
+exec /usr/sbin/runuser -u reverse-proxy-manager -- \
+    /opt/reverse-proxy-manager/venv/bin/python -m app.cli "$@"

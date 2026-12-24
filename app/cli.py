@@ -311,14 +311,14 @@ def server_use(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="haproxy-managerctl",
+        prog="reverse-proxy-managerctl",
         description=(
             "Root-only administration CLI for Reverse Proxy Manager accounts, "
             "sessions and security events."
         ),
         epilog=(
-            "Run 'haproxy-managerctl <group> --help' or "
-            "'haproxy-managerctl <group> <command> --help' for details."
+            "Run 'reverse-proxy-managerctl <group> --help' or "
+            "'reverse-proxy-managerctl <group> <command> --help' for details."
         ),
     )
     groups = parser.add_subparsers(

@@ -2,9 +2,10 @@
 
 ## Blocking scanners
 
-**Protection** turns away programs that look for weak spots. HAProxy closes
-their connection at the entrance, so services never see them. Blocking and
-unblocking act at once. HAProxy does it without a reload, nginx and Caddy with one.
+**Protection** turns away programs that look for weak spots. The web server
+closes their connection at the entrance, so services never see them. Blocking
+and unblocking act at once. HAProxy does it without a reload, nginx and Caddy
+with one.
 
 A client is blocked automatically when, within ten minutes, it
 
@@ -23,7 +24,7 @@ to the sign-in page during the last 30 days.
 
 To block by hand, open a request on the **Requests** page, or type the address
 into the search (`Ctrl K`). Blocks survive a reload and a restart: the manager
-fills the table again.
+puts them back.
 
 Protection starts working after the first **Apply**. It counts connections by
 their source address, so behind another proxy or a CDN everybody looks like one
@@ -41,10 +42,16 @@ themselves need no changes.
 4. Apply the changes.
 
 How it works: after a correct password the page issues a pass, a cookie signed
-with an RSA key and valid for up to 30 days inside the chosen domain. HAProxy
-verifies the signature and the list of allowed people by itself on every
-request; the manager is asked only when somebody signs in. If the manager
-stops, people who are already in keep working.
+with an RSA key and valid for up to 30 days inside the chosen domain. The pass
+and the list of allowed people are checked on every request. Who does it depends
+on the web server:
+
+- HAProxy verifies passes by itself and needs the manager only when somebody
+  signs in. If the manager stops, people who are already in keep working.
+- nginx and Caddy ask the manager about every request. While it is stopped,
+  protected services do not open. The same holds for a password at the door.
+
+Good to know:
 
 - All protected services must be inside one domain, for example
   `photos.example.com` and `wiki.example.com` inside `example.com`.
@@ -52,11 +59,12 @@ stops, people who are already in keep working.
   **Sign out** next to their name cancels passes at once.
 - Taking a service away from a person is a configuration change, so it works
   after **Apply**.
-- Applications receive the user name in the `Remote-User` header. HAProxy
+- Applications receive the user name in the `Remote-User` header. The web server
   removes this header when a visitor sends it. Trust it only if the application
-  cannot be reached past HAProxy.
+  cannot be reached past the web server.
 - Phone applications and webhooks cannot use a sign-in page. List their paths
-  under **Open without signing in**, and let the application protect them itself.
+  under **Open without signing in**, and let the application protect them
+  itself.
 - Wrong passwords are counted per address and lock it for a while, as on the
   manager's own login page.
 
@@ -69,5 +77,5 @@ and tick the services to show in the last column of the table. Everybody can
 open it without signing in. It shows the names for people, the current state
 and availability by day, and never addresses, servers or figures.
 
-Both pages are served by the manager on `127.0.0.1:8405` and published by
-HAProxy. If the whole server is down, so is the status page.
+Both pages are served by the manager on `127.0.0.1:8405` and published by the
+web server. If the whole server is down, so is the status page.

@@ -1,12 +1,12 @@
 """Production launcher: serves the Web UI over HTTPS unless told otherwise.
 
-Environment (see /etc/default/haproxy-manager):
+Environment (see /etc/default/reverse-proxy-manager):
   PORT                 listen port, default 8888
-  HPM_HOST             listen address, default 0.0.0.0
-  HPM_TLS              true (default) or false for plain HTTP
-  HPM_TLS_CERT         PEM certificate chain to use instead of the generated one
-  HPM_TLS_KEY          PEM private key belonging to HPM_TLS_CERT
-  HPM_TRUSTED_PROXIES  comma-separated reverse proxies whose X-Forwarded-*
+  RPM_HOST             listen address, default 0.0.0.0
+  RPM_TLS              true (default) or false for plain HTTP
+  RPM_TLS_CERT         PEM certificate chain to use instead of the generated one
+  RPM_TLS_KEY          PEM private key belonging to RPM_TLS_CERT
+  RPM_TRUSTED_PROXIES  comma-separated reverse proxies whose X-Forwarded-*
                        headers are honoured; empty by default because login
                        throttling relies on the client address
 """
@@ -80,19 +80,19 @@ def ensure_certificate() -> tuple[Path, Path]:
 
 def server_options() -> dict:
     options = {
-        "host": os.environ.get("HPM_HOST", "").strip() or "0.0.0.0",
+        "host": os.environ.get("RPM_HOST", "").strip() or "0.0.0.0",
         "port": int(os.environ.get("PORT", "8888")),
         # Live streams end by themselves on shutdown; this covers slow requests.
         "timeout_graceful_shutdown": 3,
     }
-    proxies = os.environ.get("HPM_TRUSTED_PROXIES", "").strip()
+    proxies = os.environ.get("RPM_TRUSTED_PROXIES", "").strip()
     options["proxy_headers"] = bool(proxies)
     if proxies:
         options["forwarded_allow_ips"] = proxies
-    if _flag("HPM_TLS", True):
-        cert, key = os.environ.get("HPM_TLS_CERT", ""), os.environ.get("HPM_TLS_KEY", "")
+    if _flag("RPM_TLS", True):
+        cert, key = os.environ.get("RPM_TLS_CERT", ""), os.environ.get("RPM_TLS_KEY", "")
         if bool(cert) != bool(key):
-            raise SystemExit("HPM_TLS_CERT and HPM_TLS_KEY must be set together")
+            raise SystemExit("RPM_TLS_CERT and RPM_TLS_KEY must be set together")
         if not cert:
             cert, key = map(str, ensure_certificate())
         options.update(ssl_certfile=cert, ssl_keyfile=key)

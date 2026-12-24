@@ -97,9 +97,9 @@ function Account() {
 }
 
 function Look() {
-  const [theme, choose] = useState(localStorage.getItem('hpm.theme') || 'auto');
+  const [theme, choose] = useState(localStorage.getItem('rpm.theme') || 'auto');
   return html`<section class="plate stack"><h2>${t('Appearance')}</h2><${Field} label=${t('Theme')}><${Segmented} label=${t('Theme')} value=${theme} onChange=${value => { choose(value); setTheme(value); }} options=${[['auto', t('As in the system')], ['light', t('Day')], ['dark', t('Night')]]} /><//>
-    <${Field} label="Language / Язык"><${Segmented} label="Language" value=${language} onChange=${value => { localStorage.setItem('hpm.language', value); location.reload(); }} options=${[['ru', 'Русский'], ['en', 'English']]} /><//></section>`;
+    <${Field} label="Language / Язык"><${Segmented} label="Language" value=${language} onChange=${value => { localStorage.setItem('rpm.language', value); location.reload(); }} options=${[['ru', 'Русский'], ['en', 'English']]} /><//></section>`;
 }
 
 export function Settings({ target }) {

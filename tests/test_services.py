@@ -4,7 +4,8 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import changes, haproxy, insights, models, protection, restore, schemas, trace
+from app import changes, insights, models, protection, restore, schemas, trace
+from app.engines import haproxy
 
 
 class ServiceFixture(unittest.TestCase):
@@ -113,7 +114,7 @@ class ProtectionTests(ServiceFixture):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("&lt;b&gt;&quot;\\$HOME&quot;", text)
         config = haproxy.generate_config(self.db)
-        self.assertIn(f"userlist hpm_users_{self.shop.id}", config)
+        self.assertIn(f"userlist rpm_users_{self.shop.id}", config)
 
     def test_input_is_validated(self):
         base = {"name": "x", "servers": []}
