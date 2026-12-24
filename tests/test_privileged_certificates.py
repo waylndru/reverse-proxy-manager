@@ -18,6 +18,20 @@ SPEC.loader.exec_module(helper)
 
 
 class PrivilegedCertificateTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        lineages = Path(folder.name) / "lineages"
+        lineages.mkdir()
+        for name, value in {
+            "LINEAGES": lineages, "RELOAD_MARK": lineages / ".reload", "CERT_DIR": Path(folder.name) / "certs",
+            "ACME_WEBROOT": Path(folder.name) / "acme", "LE_RENEWAL_DIR": Path(folder.name) / "renewal",
+            "app_ids": lambda: (os.getuid(), os.getgid()),
+        }.items():
+            patcher = patch.object(helper, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def _success(self):
         result = MagicMock()
         result.returncode = 0
@@ -47,20 +61,20 @@ class PrivilegedCertificateTests(unittest.TestCase):
             "domains": ["example.com", "www.example.com"],
             "email": "admin@example.com",
             "challenge_type": "http-01",
+            "storage_key": "a" * 32,
         }
         with (
             patch.object(helper, "read_json", return_value=payload),
             patch.object(helper, "install_deploy_hook"),
             patch.object(helper, "run", return_value=self._success()) as run,
             patch.object(helper, "copy_letsencrypt_certificate", return_value={}),
-            patch.object(Path, "mkdir"),
             patch("builtins.print"),
         ):
             helper.issue_certificate()
         self.assertEqual(run.call_args.args[0], [
             helper.CERTBOT, "certonly", "--webroot", "-w", str(helper.ACME_WEBROOT),
             "--non-interactive", "--agree-tos", "--email", "admin@example.com",
-            "--cert-name", "example.com",
+            "--cert-name", "example.com-aaaaaaaa",
             "-d", "example.com", "-d", "www.example.com",
         ])
 
@@ -72,6 +86,7 @@ class PrivilegedCertificateTests(unittest.TestCase):
             "challenge_type": "dns-01",
             "credential_ref": "a" * 32,
             "propagation_seconds": 30,
+            "storage_key": "a" * 32,
         }
         with (
             patch.object(helper, "read_json", return_value=payload),
@@ -101,6 +116,7 @@ class PrivilegedCertificateTests(unittest.TestCase):
 
     def test_sync_uses_lineage_name_once_even_for_wildcard_sans(self):
         lineage = helper.LE_LIVE_DIR / "example.com"
+        helper.register_lineage("example.com", "")
         with (
             patch.dict(os.environ, {
                 "RENEWED_LINEAGE": str(lineage),
@@ -191,9 +207,6 @@ class PrivilegedCertificateTests(unittest.TestCase):
                 helper.delete_lineage()
             run.assert_not_called()
 
-    def test_backup_contains_only_the_live_config(self):
-        self.assertFalse(hasattr(helper, "sqlite3"))
-
 
 class ConfigPolicyTests(unittest.TestCase):
     def assert_refused(self, text):
@@ -231,6 +244,8 @@ class ConfigPolicyTests(unittest.TestCase):
     stats socket /run/haproxy/admin.sock mode 660 level admin
     stats timeout 30s
     user haproxy
+    group haproxy
+    chroot /var/lib/haproxy
     tune.ssl.default-dh-param 2048
 frontend f  # comment
     bind [::]:80

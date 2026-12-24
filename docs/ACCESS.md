@@ -20,7 +20,8 @@ client is blocked together with its /64 network.
 
 Never blocked automatically: private addresses, the networks listed under
 **Never block**, and addresses from which somebody signed in to this manager or
-to the sign-in page during the last 30 days.
+to the sign-in page during the last 60 days. Once assistants have a public
+address, this also goes for the addresses of Claude's cloud.
 
 To block by hand, open a request on the **Requests** page, or type the address
 into the search (`Ctrl K`). Blocks survive a reload and a restart: the manager

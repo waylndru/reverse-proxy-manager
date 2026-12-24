@@ -1,5 +1,6 @@
 import json
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,10 @@ MAX_HELPER_OUTPUT = 1_000_000
 
 class PrivilegedOperationError(RuntimeError):
     pass
+
+
+class HelperTimeout(PrivilegedOperationError):
+    """The helper is still at work, so nobody knows yet what it will have changed."""
 
 
 def run_helper(
@@ -25,25 +30,28 @@ def run_helper(
         text_input = json.dumps(json_input)
 
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             ["sudo", "-n", str(PRIVILEGED_HELPER), command],
-            input=text_input,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-    except (subprocess.TimeoutExpired, PermissionError) as exc:
-        # The helper runs as root, so stopping it may be refused.
-        raise PrivilegedOperationError(
+    except OSError as exc:
+        raise PrivilegedOperationError(f"'{command}' could not be started: {exc}") from exc
+    try:
+        # A haproxy.cfg written by hand may have comments in another encoding.
+        answer = process.communicate(text_input.encode("utf-8", "surrogateescape"), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # It runs as root and cannot be stopped from here; somebody has to hear it out.
+        threading.Thread(target=process.communicate, name=f"helper-{command}", daemon=True).start()
+        raise HelperTimeout(
             f"'{command}' took longer than {timeout} seconds; it may still finish. Look at the state before trying again."
         ) from exc
-    output = (result.stdout + result.stderr).strip()
+    stdout, stderr = (part.decode("utf-8", "replace") for part in answer)
+    output = (stdout + stderr).strip()
     if len(output) > MAX_HELPER_OUTPUT:
         output = output[:MAX_HELPER_OUTPUT] + "\n[output truncated]"
-    if result.returncode != 0:
-        raise PrivilegedOperationError(output or f"{command} failed with exit code {result.returncode}")
-    return result.stdout.strip()
+    if process.returncode != 0:
+        raise PrivilegedOperationError(output or f"{command} failed with exit code {process.returncode}")
+    return stdout.strip()
 
 
 def run_helper_json(

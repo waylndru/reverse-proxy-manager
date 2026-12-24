@@ -296,7 +296,7 @@ def server_use(args) -> int:
         print(f"Installing {engines.LABELS[args.name]}...", flush=True)
         channel = "project" if args.name == "caddy" else "distribution"
         try:
-            print(run_helper("engine-install", json_input={"engine": args.name, "channel": channel}, timeout=960))
+            print(run_helper("engine-install", json_input={"engine": args.name, "channel": channel}, timeout=5460))
         except PrivilegedOperationError as exc:
             print(str(exc), file=sys.stderr)
             return 1

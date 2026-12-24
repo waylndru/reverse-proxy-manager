@@ -63,7 +63,8 @@ manager also creates the record of a newly published name:
 - It happens when the changes are applied, for names in the zones of the DNS
   accounts. A record that exists is never changed, wherever it leads.
 - The record is an `A` record (`AAAA` for an IPv6 address) without Cloudflare's
-  proxy, with the comment `Reverse Proxy Manager`.
+  proxy. Its comment is `Reverse Proxy Manager` and a number of this installation,
+  so that two managers can share a zone.
 - When the name is deleted or the change is undone, the record goes too, but only
   if it has that comment and still leads to this server. While a change is on
   trial no record is deleted.

@@ -26,7 +26,6 @@ def _live_payload() -> dict:
         **collector.snapshot,
         "engine": engines.live(), "http3": engines.supports_http3(engines.live()),
         "udp": engines.live() != "haproxy" or Path(engines.NGINX).is_file(),
-        "hosts": access_log.hosts(),
         "log": access_log.last_seen > 0,
         "trouble": site_watch.trouble,
         "turned_away": collector.turned_away,
@@ -47,7 +46,6 @@ async def live_stream(request: Request, requests: bool = False):
         last_event = journal.recent[-1]["id"] if journal.recent else 0
         deadline = time.monotonic() + STREAM_SECONDS
         try:
-            yield _message("history", list(collector.live))
             while time.monotonic() < deadline and not closing.is_set() and not await request.is_disconnected():
                 if collector.version != version:
                     version = collector.version

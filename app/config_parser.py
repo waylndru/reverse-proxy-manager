@@ -452,6 +452,10 @@ def _parse_frontend(
             default_backend = line.split()[1]
         elif line.startswith("acl ") and len(line.split(None, 2)) == 3:
             _keyword, acl_name, expression = line.split(None, 2)
+            # Path rules of the manager compare a cleaned path.
+            own = re.fullmatch(rf"{re.escape(protection.CLEAN_PATH)} -m (str|beg) (.+)", expression)
+            if own:
+                expression = f"{'path' if own[1] == 'str' else 'path_beg'} {own[2]}"
             acls.setdefault(acl_name, []).append(expression)
     if not binds:
         warnings.append(f"Frontend '{name}' has no supported bind address and was not imported")
@@ -465,6 +469,8 @@ def _parse_frontend(
     keep_order = False
     for line in lines:
         if line.startswith(("bind ", "mode ", "maxconn ", "default_backend ", "acl ")):
+            continue
+        if line.startswith("http-request ") and "(txn.rpm_path)" in line:
             continue
         if line.startswith("use_backend "):
             match = re.fullmatch(r"use_backend (\S+) if (.+)", line)

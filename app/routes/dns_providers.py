@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from .. import auth, dns, models, schemas, ssl_manager
 from ..database import get_db
+from .certificates import CERTIFICATE_JOBS
 
 router = APIRouter()
 
@@ -130,6 +131,8 @@ def delete_dns_provider(
         models.Certificate.dns_provider_id == provider_id
     ).count():
         raise HTTPException(409, "DNS provider is used by one or more certificates")
+    if any(job["status"] in {"queued", "running"} for job in list(CERTIFICATE_JOBS.values())):
+        raise HTTPException(409, "A certificate is being issued right now; try again when that is done")
     try:
         ssl_manager.delete_cloudflare_credentials(provider.credential_ref)
     except RuntimeError as exc:

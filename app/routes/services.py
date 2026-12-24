@@ -10,7 +10,7 @@ from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..metrics import collector
 from ..privileged import PrivilegedOperationError
-from .common import protection_values, refuse_lost_name, refuse_reserved_name, reserved_name, rule_hides, rule_host
+from .common import protection_values, refuse_lost_name, refuse_reserved_name, rule_hides, rule_host
 from .frontends import _raise_bind_conflict
 
 router = APIRouter()
@@ -36,7 +36,7 @@ def free_name(db: Session, base: str) -> str:
     """HAProxy 3.3 wants the names of services and entry points to differ as well."""
     taken = {name for kind in (models.Backend, models.Frontend) for name, in db.query(kind.name)}
     return next(name for name in (base, *(f"{base[:94]}-{number}" for number in range(2, 10_000)))
-                if name not in taken and not reserved_name(name))
+                if name not in taken and not schemas.is_reserved_name(name))
 
 
 def place_rule(rules: list[models.RoutingRule], new: models.RoutingRule, first: bool = False) -> None:

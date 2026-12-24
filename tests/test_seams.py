@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -380,10 +381,19 @@ class PredictionTests(SeamFixture):
 
 class HelperTests(unittest.TestCase):
     def test_a_slow_helper_is_explained(self):
-        for problem in (subprocess.TimeoutExpired("sudo", 1), PermissionError(1, "Operation not permitted")):
-            with patch.object(privileged.subprocess, "run", side_effect=problem):
-                with self.assertRaisesRegex(privileged.PrivilegedOperationError, "took longer"):
-                    privileged.run_helper("check", timeout=1)
+        """It runs as root, so it cannot be stopped, and nobody may wait for it."""
+        start = subprocess.Popen
+        with (
+            patch.object(privileged.subprocess, "Popen", side_effect=lambda _command, **options: start(["sleep", "4"], **options)),
+            patch.object(start, "kill", side_effect=PermissionError(1, "Operation not permitted")),
+        ):
+            begin = time.monotonic()
+            with self.assertRaisesRegex(privileged.HelperTimeout, "took longer"):
+                privileged.run_helper("check", text_input="x" * 200_000, timeout=0.3)
+            self.assertLess(time.monotonic() - begin, 3)
+        with patch.object(privileged.subprocess, "Popen", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaisesRegex(privileged.PrivilegedOperationError, "could not be started"):
+                privileged.run_helper("check")
 
     def test_a_second_operation_does_not_wait_forever(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(helper, "LOCK_PATH", Path(folder) / "lock"):
@@ -458,8 +468,9 @@ class NoticeTests(SeamFixture):
                 raise OSError("query is too old")
             sent.append(payload["text"])
 
-        update = {"update_id": 1, "callback_query": {"id": "1", "data": "keep", "message": {"message_id": 1, "chat": {"id": 5}}}}
-        with patch.object(bot, "call", call), patch.object(bot.changes, "confirm", return_value=True):
+        update = {"update_id": 1, "callback_query": {"id": "1", "data": "keep x.cfg", "message": {"message_id": 1, "chat": {"id": 5}}}}
+        with patch.object(bot, "call", call), patch.object(bot.changes, "confirm", return_value=True), \
+                patch.object(bot.changes, "pending", return_value={"backup": "x.cfg"}):
             bot.Bot().handle(update, {"notify_telegram_token": "t", "notify_telegram_chat": "5"})
         self.assertEqual(sent, ["The new configuration stays."])
 

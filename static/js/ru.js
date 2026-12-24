@@ -984,4 +984,6 @@ export default {
   "DNS records": "записи DNS",
   "create a DNS record": "создать запись DNS",
   "delete a DNS record": "удалить запись DNS",
+  "This cannot be decided: it depends on extra directives": "Не определить: зависит от дополнительных директив",
+  "Programs whose server speaks first (SMTP, MySQL, FTP) do not open on this TCP port; give them a port of their own": "Программы, где первым говорит сервер (SMTP, MySQL, FTP), на этом TCP-порту не откроются; дайте им отдельный порт",
 };

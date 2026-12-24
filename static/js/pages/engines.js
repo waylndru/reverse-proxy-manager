@@ -18,6 +18,7 @@ const NOTES = {
   http3: 'The installed build cannot do HTTP/3, visitors keep using HTTP/2',
   udp_timeout: 'Silent UDP clients are forgotten after 30 seconds, this cannot be changed',
   udp_address: 'UDP answers leave from the main address of this server; if clients use another one, enter it in the entry point',
+  speaks_first: 'Programs whose server speaks first (SMTP, MySQL, FTP) do not open on this TCP port; give them a port of their own',
   error: 'This cannot be translated',
 };
 const KINDS = { blocking: 'Stands in the way', different: 'Works differently', ignored: 'Will be left out' };

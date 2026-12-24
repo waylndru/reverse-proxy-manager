@@ -101,7 +101,8 @@ class Caddy:
         request = value["request"]
         frontend = value["logger"].removeprefix("http.log.access.")
         status = int(value.get("status") or 0)
-        agent = request.get("headers", {}).get("User-Agent") or [""]
+        # The headers are only there until the first configuration of this version is applied.
+        agent = [value.get("ua") or ""] if "ua" in value else request.get("headers", {}).get("User-Agent") or [""]
         return _entry(
             "http", request["remote_ip"], frontend, value.get("be") or "", value.get("to") or "",
             tls="tls" in request, http=http_version(request.get("proto", "")), status=status or -1, bytes=int(value.get("size") or 0),

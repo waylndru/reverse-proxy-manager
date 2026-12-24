@@ -3,6 +3,7 @@
 import difflib
 import json
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -136,9 +137,8 @@ def compare_states(before: dict, after: dict) -> list[dict]:
 def _mask(text: str) -> str:
     lines = []
     for line in text.splitlines():
-        words = line.split()
-        if words[:2] == ["stats", "auth"] or words[:1] == ["user"] and "password" in words:
-            line = line[: line.index(words[-1])] + "•••"
+        # The password may be quoted and contain blanks. In a diff a sign stands in front.
+        line = re.sub(r"^([-+ ]?\s*(?:stats auth|user \S+ password)\s).*", r"\1•••", line)
         lines.append(line)
     return "\n".join(lines)
 
@@ -281,6 +281,10 @@ def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bo
         ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
     except ValueError as exc:
         ok, message = False, str(exc)
+    in_place = engines.live() == engines.of_backup(backup.name) and engines.read_live() == config
+    if not ok and in_place and " is used by " in message:
+        # Nothing was left to undo; the ports may belong to a server that was there before the change.
+        ok = True
     installed()
     if ok or announce:
         journal.add_event(

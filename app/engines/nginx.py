@@ -676,10 +676,14 @@ def _indent(lines: list[str]) -> list[str]:
     return [f"    {line}" if line else "" for line in lines]
 
 
-LOG_FORMAT = """log_format rpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$rpm_fe","be":"$rpm_be",'
+# A visitor chooses these. Longer than a datagram, the whole line would be lost.
+LOG_FORMAT = """map $http_user_agent $rpm_log_ua { "~^(?<rpm_cut_ua>.{0,300})" $rpm_cut_ua; }
+map $http_host $rpm_log_host { "~^(?<rpm_cut_host>.{0,260})" $rpm_cut_host; }
+map $request_uri $rpm_log_uri { "~^(?<rpm_cut_uri>.{0,2000})" $rpm_cut_uri; }
+log_format rpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$rpm_fe","be":"$rpm_be",'
     '"to":"$upstream_addr","tls":"$https","status":"$status","bytes":"$bytes_sent","time":"$request_time",'
-    '"wait":"$upstream_header_time","http":"$server_protocol","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
-    '"path":"$request_uri"}';""".splitlines()
+    '"wait":"$upstream_header_time","http":"$server_protocol","host":"$rpm_log_host","ua":"$rpm_log_ua","method":"$request_method",'
+    '"path":"$rpm_log_uri"}';""".splitlines()
 LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=rpm"
 ACCESS_LOG = f"access_log {LOG_TARGET} rpm;"
 

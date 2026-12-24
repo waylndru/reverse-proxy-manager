@@ -114,7 +114,7 @@ class HAProxyConfigTests(unittest.TestCase):
             self.db.commit()
             words = [helper.tokenize(line) for line in haproxy.generate_config(self.db).splitlines()]
             self.assertIn(["stats", "auth", f"admin:{value}"], words)
-            self.assertIn(["option", "httpchk", "GET", "/a'b#c\\d"], words)
+            self.assertIn(["option", "httpchk", "GET", "/a'b"], words)
         password.value = "ordinary$pass"
         self.db.commit()
         self.assertIn("    stats auth admin:ordinary$pass\n", haproxy.generate_config(self.db))

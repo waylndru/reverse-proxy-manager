@@ -240,7 +240,7 @@ def build(db: Session, engine: str) -> Plan:
     from . import supports_http3
 
     quic = supports_http3(engine)
-    topology = collect(db)
+    topology = collect(db, engine)
     values = get_global_defaults(db)
     portal = protection.portal_settings(values)
     plan = Plan(values, portal, {})

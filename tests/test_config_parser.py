@@ -30,6 +30,23 @@ backend app
         self.assertEqual(parsed["backends"][0]["extra_config"].strip(), "http-request set-header X-Kept 1")
         self.assertTrue(any("sign-in" in item for item in parsed["warnings"]))
 
+    def test_own_path_rules_stay_rules(self):
+        parsed = parse_haproxy_config(f"""
+frontend web
+    bind *:80
+    mode http
+{chr(10).join(protection.path_lines(["/admin"]))}
+    acl pathpfx_app path_beg -i /admin
+    acl pathpfx_app {protection.CLEAN_PATH} -m beg -i /admin
+    use_backend app if pathpfx_app
+backend app
+    mode http
+    server one 10.0.0.1:80
+""")
+        entry = parsed["frontends"][0]
+        self.assertEqual(entry["extra_config"].strip(), "")
+        self.assertEqual([(rule["rule_type"], rule["match_value"]) for rule in entry["routing_rules"]], [("path_prefix", "/admin")])
+
     def test_parses_basic_frontend_and_backend(self):
         parsed = parse_haproxy_config(
             """

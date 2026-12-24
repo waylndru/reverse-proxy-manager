@@ -16,7 +16,6 @@ import sqlite3
 import threading
 import time
 import urllib.request
-from collections import deque
 
 from . import engines, journal, models
 from .engines import haproxy
@@ -119,7 +118,6 @@ class Collector:
     def __init__(self) -> None:
         self.version = 0
         self.snapshot: dict = {"ok": False, "ts": 0, "source": None, "proxies": {}, "total": {}}
-        self.live: deque = deque(maxlen=300)
         self.viewers = 0
         self._previous: dict[tuple[str, str], dict] = {}
         self._previous_at = 0.0
@@ -245,7 +243,6 @@ class Collector:
         self.snapshot = {
             "ok": True, "ts": now, "source": source, "proxies": proxies, "total": total,
         }
-        self.live.append({"ts": now, **total})
         self.version += 1
 
     def _track_states(self, rows: list[dict]) -> None:

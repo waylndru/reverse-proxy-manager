@@ -105,7 +105,7 @@ def cleanup_crt_lists(current_config: str = "") -> int:
         try:
             referenced.update(
                 _crt_lists_referenced_by(
-                    live_path.read_text(encoding="utf-8")
+                    live_path.read_text(encoding="utf-8", errors="replace")
                 )
             )
         except OSError:
@@ -159,7 +159,7 @@ def _own_lines(text: str) -> str:
 def generate_config(db: Session) -> str:
     gc = get_global_defaults(db)
 
-    topology = collect(db)
+    topology = collect(db, "haproxy")
     http3 = any(fe.http3 and fe.mode == "http" and fe.ssl_enabled for fe in topology.frontends) and _has_quic()
     config_lines = []
 
@@ -429,7 +429,7 @@ def generate_config(db: Session) -> str:
         config_lines.append(f"    balance {be.balance}")
 
         if be.mode == "http" and be.health_check:
-            config_lines.append(f"    option httpchk GET {protection.argument(be.health_check_uri)}")
+            config_lines.append(f"    option httpchk GET {protection.argument(be.health_check_uri.partition('#')[0] or '/')}")
 
         if be.sticky_sessions and be.mode == "http":
             config_lines.append(f"    cookie SERVERID insert indirect nocache")
@@ -569,7 +569,7 @@ def check_policy(config_text: str) -> tuple[bool, str]:
 def live_config_uses(path: str) -> bool:
     """Whether the running configuration loads this file, also via crt-lists."""
     try:
-        config = Path(CONFIG).read_text(encoding="utf-8")
+        config = Path(CONFIG).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     texts = [config]

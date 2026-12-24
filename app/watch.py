@@ -159,7 +159,11 @@ class SiteWatch:
         with SessionLocal() as db:
             items = _only_applied(sitecheck.targets(db))
             results = sitecheck.check_all(items)
-            closed = {row.name for row in db.query(models.Backend).filter_by(maintenance=True)}
+            # What is only prepared does not silence anything yet.
+            services = applied.tables().get("backends")
+            closed = {row["name"] for row in services if row.get("maintenance")} if services is not None else {
+                row.name for row in db.query(models.Backend).filter_by(maintenance=True)
+            }
             now, sites, minute, explained = time.time(), {}, {}, set()
             for item in items:
                 key = f"{item['host']}:{item['port']}"

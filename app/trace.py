@@ -52,8 +52,8 @@ def rule_matches(rule: models.RoutingRule, host: str, path: str, sni: str) -> bo
     if rule.rule_type == "sni":
         return names_match(value, sni)
     if rule.rule_type == "path":
-        return value == path.lower()
-    return path.lower().startswith(value)
+        return protection.plain_path(path).lower() == protection.plain_path(value)
+    return protection.plain_path(path).lower().startswith(protection.plain_path(value))
 
 
 def _extra_answer(verdicts: list[tuple[str, bool | None]], phases: tuple[str, ...]) -> tuple[str, list[str]] | None:

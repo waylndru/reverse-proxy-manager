@@ -48,8 +48,10 @@ issuance). Two certificates for the same domain therefore never share
 `fullchain.pem`, `privkey.pem` or `combined.pem`, and deleting one certificate
 cannot remove files still referenced by another.
 
-Let's Encrypt lineages store the storage key of their current directory in
-`data/certs/.lineage-keys/<lineage>.key`. The Certbot deploy hook reuses that
+The certificates of this manager are listed in
+`/etc/letsencrypt/reverse-proxy-manager/lineages/`, where only root can write.
+Other certificates of Certbot on the same machine are never copied or deleted.
+The Certbot deploy hook reuses that
 key after renewal, so the files exchanged for an existing certificate stay in
 the same directory. Every issued certificate has a lineage of its own, so
 requesting a second certificate for a domain does not stop the renewal of the

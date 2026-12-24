@@ -7,13 +7,8 @@ from .. import models, protection, schemas
 from ..safety import names_match
 
 
-def reserved_name(name: str) -> bool:
-    """Names the generated configuration uses itself."""
-    return name in {"stats", "acme_challenge"} or name.startswith("rpm_")
-
-
 def refuse_reserved_name(name: str) -> None:
-    if reserved_name(name):
+    if schemas.is_reserved_name(name):
         raise HTTPException(400, f"The name '{name}' is used by the manager itself; choose another one")
 
 

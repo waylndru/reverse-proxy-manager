@@ -392,7 +392,7 @@ class InterruptedSwitchTests(unittest.TestCase):
         self.mark = Path(folder.name) / "switching.json"
         self.config = Path(folder.name) / "haproxy.cfg"
         self.config.write_text("global\n")
-        self.active, self.log = set(), []
+        self.active, self.enabled, self.log = set(), {"reverse-proxy-nginx.service"}, []
 
         def run(command, **_options):
             action, units = command[1], command[2:]
@@ -403,7 +403,8 @@ class InterruptedSwitchTests(unittest.TestCase):
         for name, value in {
             "SWITCH_MARK": self.mark, "HAPROXY_CONFIG": self.config, "ENGINE_DIR": Path(folder.name),
             "exclusive_lock": contextlib.nullcontext, "run": run, "run_companion": Mock(),
-            "is_active": lambda unit: unit in self.active,
+            "is_active": lambda unit: unit in self.active, "is_enabled": lambda unit: unit in self.enabled,
+            "TAKEN_OVER": Path(folder.name) / "taken-over.json", "MASK_MARK": Path(folder.name) / "masked",
             "start_with_machine": lambda action, units: self.log.append((action, *units)),
         }.items():
             patcher = patch.object(helper, name, value)
@@ -423,6 +424,7 @@ class InterruptedSwitchTests(unittest.TestCase):
         self.assertIn(("enable", "haproxy.service"), self.log)
 
     def test_the_new_one_works_already(self):
+        self.enabled = {"haproxy.service"}
         self.assertEqual(self.recover({"reverse-proxy-nginx.service"}), {"reverse-proxy-nginx.service"})
         # Never a moment in which nothing would start with the machine.
         self.assertLess(self.log.index(("enable", "reverse-proxy-nginx.service")), self.log.index(("disable", "haproxy.service")))

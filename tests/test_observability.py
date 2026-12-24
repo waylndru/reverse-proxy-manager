@@ -64,7 +64,6 @@ class AccessLogTests(unittest.TestCase):
         self.assertEqual(len(log.search(status="5xx")), 1)
         self.assertEqual(len(log.search(q="CART")), 2)
         self.assertEqual(log.search(backend="other"), [])
-        self.assertEqual(log.hosts(), {"shop|shop.example.com": 2})
         self.assertEqual(log.summary()["errors"], [("502 shop.example.com/cart", 1)])
         first, second = (entry["id"] for entry in log.entries)
         self.assertEqual([entry["id"] for entry in log.since(first)], [second])
@@ -143,8 +142,7 @@ class DeliveryTests(unittest.TestCase):
 
         self.addCleanup(observability.closing.clear)
         parts = asyncio.run(asyncio.wait_for(read(), 5))
-        self.assertTrue(parts[0].startswith("event: history"))
-
+        self.assertTrue(parts[0].startswith("event: live"))
 
     def test_requests_arriving_meanwhile_are_not_lost(self):
         log = AccessLog()
@@ -164,7 +162,7 @@ class DeliveryTests(unittest.TestCase):
             response = await observability.live_stream(Request(), requests=True)
             sent = []
             async for part in response.body_iterator:
-                if part.startswith("event: history"):
+                if part.startswith("event: live") and not log.entries:
                     log.feed(HTTP)
                 if part.startswith("event: requests"):
                     sent += [entry["id"] for entry in json.loads(part.split("data: ", 1)[1])]

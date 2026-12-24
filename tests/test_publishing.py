@@ -38,12 +38,12 @@ class ReservedNameTests(PublishingFixture):
         self.assertEqual(self.publish("stats.example.com")["name"], "stats-2")
 
     def test_reserved_names_are_refused_everywhere(self):
-        self.refused(400, lambda: self.publish("a.example.com", name="stats"))
+        with self.assertRaisesRegex(ValueError, "choose another one"):
+            self.publish("a.example.com", name="Stats")
+        with self.assertRaisesRegex(ValueError, "choose another one"):
+            schemas.PortPublish(name="rpm_portal", port=7000, address="10.0.0.9", target_port=7000)
         self.refused(400, backends.create_backend, schemas.BackendCreate(name="acme_challenge", servers=[]), self.db)
         self.refused(400, frontends.create_frontend, schemas.FrontendCreate(name="stats", bind_port=81), self.db)
-        self.refused(400, services.publish_port, schemas.PortPublish(
-            name="rpm_portal", port=7000, address="10.0.0.9", target_port=7000
-        ), self.db)
 
     def test_a_service_that_has_such_a_name_can_still_be_saved(self):
         old = self.backend("stats")

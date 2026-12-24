@@ -209,7 +209,7 @@ class GeneratedConfigTests(ServiceFixture):
 
     def test_names_that_differ_in_capitals_only(self):
         self.backend("Shop")
-        with self.assertRaisesRegex(ValueError, "cannot tell 'shop' and 'Shop' apart"):
+        with self.assertRaisesRegex(ValueError, "services 'shop' and 'Shop' apart"):
             engines.generate(self.db, "nginx")
 
     def test_a_timeout_of_zero_is_no_limit(self):
@@ -458,6 +458,26 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((after["project"]["haproxy"], after["project"]["nginx"]), ("3.2.30", "1.30.9"))
         self.assertEqual((after["branch"], after["waiting"], after["failed"]), ("3.2", "3.4", True))
 
+    def test_a_list_that_was_cut_off_blocks_nothing(self):
+        cut_off = gzip.compress(b"Package: nginx\nVersion: 1.30.9-1\n" * 50)[:-20]
+        with (
+            tempfile.TemporaryDirectory() as directory, patch.object(packages, "CACHE", Path(directory) / "versions.json"),
+            patch.object(packages, "run_helper", side_effect=PrivilegedOperationError("a source of somebody else is gone")),
+            patch.object(packages, "_release", return_value=("ubuntu", "noble", "amd64")),
+            patch.object(packages, "_haproxy_from_project", return_value={"version": "3.4.9", "branch": "3.4", "waiting": ""}),
+            patch.object(packages, "_download", return_value=cut_off), patch("builtins.print"),
+            patch.object(packages.urllib.request, "urlopen", side_effect=OSError),
+            patch.object(packages.threading, "Thread", side_effect=lambda target, **_options: Mock(start=target)),
+            patch.object(packages, "_job", {}),
+        ):
+            self.assertTrue(packages.refresh())
+            self.assertEqual((packages._job["running"], packages._job["ok"]), (False, False))
+            self.assertIn("somebody else", packages._job["message"])
+            self.assertEqual(packages._cached()["project"], {"haproxy": "3.4.9", "nginx": "", "caddy": ""})
+            with patch.object(packages, "_refresh", side_effect=EOFError):
+                self.assertTrue(packages.refresh())
+            self.assertFalse(packages._job["running"])
+
     def test_packages_are_asked_once_until_they_change(self):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder) / "status"
@@ -511,7 +531,7 @@ class LifecycleTests(unittest.TestCase):
 
             def apt(*arguments, **_options):
                 calls.append((source.read_text().split()[-2], *arguments))
-                return Mock(returncode=0)
+                return Mock(returncode=0, stdout="", stderr="")
 
             with (
                 patch.object(helper, "SOURCES", Path(directory)), patch.object(helper, "KEYS", Path("deploy/keys")),
@@ -520,16 +540,21 @@ class LifecycleTests(unittest.TestCase):
                 patch.object(helper, "installed_version", side_effect=["3.2.30-1", "3.4.11-1"]),
                 patch.object(helper, "live_engine", return_value="haproxy"),
                 patch.object(helper, "is_enabled", return_value=True),
-                patch.object(helper, "is_active", side_effect=[True, True, False, False]),
+                patch.object(helper, "is_active", side_effect=[True, True, False, True]),
+                patch.object(helper, "MASK_MARK", Path(directory) / "masked"),
                 patch.object(helper, "start_problem", return_value="unknown keyword"),
                 patch.object(helper, "run", return_value=Mock(returncode=0)), patch.object(helper, "apt", side_effect=apt),
                 self.assertRaisesRegex(helper.HelperError, "version 3.2.30-1 is back: unknown keyword"),
             ):
                 helper.install_packages("haproxy", "project", "3.4")
         old, new = "trixie-backports-3.2", "trixie-backports-3.4"
-        self.assertEqual([call[:2] for call in calls], [(new, "update"), (new, "install"), (old, "update"), (old, "install")])
-        self.assertIn(new, calls[1])
-        self.assertEqual(calls[3][-1], "haproxy=3.2.30-1")
+        self.assertEqual([call[:2] for call in calls], [
+            (new, "update"), (new, "install"), (new, "install"), (old, "update"), (old, "install"), (old, "install"),
+        ])
+        self.assertIn(new, calls[2])
+        self.assertIn("haproxy=3.2.30-1", calls[5])
+        # Only the download may be cut off by a time limit.
+        self.assertEqual(["--download-only" in call for call in calls], [False, True, False, False, True, False])
 
     def test_a_backup_belongs_to_its_server(self):
         self.assertEqual(engines.of_backup("caddy_20260101_000000_000000.json"), "caddy")
