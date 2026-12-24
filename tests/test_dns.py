@@ -3,7 +3,10 @@
 import contextlib
 import io
 import json
+import tempfile
 import unittest
+import urllib.error
+from pathlib import Path
 from unittest.mock import patch
 
 from app import assistant, dns, models
@@ -139,7 +142,8 @@ class HelperRecordTests(unittest.TestCase):
         with (
             patch.object(helper, "read_json", return_value={"credential_ref": "a" * 32, "zone": "example.com", **payload}),
             patch.object(helper, "read_cloudflare_token", return_value="t" * 40),
-            patch.object(helper, "cloudflare_request", request), contextlib.redirect_stdout(output),
+            patch.object(helper, "cloudflare_request", request), patch.object(helper, "installation_id", return_value="1" * 16),
+            patch.object(helper, "own_address", return_value=HERE), contextlib.redirect_stdout(output),
         ):
             helper.cloudflare_records()
         return json.loads(output.getvalue())
@@ -149,7 +153,20 @@ class HelperRecordTests(unittest.TestCase):
         with self.assertRaises(helper.HelperError):
             self.run_it({"id": number, "comment": "by hand"}, action="delete", record_id=number)
         self.assertNotIn("DELETE", [method for method, *_ in self.asked])
-        self.assertTrue(self.run_it({"id": number, "comment": helper.RECORD_MARK}, action="delete", record_id=number)["deleted"])
+        # Another installation in the same zone, and one from when all of them used the same mark.
+        for record in (
+            {"comment": f"{helper.RECORD_MARK} {'2' * 16}", "type": "A", "content": HERE},
+            {"comment": helper.RECORD_MARK, "type": "A", "content": ELSEWHERE},
+        ):
+            with self.assertRaises(helper.HelperError):
+                self.run_it({"id": number, **record}, action="delete", record_id=number)
+            self.assertFalse(self.run_it([record], action="list")["records"][0]["made_here"])
+        for record in (
+            {"comment": f"{helper.RECORD_MARK} {'1' * 16}", "type": "A", "content": ELSEWHERE},
+            {"comment": helper.RECORD_MARK, "type": "A", "content": HERE},
+        ):
+            self.assertTrue(self.run_it({"id": number, **record}, action="delete", record_id=number)["deleted"])
+            self.assertTrue(self.run_it([record], action="list")["records"][0]["made_here"])
 
     def test_only_addresses_inside_the_zone_are_created(self):
         for values in (
@@ -159,7 +176,21 @@ class HelperRecordTests(unittest.TestCase):
             with self.assertRaises(helper.HelperError):
                 self.run_it({}, action="create", **values)
         self.run_it({"id": "1"}, action="create", name="a.example.com", type="A", content=HERE)
-        self.assertEqual(self.asked[-1][2]["comment"], dns.MARK)
+        self.assertEqual(self.asked[-1][2]["comment"], f"{dns.MARK} {'1' * 16}")
+
+    def test_the_mark_of_this_installation_lasts(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(helper, "INSTALLATION_ID", Path(folder) / "id"):
+            first = helper.installation_id()
+            self.assertRegex(first, r"^[0-9a-f]{16}$")
+            self.assertEqual(helper.installation_id(), first)
+
+    def test_the_reason_of_cloudflare_is_shown(self):
+        body = json.dumps({"success": False, "errors": [{"message": "An identical record already exists."}]}).encode()
+        for answer, text in ((body, "An identical record already exists"), (b"<html>", "HTTP 400")):
+            problem = urllib.error.HTTPError("https://example.com", 400, "Bad Request", None, io.BytesIO(answer))
+            with patch.object(helper.urllib.request, "urlopen", side_effect=problem), \
+                    self.assertRaisesRegex(helper.HelperError, text):
+                helper.cloudflare_request("t" * 40, "POST", "/zones/z/dns_records", {})
 
 
 if __name__ == "__main__":

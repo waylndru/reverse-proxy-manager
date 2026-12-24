@@ -161,12 +161,16 @@ def _ask_distribution(name: str) -> str:
 
 
 def _refresh() -> str:
-    run_helper("engine-refresh", timeout=200)
+    problem = ""
+    try:
+        run_helper("engine-refresh", timeout=200)
+    except PrivilegedOperationError as exc:  # perhaps a source of somebody else; the projects can still be asked
+        problem = str(exc)
     before = _cached()
     # What was known stays when a project cannot be reached.
     offered = dict(before["project"])
     haproxy_branch = {"branch": before["branch"], "waiting": before["waiting"]}
-    failed = False
+    failed = bool(problem)
     for name in NAMES:
         try:
             if name == "haproxy":
@@ -174,14 +178,16 @@ def _refresh() -> str:
                 offered[name] = haproxy_branch["version"]
             else:
                 offered[name] = _from_project(name)
-        except (OSError, ValueError, KeyError) as exc:
-            print(f"versions of {name}: {exc}", flush=True)
+        except Exception as exc:  # also a list that was cut off
+            print(f"versions of {name}: {type(exc).__name__}: {exc}", flush=True)
             offered.setdefault(name, "")
             failed = True
     CACHE.write_text(json.dumps({
         "checked": time.time(), "failed": failed, "project": offered,
         "branch": haproxy_branch["branch"], "waiting": haproxy_branch["waiting"],
     }), encoding="utf-8")
+    if problem:
+        raise PrivilegedOperationError(problem)
     return ""
 
 
@@ -218,7 +224,7 @@ def _install(name: str, channel: str) -> str:
     request = {"engine": name, "channel": channel}
     if name == "haproxy" and channel == "project":
         request["branch"] = cache["branch"]
-    message = run_helper("engine-install", json_input=request, timeout=960)
+    message = run_helper("engine-install", json_input=request, timeout=5460)  # the helper itself ends after 5400
     after = version(name)
     if after != before:
         kind = "server_updated" if before else "server_installed"
@@ -236,8 +242,8 @@ def _start(kind: str, name: str, work) -> bool:
     def run() -> None:
         try:
             ok, message = True, work()
-        except (PrivilegedOperationError, subprocess.TimeoutExpired, OSError) as exc:
-            ok, message = False, str(exc)[-2000:]
+        except Exception as exc:  # whatever it was, the next job has to be possible
+            ok, message = False, (str(exc) or type(exc).__name__)[-2000:]
         _job.update(running=False, ok=ok, message=message, finished=time.time())
 
     threading.Thread(target=run, name="packages", daemon=True).start()

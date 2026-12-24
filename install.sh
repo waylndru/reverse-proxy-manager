@@ -696,6 +696,9 @@ rm -f -- "$ENV_TMP"
 ENV_TMP=""
 /usr/local/sbin/reverse-proxy-manager-privileged install-hook
 [[ "$MOVING" == false ]] || take_over
+# From before the helper kept a list of its own; Certbot's own files prove what belongs there.
+/usr/local/sbin/reverse-proxy-manager-privileged enrol-lineages ||
+    echo "WARNING: not every certificate could be entered; look at the renewals under Certificates." >&2
 
 AUTH_CONFIGURED=true
 if ! /usr/local/sbin/reverse-proxy-managerctl user exists; then
