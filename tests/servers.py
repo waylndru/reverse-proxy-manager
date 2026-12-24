@@ -288,7 +288,7 @@ def assistants(name: str) -> None:
     assert isinstance(seen, dict) and seen["web_server"]["answers"], (name, seen)
     assert ask_assistant("overview", public, host, key="rpm_wrong") == 401
     assert ask_assistant("overview", public, "other.example.com") != 200
-    for path in ("/", "/api/status", "/static/js/app.js"):
+    for path in ("/", "/api/status", "/static/js/app.js", "/login"):
         request = urllib.request.Request(public + path, headers={"Host": host})
         try:
             urllib.request.urlopen(request, context=context, timeout=5)
