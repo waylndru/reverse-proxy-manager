@@ -18,7 +18,7 @@ TERMINAL = {"return", "deny", "reject", "tarpit", "redirect", "silent-drop"}
 # Options and directives that only tune HAProxy itself or describe its defaults.
 HARMLESS_OPTIONS = {
     "http-keep-alive", "http-server-close", "httpclose", "forceclose", "httplog", "tcplog",
-    "dontlognull", "dontlog-normal", "log-health-checks", "redispatch", "tcpka", "clitcpka",
+    "dontlognull", "idle-close-on-response", "dontlog-normal", "log-health-checks", "redispatch", "tcpka", "clitcpka",
     "srvtcpka", "http-buffer-request", "http-no-delay", "splice-auto", "logasap", "contstats",
     "prefer-last-server", "tcp-smart-accept", "tcp-smart-connect", "abortonclose",
 }
@@ -350,6 +350,10 @@ def _directive(words: list[str], result: Extras, acls: dict, tls: bool, mode: st
         result.answers.append(_answer(action, parameters, when, keyword == "tcp-request"))
         return
     if mode == "http" and keyword != "tcp-request" and action in {"set-header", "add-header", "del-header"}:
+        names = re.fullmatch(r"\^\(([\w|-]+)\)\$", parameters[0]) if parameters[1:] == ["-m", "reg"] else None
+        if action == "del-header" and names:  # written by the manager itself
+            result.headers += [HeaderChange(when, "request", "del", name, ()) for name in names[1].split("|")]
+            return
         if len(parameters) != (1 if action == "del-header" else 2):
             raise Unsupported("unknown parameters")
         value = _value(parameters[1]) if len(parameters) == 2 else ()

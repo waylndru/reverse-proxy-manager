@@ -424,6 +424,7 @@ def _parse_frontend(
             http_to_https = not ssl_enabled
         elif line in {
             "capture request header Host len 100", "capture request header User-Agent len 160",
+            "option idle-close-on-response",
         }:
             continue
         elif quic_ports and re.match(r"http-(after-)?response set-header alt-svc ", line, re.IGNORECASE):
@@ -514,7 +515,9 @@ def _parse_backend(name: str, lines: list[str], default_mode: str, warnings: lis
         )
         lines = [
             line for line in lines
-            if "rpm_" not in line and line != "http-request del-header Remote-User"
+            if "rpm_" not in line and line not in {
+                "http-request del-header Remote-User", "http-request del-header ^(remote_user)$ -m reg",
+            }
         ]
     lines = [
         line for line in lines

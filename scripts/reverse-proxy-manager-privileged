@@ -61,6 +61,7 @@ SOURCES = Path("/etc/apt/sources.list.d")
 LIBRARY = Path("/usr/local/lib/reverse-proxy-manager")
 KEYS = LIBRARY / "keys"
 ENGINE_DIR = Path("/etc/reverse-proxy-manager")
+SWITCH_MARK = ENGINE_DIR / "switching.json"  # exists while one server hands over to another
 ENGINES = {
     "haproxy": {"label": "HAProxy", "unit": "haproxy.service", "binary": HAPROXY},
     "nginx": {
@@ -546,6 +547,7 @@ def apply_config(reload_service: bool) -> None:
                 restore_previous(previous)
                 run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
                 raise
+            keep_starting("haproxy.service")
 
     print("Config applied and HAProxy reloaded" if reload_service else "Config applied successfully")
 
@@ -999,6 +1001,12 @@ def start_with_machine(action: str, units: list[str]) -> None:
     ], timeout=60), "Start with the machine")
 
 
+def keep_starting(unit: str) -> None:
+    """The sites are up; without this they would be gone after the next restart of the machine."""
+    if not is_enabled(unit):
+        start_with_machine("enable", [unit])
+
+
 def start_problem(unit: str) -> str:
     output = run([JOURNALCTL, "-u", unit, "-n", "15", "-o", "cat", "--no-pager"], timeout=10).stdout
     return output.strip()[-1200:]
@@ -1029,12 +1037,16 @@ def engine_apply() -> None:
                     put_back(name, before)
                     run([SYSTEMCTL, "reload", unit], timeout=40)
                     require_success(result, f"{ENGINES[name]['label']} {action}; previous configuration restored")
+                keep_starting(unit)
             if name == "caddy":
                 forget_caddy_certificates()
             print(f"Config applied to {ENGINES[name]['label']}")
             return
         was_running = is_active(old_unit)
         stopped = [item for item in {old_unit, *strangers} if item != unit]
+        write_root_file(SWITCH_MARK, json.dumps({
+            "old": previous, "new": name, "strangers": strangers, "was_running": was_running,
+        }).encode("utf-8"), 0o600)
         if stopped:
             # The nginx beside HAProxy belongs to it and has to let go of its ports too.
             beside = [COMPANION_UNIT] if name != "haproxy" else []
@@ -1051,14 +1063,67 @@ def engine_apply() -> None:
         if problem:
             run([SYSTEMCTL, "stop", unit], timeout=40)
             put_back(name, before)
-            back = [*strangers, *([old_unit] if was_running else [])]
-            if back:
-                run([SYSTEMCTL, "start", *back], timeout=40)
+            give_back(previous, strangers, was_running)
+            SWITCH_MARK.unlink(missing_ok=True)
             raise HelperError(f"{ENGINES[name]['label']} did not start, the previous server is back: {problem}")
-        if stopped:
-            start_with_machine("disable", stopped)
-        start_with_machine("enable", [unit])
+        hand_over(unit, stopped)
     print(f"{ENGINES[name]['label']} is serving now")
+
+
+def hand_over(unit: str, stopped: list[str]) -> None:
+    """In this order the machine never starts without any server."""
+    start_with_machine("enable", [unit])
+    if stopped:
+        start_with_machine("disable", stopped)
+    SWITCH_MARK.unlink(missing_ok=True)
+
+
+def give_back(previous: str, strangers: list[str], was_running: bool) -> None:
+    back = [*strangers, *([ENGINES[previous]["unit"]] if was_running else [])]
+    if back:
+        run([SYSTEMCTL, "start", *back], timeout=40)
+    if previous == "haproxy" and was_running and HAPROXY_CONFIG.exists():
+        run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8")))
+
+
+def recover() -> None:
+    """Finish what was cut off by a crash or a power failure while the servers changed places."""
+    with exclusive_lock():
+        for folder, pattern in ((HAPROXY_CONFIG.parent, ".reverse-proxy-manager-*.cfg"), (ENGINE_DIR, "*/.candidate-*")):
+            for path in folder.glob(pattern):
+                path.unlink(missing_ok=True)
+        try:
+            mark = json.loads(SWITCH_MARK.read_text(encoding="utf-8"))
+            old, new = engine_name(mark["old"]), engine_name(mark["new"])
+            strangers, was_running = [item for item in mark["strangers"] if item in WEB_SERVERS], bool(mark["was_running"])
+        except FileNotFoundError:
+            print("Nothing to recover")
+            return
+        except (ValueError, KeyError, TypeError, HelperError):
+            SWITCH_MARK.unlink(missing_ok=True)
+            print("Nothing to recover")
+            return
+        old_unit, new_unit = ENGINES[old]["unit"], ENGINES[new]["unit"]
+        if is_active(new_unit):
+            stopped = [item for item in {old_unit, *strangers} if item != new_unit]
+            if stopped:
+                run([SYSTEMCTL, "stop", *stopped], timeout=40)
+            if new == "haproxy":
+                run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8")))
+            hand_over(new_unit, stopped)
+            print(f"{ENGINES[new]['label']} is serving now")
+            return
+        if new != old:
+            run([SYSTEMCTL, "stop", new_unit], timeout=40)
+        give_back(old, strangers, was_running)
+        if was_running and not strangers and not is_active(old_unit):
+            raise HelperError(f"{ENGINES[old]['label']} does not start: {start_problem(old_unit)}")
+        if was_running:
+            start_with_machine("enable", [old_unit])
+        if new != old:
+            start_with_machine("disable", [new_unit])
+        SWITCH_MARK.unlink(missing_ok=True)
+        print(f"{ENGINES[old]['label']} is back")
 
 
 def engine_runtime() -> None:
@@ -1825,6 +1890,8 @@ def main() -> None:
         engine_conflicts()
     elif command == "engine-apply":
         engine_apply()
+    elif command == "recover":
+        recover()
     elif command == "engine-runtime":
         engine_runtime()
     elif command == "udp-runtime":

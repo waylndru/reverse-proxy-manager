@@ -1,8 +1,11 @@
+import contextlib
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +16,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 CERT_DIR = DATA_DIR / "certs"
 TMP_DIR = DATA_DIR / "tmp"
+
+
+def remove_leftovers() -> None:
+    """Of processes that were killed; among them may be private keys."""
+    for path in TMP_DIR.glob("*"):
+        with contextlib.suppress(OSError):
+            if path.lstat().st_mtime < time.time() - 600:
+                shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
 OPENSSL = "/usr/bin/openssl"
 
 

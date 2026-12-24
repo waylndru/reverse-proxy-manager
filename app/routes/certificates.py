@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from .. import engines, models, schemas, ssl_manager
+from .. import changes, engines, models, restore, schemas, ssl_manager
 from ..database import SessionLocal, get_db
 
 router = APIRouter()
@@ -286,6 +286,8 @@ def delete_certificate(cert_id: int, db: Session = Depends(get_db)):
             "Certificate is used by a frontend or certificate set",
         )
 
+    if changes.pending() is not None or restore.APPLYING_PATH.exists():
+        raise HTTPException(409, "The previous configuration may still need it: keep or undo the last change first")
     if cert.combined_path and engines.uses_file(cert.combined_path):
         raise HTTPException(
             409,

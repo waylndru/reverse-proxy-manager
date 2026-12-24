@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from . import auth, journal, models, runtime, sitecheck, ssl_manager, topology, trace
 from .accesslog import access_log
 from .database import SessionLocal
+from .engines import applied
 from .metrics import collector
 
 INTERVAL = 60
@@ -86,6 +87,23 @@ def _behind_a_gate(db: Session, item: dict, result: dict) -> dict:
     return sitecheck.probe(server.address, server.port, tls=tls, host=item["host"])
 
 
+def _only_applied(items: list[dict]) -> list[dict]:
+    """A site that was saved but not applied yet is not down."""
+    tables = applied.tables()
+    if not tables:
+        return items
+    names = {
+        str(rule.get(field) or "").lower() for rule in tables.get("routing_rules", []) for field in ("match_value", "match_host")
+    } | {
+        name.lower() for route in tables.get("passthrough_routes", []) for name in route.get("domains") or []
+    } | {
+        str(row.get("value") or "").lower() for row in tables.get("global_config", [])
+        if row.get("key") in {"portal_host", "status_host", "mcp_host"}
+    }
+    ports = {row["bind_port"] for row in tables.get("frontends", []) if row.get("enabled")}
+    return [item for item in items if item["host"] in names and item["port"] in ports]
+
+
 class SiteWatch:
     def __init__(self) -> None:
         self.sites: dict[str, dict] = {}
@@ -121,7 +139,7 @@ class SiteWatch:
         if not collector.snapshot.get("ok"):
             return
         with SessionLocal() as db:
-            items = sitecheck.targets(db)
+            items = _only_applied(sitecheck.targets(db))
             results = sitecheck.check_all(items)
             closed = {row.name for row in db.query(models.Backend).filter_by(maintenance=True)}
             now, sites, minute = time.time(), {}, {}

@@ -2,6 +2,7 @@
 
 import difflib
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from . import engines, journal, models, restore, runtime, sitecheck, storage, trace
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
+from .privileged import PrivilegedOperationError, run_helper
 from .watch import site_watch
 
 PENDING_PATH = storage.DATA_DIR / "pending.json"
@@ -202,7 +204,10 @@ def discard(db: Session) -> None:
 def pending() -> dict | None:
     try:
         value = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
-        return {"backup": str(value["backup"]), "deadline": float(value["deadline"])}
+        deadline, length = float(value["deadline"]), float(value.get("seconds") or 0)
+        if not math.isfinite(deadline):
+            return None
+        return {"backup": str(value["backup"]), "deadline": deadline, "seconds": length}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -216,14 +221,21 @@ def confirm() -> bool:
     return True
 
 
-def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
+def _wait_for_confirmation(backup: str, seconds: float) -> None:
+    restore._atomic_write(PENDING_PATH, json.dumps({
+        "backup": backup, "deadline": time.time() + seconds, "seconds": seconds,
+    }), 0o600)
+
+
+def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bool, str]:
     """Reinstall the previous live file. Saved edits stay, so they can be fixed."""
     backup = storage.BACKUP_DIR / Path(backup_name).name
     try:
         config = backup.read_text(encoding="utf-8")
     except OSError as exc:
         message = f"The previous configuration is not available: {exc}"
-        journal.add_event("rollback_failed", "critical", "configuration", reason=reason, message=message)
+        if announce:
+            journal.add_event("rollback_failed", "critical", "configuration", reason=reason, message=message)
         return False, message
     try:
         state = restore.load_state(restore.state_path_for(backup))
@@ -232,20 +244,57 @@ def _roll_back(backup_name: str, reason: str) -> tuple[bool, str]:
     ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
     # A reload empties the tables with blocked clients and revoked passes.
     runtime.sync(force=True)
-    journal.add_event(
-        "rolled_back" if ok else "rollback_failed", "warning" if ok else "critical",
-        "configuration", reason=reason, message="" if ok else message,
-    )
+    if ok or announce:
+        journal.add_event(
+            "rolled_back" if ok else "rollback_failed", "warning" if ok else "critical",
+            "configuration", reason=reason, message="" if ok else message,
+        )
     return ok, message
 
 
-def roll_back_pending(reason: str) -> tuple[bool, str]:
+def roll_back_pending(reason: str, announce: bool = True) -> tuple[bool, str]:
     with FRONTEND_WRITE_LOCK:
         waiting = pending()
         if waiting is None:
             return False, "Nothing is waiting for confirmation"
-        PENDING_PATH.unlink(missing_ok=True)
-        return _roll_back(waiting["backup"], reason)
+        ok, message = _roll_back(waiting["backup"], reason, announce)
+        # Otherwise it is tried again, unless there is nothing left to return to.
+        if ok or not (storage.BACKUP_DIR / Path(waiting["backup"]).name).exists():
+            PENDING_PATH.unlink(missing_ok=True)
+        return ok, message
+
+
+def finish_interrupted() -> None:
+    """Before anything else is installed."""
+    mark = restore.interrupted()
+    if mark and mark["busy"]:
+        raise ValueError("Another change is being applied right now")
+    if mark:
+        try:
+            recover()
+        except (PrivilegedOperationError, OSError) as exc:
+            raise ValueError(f"An interrupted change could not be undone yet: {exc}") from exc
+
+
+def recover() -> None:
+    """After a crash or a power failure in the middle of an apply: back to what worked before."""
+    with FRONTEND_WRITE_LOCK:
+        mark = restore.interrupted()
+        if mark and mark["busy"]:
+            return
+        run_helper("recover", timeout=150)
+        if mark is None:
+            return
+        with restore.in_progress():  # stays marked if this is cut off or fails as well
+            newest = mark["newest"]
+            if pending() is None and newest is not None:
+                # The first copy made since then is the configuration that was replaced.
+                made = sorted((name for name in restore._backup_names() if restore.made_at(name) > newest), key=restore.made_at)
+                if made:
+                    ok, _message = _roll_back(made[0], "the manager was stopped while it was applying a configuration")
+                    if not ok:  # tried again like after a trial, and the owner can keep what there is
+                        _wait_for_confirmation(made[0], 1)
+        restore.APPLYING_PATH.unlink(missing_ok=True)
 
 
 def _closed_on_purpose(db: Session, items: list[dict]) -> set[str]:
@@ -276,6 +325,7 @@ def apply(
     confirms in time, which covers losing access to the manager itself.
     """
     with FRONTEND_WRITE_LOCK:
+        finish_interrupted()
         if pending() is not None:
             raise ValueError("The previous change is still waiting for confirmation")
         config, state = restore.generate_consistent(db)
@@ -283,41 +333,48 @@ def apply(
         closed = _closed_on_purpose(db, items)
         before = sitecheck.check_all(items)
         known, server = restore._backup_names(), engines.live()
-        ok, message = restore.apply_generated(config, state, True, take_over=take_over)
-        if not ok:
-            journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
-            raise ValueError(message)
-        runtime.sync(force=True)
-        created = sorted(restore._backup_names() - known)
-        backup = created[-1] if created else None
+        with restore.in_progress():
+            try:
+                ok, message = restore.apply_generated(config, state, True, take_over=take_over)
+                if not ok:
+                    journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
+                    raise ValueError(message)
+                runtime.sync(force=True)
+                created = sorted(restore._backup_names() - known)
+                backup = created[-1] if created else None
 
-        sites: list[dict] = []
-        rolled_back = False
-        if items:
-            time.sleep(SETTLE_SECONDS)
-            sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
-            if any(site["broken"] for site in sites):
-                # One retry tells a slow start from a real failure.
-                time.sleep(2)
-                sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
-        broken = [site["site"] for site in sites if site["broken"]]
-        if broken and backup:
-            rolled_back, message = _roll_back(backup, f"no answer from {', '.join(broken)}")
-            if not rolled_back:
-                raise ValueError(f"Sites stopped answering and the rollback failed: {message}")
-        else:
-            journal.add_event(
-                "applied", "good", "configuration", sites=len(sites), backup=backup or "",
-                confirm_seconds=confirm_seconds if backup else 0,
-            )
-            if engines.live() != server:
-                journal.add_event("server_changed", "good", engines.LABELS[engines.live()], before=engines.LABELS[server])
-            if confirm_seconds and backup:
-                restore._atomic_write(PENDING_PATH, json.dumps({
-                    "backup": backup, "deadline": time.time() + confirm_seconds,
-                }), 0o600)
-            if finalize:
-                message += finalize(db, config)
+                sites: list[dict] = []
+                rolled_back = False
+                if items:
+                    time.sleep(SETTLE_SECONDS)
+                    sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
+                    if any(site["broken"] for site in sites):
+                        # One retry tells a slow start from a real failure.
+                        time.sleep(2)
+                        sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
+                broken = [site["site"] for site in sites if site["broken"]]
+                if broken and backup:
+                    rolled_back, message = _roll_back(backup, f"no answer from {', '.join(broken)}")
+                    if not rolled_back:
+                        _wait_for_confirmation(backup, 1)  # so that it is tried again
+                        raise ValueError(f"Sites stopped answering and the rollback failed: {message}")
+                else:
+                    journal.add_event(
+                        "applied", "good", "configuration", sites=len(sites), backup=backup or "",
+                        confirm_seconds=confirm_seconds if backup else 0,
+                    )
+                    if engines.live() != server:
+                        journal.add_event("server_changed", "good", engines.LABELS[engines.live()], before=engines.LABELS[server])
+                    if confirm_seconds and backup:
+                        _wait_for_confirmation(backup, confirm_seconds)
+                    if finalize:
+                        message += finalize(db, config)
+            except ValueError:  # refused, or already undone
+                restore.APPLYING_PATH.unlink(missing_ok=True)
+                raise
+            except Exception:  # installed, but nobody would look after it any more
+                recover()
+                raise
         collector.wake()
         site_watch.wake()
         return {
@@ -327,14 +384,34 @@ def apply(
 
 
 def _guard() -> None:
+    recovered, failures, next_try = False, 0, 0.0
     while True:
         time.sleep(1)
-        waiting = pending()
-        if waiting and time.time() >= waiting["deadline"]:
-            try:
-                roll_back_pending("not confirmed in time")
-            except Exception as exc:  # keep guarding future changes
-                print(f"rollback failed: {type(exc).__name__}: {exc}", flush=True)
+        if time.monotonic() < next_try:
+            continue
+        try:
+            if not recovered or restore.APPLYING_PATH.exists():
+                with FRONTEND_WRITE_LOCK:  # whatever is going on here has finished then
+                    if not recovered or restore.APPLYING_PATH.exists():
+                        recover()
+                recovered = True
+            waiting = pending()
+            if waiting is None:
+                failures = 0
+                continue
+            left = waiting["deadline"] - time.time()
+            if waiting["seconds"] and left > waiting["seconds"] + 5:
+                # The clock was set back; nobody should wait a day for it.
+                _wait_for_confirmation(waiting["backup"], waiting["seconds"])
+            elif left <= 0:
+                ok, message = roll_back_pending("not confirmed in time", announce=not failures)
+                if not ok and pending() is not None:
+                    raise RuntimeError(message)
+            failures = 0
+        except Exception as exc:  # keep guarding future changes
+            failures += 1
+            next_try = time.monotonic() + min(300, 5 * 2 ** failures)
+            print(f"rollback failed, trying again: {type(exc).__name__}: {exc}", flush=True)
 
 
 def start_guard() -> None:

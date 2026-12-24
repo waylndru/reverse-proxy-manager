@@ -28,6 +28,7 @@ class SeamFixture(ServiceFixture):
         for target, value in (
             (("app.changes.PENDING_PATH"), self.folder / "pending.json"),
             (("app.restore.APPLIED_DIR"), self.folder / "applied"),
+            (("app.restore.APPLYING_PATH"), self.folder / "applying.json"),
             (("app.journal.DB_PATH"), self.folder / "metrics.db"),
         ):
             patcher = patch(target, value)

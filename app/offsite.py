@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from base64 import b64encode
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,7 +111,7 @@ def unpack(content: bytes, passphrase: str) -> dict[str, bytes]:
                 entry.name: archive.extractfile(entry).read() for entry in archive if entry.isfile()
             }
         listed = json.loads(files.pop("manifest.json"))["files"]
-    except (tarfile.TarError, KeyError, EOFError, OSError, json.JSONDecodeError) as exc:
+    except (tarfile.TarError, zlib.error, KeyError, TypeError, EOFError, OSError, ValueError) as exc:
         raise ValueError("Wrong passphrase or damaged file") from exc
     if {name: hashlib.sha256(value).hexdigest() for name, value in files.items()} != listed:
         raise ValueError("The copy is damaged")

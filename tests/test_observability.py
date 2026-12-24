@@ -1,3 +1,5 @@
+import contextlib
+import io
 import asyncio
 import tempfile
 import time
@@ -20,6 +22,19 @@ TCP = 'haproxy[1]: 203.0.113.9:51000 [23/Dec/2026:10:00:00.000] rdp rdp/pc 1/0/9
 
 
 class AccessLogTests(unittest.TestCase):
+    def test_the_listener_survives_anything_written_to_it(self):
+        log = AccessLog()
+        log.subscribe(lambda entry: entry["missing"])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            for line in (
+                '{"type": "rdp", "ip": "1.2.3.4", "fe": "a", "be": "b", "host": "", "bytes": "x", "ms": 1, "why": "", "user": "", "srv": "s", "in": 1}',
+                '{"logger": "http.log.access.a", "status": Infinity, "request": {"remote_ip": "1.2.3.4", "host": "x", "method": "GET", "uri": "/"}}',
+                '{"type": "rdp", "ip": "1.2.3.4", "fe": "a", "be": "b", "host": "", "bytes": 1, "ms": 1, "why": "", "user": "", "srv": "s", "in": 1}',
+            ):
+                log._take(line)
+        self.assertEqual(len(log.entries), 1)
+        self.assertIn("KeyError", output.getvalue())
+
     def test_http_line_is_parsed_without_the_query_string(self):
         entry = parse_line(HTTP)
         self.assertEqual(entry["host"], "shop.example.com")

@@ -7,8 +7,8 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app import changes, engines, models, restore, runtime
-from app.engines import health, logs, packages, stats
+from app import changes, engines, models, protection, restore, runtime
+from app.engines import extras, health, logs, packages, stats
 from app.privileged import PrivilegedOperationError
 from tests.test_privileged_certificates import helper
 from tests.test_services import ServiceFixture
@@ -50,6 +50,14 @@ class GeneratedConfigTests(ServiceFixture):
         self.assertEqual(helper.needed_sockets("nginx", nginx), {("tcp", "", 80)})
         self.assertEqual(helper.needed_sockets("caddy", caddy), {("tcp", "", 80)})
         self.assertIn(("tcp", "", 80), helper.needed_sockets("haproxy", engines.generate(self.db, "haproxy")))
+
+    def test_a_visitor_cannot_claim_a_name_or_an_address(self):
+        self.assertEqual(protection.lookalikes("X-Real-IP"), ["X-Real_IP", "X_Real-IP", "X_Real_IP"])
+        line = protection._del_lookalikes("Remote-User").strip()
+        self.assertEqual(line, "http-request del-header ^(remote_user)$ -m reg")
+        # The same line in an imported configuration keeps its meaning on the other servers.
+        result = extras.translate(line, tls=False)
+        self.assertEqual([(item.side, item.action, item.name) for item in result.headers], [("request", "del", "remote_user")])
 
     def test_an_empty_manager_is_valid_too(self):
         self.db.query(models.RoutingRule).delete()

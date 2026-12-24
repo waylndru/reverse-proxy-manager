@@ -539,6 +539,92 @@ def websocket(port: int, host: str, headers: dict | None = None) -> str:
         return type(exc).__name__
 
 
+def raw(lines: list[str], sni: str = "sso.example.com", source: str = "127.0.0.1", more: str = "") -> str:
+    """Sends a request exactly as written and tells which server saw it, and as whom."""
+    message = "\r\n".join(lines) + "\r\n\r\n" + more
+    data = b""
+    try:
+        with connect(443, sni, source) as line:
+            line.settimeout(4)
+            line.sendall(message.encode("latin-1"))
+            while chunk := line.recv(65536):
+                data += chunk
+    except OSError:
+        pass
+    reached = []
+    for part in re.findall(rb'\{"server".*?"padding"', data):
+        value = json.loads(part.rpartition(b",")[0] + b"}")
+        names = {key: item for key, item in value["headers"].items() if key.replace("_", "-") in {"remote-user", "x-real-ip"} and item != "127.0.0.1"}
+        reached.append(f"{value['server']} {value['path']} {names or ''}".strip())
+    return " + ".join(reached) or "kept out"
+
+
+def attacks(pass_cookie: str, other_cookie: str) -> dict:
+    """What a stranger or a visitor may try. Only the servers behind the proxy matter here, not the wording of the refusal."""
+    host, end = "Host: sso.example.com", "Connection: close"
+    tries = {f"path {path}": [f"GET {path} HTTP/1.1", host, end] for path in (
+        "/public/ok", "/public/../x", "/public/%2e%2e/x", "/public%2f..%2fx", "/public/..;/x", "/public/.%2E/x", "/public//../x",
+        "//x", "/./x", "/public\\..\\x", "/public/%5c../x", "/x?/public/", "/x#/public/", "/x;/public/", "/%70ublic/x", "/public/%252e%252e/x",
+        "https://sso.example.com/x", "https://sso.example.com/public/../x", "https://plain.example.com/x", "http://sso.example.com/public/ok",
+    )}
+    for name, value in {
+        "upper case": "SSO.EXAMPLE.COM", "dot": "sso.example.com.", "port": "sso.example.com:443", "other port": "sso.example.com:8443",
+        "blank": " sso.example.com ", "user": "plain.example.com@sso.example.com", "list": "plain.example.com, sso.example.com",
+    }.items():
+        tries[f"host {name}"] = ["GET /x HTTP/1.1", f"Host: {value}", end]
+    address = ["X-Real-IP: 6.6.6.6", "X_Real_IP: 6.6.6.6", "x_real-ip: 6.6.6.6", "X-Real_IP: 6.6.6.6"]
+    spoof = ["Remote-User: root", "REMOTE-USER: root", "Remote_User: root", "remote_user: root", "Remote-User : root"]
+    tries |= {
+        "two hosts": ["GET /x HTTP/1.1", "Host: plain.example.com", host, end],
+        "two hosts turned": ["GET /x HTTP/1.1", host, "Host: plain.example.com", end],
+        "address and host differ": ["GET https://sso.example.com/x HTTP/1.1", "Host: plain.example.com", end],
+        "old protocol": ["GET /x HTTP/1.0", host], "old protocol without host": ["GET /x HTTP/1.0"],
+        "forwarded host": ["GET /x HTTP/1.1", host, "X-Forwarded-Host: plain.example.com", "X-Original-URL: /public/", "X-Rewrite-URL: /public/", end],
+        "manager's own headers": [
+            "GET /x HTTP/1.1", host, "X-Rpm-Uri: /public/", "X-Rpm-Host: plain.example.com", "X-Rpm-Service: 1", "X-Rpm-User: anna", "X-Rpm-Method: GET", end,
+        ],
+        "two passes": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}; {pass_cookie}", end],
+        "two passes turned": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}; {other_cookie}", end],
+        "two cookie lines": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}", f"Cookie: {pass_cookie}", end],
+        "open path as root": ["GET /public/ok HTTP/1.1", host, *spoof[:4], end],
+        "signed in as root": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", *spoof[:4], end],
+        "header with a blank": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", spoof[4], end],
+        "name dropped on the way": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", "Remote-User: root", "Connection: close, Remote-User"],
+        "address made up": ["GET /x HTTP/1.1", "Host: app.example.com", *address, end],
+        "second request after an open one": ["GET /public/ok HTTP/1.1", host, "", "GET /x HTTP/1.1", host, end],
+        "local address claimed": ["GET /x HTTP/1.1", "Host: lan.example.com", "X-Forwarded-For: 10.99.0.5", "X-Real-IP: 10.99.0.5", "Forwarded: for=10.99.0.5", end],
+        "admin address claimed": ["GET /admin/x HTTP/1.1", "Host: app.example.com", "X-Forwarded-For: 10.99.0.5", end],
+        "admin by another way": ["GET //admin/x HTTP/1.1", "Host: app.example.com", end],
+        "no password": ["GET /x HTTP/1.1", "Host: door.example.com", "Authorization: Basic Og==", end],
+        "password twice": ["GET /x HTTP/1.1", "Host: door.example.com", "Authorization: Basic Og==", "Authorization: Basic Z3Vlc3Q6U2VjcmV0LTE=", end],
+        "closed service": ["GET //x HTTP/1.1", "Host: closed.example.com", end],
+    }
+    hidden = "GET /x HTTP/1.1\r\nHost: sso.example.com\r\nConnection: close\r\n\r\n"
+    result = {f"attack: {name}": raw(lines) for name, lines in tries.items()}
+    result["attack: smuggled by length"] = raw(
+        ["POST /public/ok HTTP/1.1", host, f"Content-Length: {len(hidden) + 5}", "Transfer-Encoding: chunked"], more="0\r\n\r\n" + hidden)
+    result["attack: smuggled by encoding"] = raw(
+        ["POST /public/ok HTTP/1.1", host, "Content-Length: 4", "Transfer-Encoding: xchunked", "Transfer-Encoding : chunked"], more="0\r\n\r\n" + hidden)
+    result["attack: name of an open service, encrypted for another"] = raw(["GET /x HTTP/1.1", host, end], sni="plain.example.com")
+    # Servers read odd requests differently; what counts is that nobody gets where they must not be.
+    closed = {
+        raw([f"GET {path} HTTP/1.1", f"Host: {name}.example.com", *more, end], source=OUTSIDE).split(":")[0]
+        for name, path, more in (
+            ("sso", "/public/ok", ()), ("lan", "/x", ()), ("door", "/x", ("Authorization: Basic Z3Vlc3Q6U2VjcmV0LTE=",)),
+        )
+    }
+    open_paths = ("/public/ok", "http://sso.example.com/public/ok", "/public/%252e%252e/x")
+    through = {}
+    for name, reached in result.items():
+        for one in reached.split(" + "):
+            server, _, rest = one.partition(" ")
+            path, _, names = rest.partition(" ")
+            signed_in = pass_cookie in "".join(tries.get(name.removeprefix("attack: "), []))
+            if re.search(r"root|6\.6\.6\.6", names) or server.split(":")[0] in closed and path not in open_paths and not signed_in:
+                through[name] = reached
+    return {"closed services": len(closed), "attacks": len(result), "attacks that got through": through}
+
+
 def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: str) -> dict:
     result: dict = {}
     for frontend in db.query(models.Frontend).filter_by(enabled=True):
@@ -614,6 +700,7 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
         "limit": {ask(443, "limited.example.com").get("status") for _ in range(12)} == {200, 429},
         "wildcard passthrough": ask(443, "a.mail.example.com"),
     }
+    result |= attacks(pass_cookie, other_cookie)
     return result
 
 
@@ -743,6 +830,9 @@ def main() -> None:
             beside = companions.pop()
             beside.terminate()
             beside.wait(20)
+        if results[engine].get("attacks that got through") or results[engine].get("closed services", 3) != 3:
+            failed = True
+            print(f"\n{engine}: {json.dumps(results[engine]['attacks that got through'], indent=1)}")
         # Differences between HTTP/3 and HTTP/2 of one server.
         for name in [name for name in results[engine] if name.startswith("h3 ")]:
             failed = True

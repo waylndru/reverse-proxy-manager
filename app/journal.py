@@ -4,6 +4,7 @@
 is neither part of restore points nor required for managing the web server.
 """
 
+import functools
 import json
 import sqlite3
 import threading
@@ -54,16 +55,53 @@ def _connect() -> sqlite3.Connection:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH, timeout=5)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA synchronous=NORMAL")
-    if new:
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.executescript(SCHEMA)
-        _prepared = DB_PATH
+    try:
+        connection.execute("PRAGMA synchronous=NORMAL")
+        if new:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript(SCHEMA)
+            _prepared = DB_PATH
+    except sqlite3.Error:
+        connection.close()
+        raise
     return connection
+
+
+def _healing(function):
+    """A damaged file is put aside and a new one begins: observations are not worth an outage."""
+    @functools.wraps(function)
+    def wrapper(*arguments, **options):
+        try:
+            return function(*arguments, **options)
+        except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                raise
+            damaged = DB_PATH.with_name(f"{DB_PATH.name}.damaged")
+            print(f"{DB_PATH.name} is damaged and was put aside as {damaged.name}: {exc}", flush=True)
+            for ending in ("-wal", "-shm"):
+                DB_PATH.with_name(DB_PATH.name + ending).unlink(missing_ok=True)
+            if DB_PATH.exists():
+                DB_PATH.replace(damaged)
+            return function(*arguments, **options)
+    return wrapper
 
 
 def subscribe(callback) -> None:
     _listeners.append(callback)
+
+
+@_healing
+def _store_event(event: dict) -> int:
+    with _lock:
+        connection = _connect()
+        try:
+            with connection:
+                return connection.execute(
+                    "INSERT INTO events(ts, kind, severity, subject, data) VALUES (?,?,?,?,?)",
+                    (event["ts"], event["kind"], event["severity"], event["subject"], json.dumps(event["data"], ensure_ascii=False)),
+                ).lastrowid
+        finally:
+            connection.close()
 
 
 def add_event(kind: str, severity: str, subject: str, **data) -> dict:
@@ -71,23 +109,18 @@ def add_event(kind: str, severity: str, subject: str, **data) -> dict:
         "ts": time.time(), "kind": kind, "severity": severity,
         "subject": subject, "data": data,
     }
-    with _lock:
-        connection = _connect()
-        try:
-            with connection:
-                cursor = connection.execute(
-                    "INSERT INTO events(ts, kind, severity, subject, data) VALUES (?,?,?,?,?)",
-                    (event["ts"], kind, severity, subject, json.dumps(data, ensure_ascii=False)),
-                )
-            event["id"] = cursor.lastrowid
-        finally:
-            connection.close()
-        recent.append(event)
+    try:
+        event["id"] = _store_event(event)
+    except (sqlite3.Error, OSError) as exc:  # a full disk must not stop what is being reported
+        print(f"journal: {kind} {subject}: {exc}", flush=True)
+        event["id"] = recent[-1]["id"] + 1 if recent else 1
+    recent.append(event)
     for callback in _listeners:
         callback(event)
     return event
 
 
+@_healing
 def list_events(limit: int = 100, before: int | None = None, subject: str = "", kind: str = "") -> list[dict]:
     query = "SELECT * FROM events WHERE 1"
     arguments: list = []
@@ -108,6 +141,7 @@ def list_events(limit: int = 100, before: int | None = None, subject: str = "", 
     return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
 
 
+@_healing
 def store_minute(ts: int, rows: dict[str, dict]) -> None:
     with _lock:
         connection = _connect()
@@ -122,6 +156,7 @@ def store_minute(ts: int, rows: dict[str, dict]) -> None:
             connection.close()
 
 
+@_healing
 def compact(now: float, lookback: int = 7200) -> None:
     """Fold finished quarters of an hour and drop expired rows."""
     boundary = int(now) // 900 * 900
@@ -146,6 +181,7 @@ def compact(now: float, lookback: int = 7200) -> None:
             connection.close()
 
 
+@_healing
 def history(proxy: str, seconds: int, points: int = 180) -> dict:
     """Evenly spaced series; missing observations are returned as None."""
     now = int(time.time())
@@ -184,6 +220,7 @@ def history(proxy: str, seconds: int, points: int = 180) -> dict:
     }
 
 
+@_healing
 def timeline(seconds: int = 86400, step: int = 300) -> dict:
     """What every proxy did in each interval, for looking back on the map.
 
@@ -218,6 +255,7 @@ def timeline(seconds: int = 86400, step: int = 300) -> dict:
     return {"step": step, "t": times, "proxies": proxies}
 
 
+@_healing
 def response_times(window: int) -> dict[str, tuple[float, int, list[float]]]:
     """Current response time, its request count and the quarters of last week."""
     now = int(time.time())
@@ -238,6 +276,7 @@ def response_times(window: int) -> dict[str, tuple[float, int, list[float]]]:
     return {row["proxy"]: (row["ms"], row["req"], usual.get(row["proxy"], [])) for row in current}
 
 
+@_healing
 def count_events(since: float) -> dict[str, int]:
     connection = _connect()
     try:
@@ -248,6 +287,7 @@ def count_events(since: float) -> dict[str, int]:
         connection.close()
 
 
+@_healing
 def availability(days: int = 30) -> dict[str, list[float | None]]:
     """Share of time each proxy was available, one value per day, oldest first."""
     today = int(time.time()) // 86400

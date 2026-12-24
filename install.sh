@@ -138,7 +138,8 @@ if [[ -f "$OLD_DIR/app/main.py" && ( ! -f "$INSTALL_DIR/app/main.py" || -f "$MOV
 elif [[ "$SOURCE_DIR" != "$INSTALL_DIR" &&
       -d "$INSTALL_DIR" &&
       -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" &&
-      ! -f "$INSTALL_DIR/app/main.py" ]]; then
+      ! -f "$INSTALL_DIR/app/main.py" &&
+      ! -f "$INSTALL_DIR/.installing" ]]; then
     die "$INSTALL_DIR is not empty and is not a recognized installation of this manager"
 fi
 
@@ -533,6 +534,8 @@ fi
 usermod --append --groups "$SERVER_USER" "$SERVICE_USER"
 
 install -d -m 0755 -o root -g root "$INSTALL_DIR" "$SERVER_ETC" "$SERVER_ETC/nginx" "$SERVER_ETC/caddy" "$SERVER_ETC/udp"
+# Tells a first installation that was cut off from a folder of somebody else.
+[[ "$ACTION" == Update ]] || touch "$INSTALL_DIR/.installing"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
     "$INSTALL_DIR/data" \
     "$INSTALL_DIR/data/certs" \
@@ -552,6 +555,8 @@ fi
 
 echo "[3/9] Preparing the Python environment..."
 VENV="$INSTALL_DIR/venv"
+# An update that was cut off between two renames: this is the only one that works.
+[[ -d "$VENV" || ! -d "$VENV.old" ]] || mv "$VENV.old" "$VENV"
 rm -rf -- "$INSTALL_DIR/venv.new" "$INSTALL_DIR/venv.old"
 if cmp -s "$SOURCE_DIR/requirements.lock" "$VENV/requirements.lock" &&
    "$VENV/bin/python" -c 'import fastapi, pwdlib, sqlalchemy, uvicorn' 2>/dev/null; then
@@ -613,6 +618,7 @@ if [[ "$SOURCE_DIR" != "$INSTALL_DIR" ]]; then
         --exclude '/.git' \
         --exclude '/.env' \
         --exclude '/.moving' \
+        --exclude '/.installing' \
         --exclude '__pycache__/' \
         "$SOURCE_DIR/" "$INSTALL_DIR/"
 else
@@ -715,6 +721,7 @@ if ! service_answers; then
 fi
 
 FINISHED=true
+rm -f -- "$INSTALL_DIR/.installing"
 [[ "$MOVING" == false ]] || remove_old_name
 if [[ -n "$SERVER_ARG" && "$SERVER_ARG" != haproxy ]]; then
     /usr/local/sbin/reverse-proxy-managerctl server use "$SERVER_ARG" ||

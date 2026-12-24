@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from sqlalchemy.orm import Session
 from . import engines, ssl_manager, storage
 
 APPLIED_DIR = storage.DATA_DIR / "applied"
+APPLYING_PATH = storage.DATA_DIR / "applying.json"
 MAX_STATE_BYTES = 10_000_000
 
 # Order used to DELETE rows: children before parents. Inserts run in reverse.
@@ -154,19 +156,74 @@ def _backup_names() -> set[str]:
     return {path.name for path in storage.backup_files()}
 
 
+def made_at(name: str) -> str:
+    """The part of a backup's name that says when, whichever server it belongs to."""
+    return name.partition("_")[2]
+
+
+_installing = 0  # how many of the blocks below this process is in; they hold FRONTEND_WRITE_LOCK
+
+
+def _process(pid: int) -> str:
+    """Number and start time, because numbers are used again."""
+    try:
+        return f"{pid} {Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[19]}"
+    except (OSError, IndexError):
+        return ""
+
+
+def interrupted() -> dict | None:
+    """What the mark says, unless whoever left it is still at work, for example the command line."""
+    try:
+        mark = json.loads(APPLYING_PATH.read_text(encoding="utf-8"))
+        owner = str(mark["process"])
+        mark = {"newest": str(mark["newest"]), "busy": False}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"newest": None, "busy": False}
+    pid = owner.partition(" ")[0]
+    if pid != str(os.getpid()) and pid.isdigit() and _process(int(pid)) == owner:
+        mark["busy"] = True
+    return mark
+
+
+@contextmanager
+def in_progress():
+    """Leaves a mark on the disk while a configuration is being installed.
+
+    If it is still there when the manager starts, the work was cut off by a crash or a power
+    failure, and ``changes.recover`` brings the previous configuration back."""
+    global _installing
+    _installing += 1
+    try:
+        if _installing == 1:  # otherwise part of something larger, which looks after the mark
+            before = interrupted()  # only while that is being undone
+            newest = before["newest"] if before and before["newest"] is not None else (
+                max(map(made_at, _backup_names()), default="")
+            )
+            _atomic_write(APPLYING_PATH, json.dumps({"newest": newest, "process": _process(os.getpid())}), 0o600)
+        yield
+        if _installing == 1:
+            APPLYING_PATH.unlink(missing_ok=True)
+    finally:
+        _installing -= 1
+
+
 def apply_generated(
     config: str, state: dict | None, reload_service: bool, *, engine: str = "", take_over: bool = False,
 ) -> tuple[bool, str]:
     """Apply a configuration and keep backups paired with their own state."""
-    known = _backup_names()
-    ok, message = engines.apply(engine or engines.of_state(state), config, reload_service, take_over)
-    for name in _backup_names() - known:
-        attach_applied_state(storage.BACKUP_DIR / name)
-    if ok and state is not None:
-        try:
-            record_applied_state(config, state)
-        except (OSError, ValueError) as exc:
-            message += f" Restore point warning: the applied state was not recorded ({exc})."
+    with in_progress():
+        known = _backup_names()
+        ok, message = engines.apply(engine or engines.of_state(state), config, reload_service, take_over)
+        for name in _backup_names() - known:
+            attach_applied_state(storage.BACKUP_DIR / name)
+        if ok and state is not None:
+            try:
+                record_applied_state(config, state)
+            except (OSError, ValueError) as exc:
+                message += f" Restore point warning: the applied state was not recorded ({exc})."
     return ok, message
 
 

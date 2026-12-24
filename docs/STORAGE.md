@@ -18,12 +18,26 @@ web server is changed only by **Apply** on the **Changes** page.
 | `/opt/reverse-proxy-manager/data/applied/` | State that produced the currently applied configuration |
 | `/opt/reverse-proxy-manager/data/metrics.db` | History of figures and the journal of events |
 | `/opt/reverse-proxy-manager/data/pending.json` | Change waiting for confirmation, if any |
+| `/opt/reverse-proxy-manager/data/applying.json` | Exists only while a configuration is being installed |
 | `/opt/reverse-proxy-manager/data/portal/` | Key that signs the passes of the sign-in page |
 | `/opt/reverse-proxy-manager/data/tls/` | Self-signed certificate of the Web UI |
 | `/var/backups/reverse-proxy-manager/` | Full pre-update/pre-maintenance backups made by the installer or administrator |
 
 The Web service is unprivileged. Writes to the live configuration and service
 control go through the root-owned allowlist helper.
+
+## After a crash or a power failure
+
+The manager marks on the disk that it is installing a configuration or changing
+the web server. If it finds such a mark when it starts, the work was cut off,
+and it brings back the configuration that worked before. The prepared edits stay
+on the **Changes** page. A rollback that fails, for example because the disk is
+full, is repeated until it succeeds, or until you press **Keep it**.
+
+A damaged `metrics.db` is renamed to `metrics.db.damaged` and a new one begins.
+A damaged, emptied or missing main database is not replaced: the manager does
+not start, the sites keep working, and
+`journalctl -u reverse-proxy-manager` says where to find a copy.
 
 ## Certificate directories
 
@@ -116,8 +130,9 @@ add the key shown there to `authorized_keys` of the receiving account. The same
 page downloads a copy at once.
 
 A copy holds the database, certificates with their private keys, the applied
-state and the signing key of the sign-in page. It has no history of figures and
-no request log.
+state and the signing key of the sign-in page. It has no history of figures, no
+journal of events, no request log, no earlier configurations and no SFTP key: a
+new server gets a key of its own, so add that one to `authorized_keys`.
 
 **Write the passphrase down somewhere else.** It is stored on this server so the
 nightly copy can run, and without it a copy cannot be opened.
@@ -128,7 +143,8 @@ To move to a new server, install the manager there and run:
 sudo reverse-proxy-managerctl copy restore reverse-proxy-manager-20260101-030000.tar.gz.enc
 ```
 
-Then sign in and apply the configuration. Certbot's own files are not included:
+Then sign in and apply the configuration. If the old server ran nginx or Caddy,
+install it first under **Settings, Web server**. Certbot's own files are not included:
 certificates work at once, but request Let’s Encrypt certificates again so that
 they are renewed on the new server.
 
