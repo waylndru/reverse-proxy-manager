@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 
-PRIVILEGED_HELPER = Path("/usr/local/sbin/haproxy-manager-privileged")
+PRIVILEGED_HELPER = Path("/usr/local/sbin/reverse-proxy-manager-privileged")
 MAX_HELPER_OUTPUT = 1_000_000
 
 

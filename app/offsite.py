@@ -20,7 +20,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
-from . import engines, haproxy, journal, models
+from . import engines, journal, legacy, models, storage
 from .database import SessionLocal
 
 SETTINGS = {
@@ -28,7 +28,7 @@ SETTINGS = {
     "offsite_passphrase": "", "offsite_keep": "14", "offsite_hour": "3", "offsite_last": "{}",
 }
 SECRETS = ("offsite_password", "offsite_passphrase")
-NAME_RE = re.compile(r"haproxy-manager-\d{8}-\d{6}\.tar\.gz\.enc")
+NAME_RE = re.compile(rf"reverse-proxy-manager-\d{{8}}-\d{{6}}\.tar\.gz\.enc|{legacy.COPY_NAME}")
 CIPHER = ["-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-md", "sha256"]
 FOLDERS = ("certs", "applied", "portal")
 # Kept in a copy for reading only, by whichever server was in use.
@@ -43,12 +43,12 @@ def load_settings(db: Session) -> dict[str, str]:
 
 def _archive() -> bytes:
     """Everything needed to bring this manager back on an empty server."""
-    data = haproxy.DATA_DIR
+    data = storage.DATA_DIR
     checksums = {}
     buffer = io.BytesIO()
     with tempfile.TemporaryDirectory(dir=data) as directory:
-        database = Path(directory) / "haproxy_manager.db"
-        source, target = sqlite3.connect(data / "haproxy_manager.db"), sqlite3.connect(database)
+        database = Path(directory) / "reverse_proxy_manager.db"
+        source, target = sqlite3.connect(data / "reverse_proxy_manager.db"), sqlite3.connect(database)
         with target:
             source.backup(target)
             # Open sessions have no place in a copy that leaves the server.
@@ -56,7 +56,7 @@ def _archive() -> bytes:
             target.execute("DELETE FROM portal_sessions")
         source.close()
         target.close()
-        files = [("data/haproxy_manager.db", database)]
+        files = [("data/reverse_proxy_manager.db", database)]
         for folder in FOLDERS:
             files += [
                 (f"data/{path.relative_to(data)}", path)
@@ -117,10 +117,10 @@ def unpack(content: bytes, passphrase: str) -> dict[str, bytes]:
     allowed = {f"data/{folder}" for folder in FOLDERS}
     for name in files:
         path = Path(name)
-        inside = name in {"data/haproxy_manager.db", *CONFIG_NAMES} or "/".join(path.parts[:2]) in allowed
+        inside = name in {"data/reverse_proxy_manager.db", f"data/{legacy.DATABASE}", *CONFIG_NAMES} or "/".join(path.parts[:2]) in allowed
         if path.is_absolute() or ".." in path.parts or not inside:
             raise ValueError(f"Unexpected file in the copy: {name}")
-    return files
+    return legacy.convert_copy(files)
 
 
 # ---- destinations ----
@@ -131,7 +131,7 @@ class WebDav:
             raise ValueError("Enter the WebDAV folder as https://cloud.example.com/…")
         self.folder = self.parts.path.rstrip("/") + "/"
         login = f"{settings['offsite_user']}:{settings['offsite_password']}".encode()
-        self.headers = {"Authorization": f"Basic {b64encode(login).decode()}", "User-Agent": "haproxy-manager"}
+        self.headers = {"Authorization": f"Basic {b64encode(login).decode()}", "User-Agent": "reverse-proxy-manager"}
 
     def _call(self, method: str, name: str = "", body: bytes = b"", **headers: str) -> tuple[int, bytes]:
         kind = http.client.HTTPSConnection if self.parts.scheme == "https" else http.client.HTTPConnection
@@ -174,7 +174,7 @@ class Sftp:
         self.folder = unquote(parts.path) or "."
         if re.search(r"[\x00-\x1f\"\\]", self.folder):
             raise ValueError("The folder name contains unsupported characters")
-        key_dir = haproxy.DATA_DIR / "offsite"
+        key_dir = storage.DATA_DIR / "offsite"
         ssh_key()
         self.command = [
             "sftp", "-q", "-b", "-", "-P", str(parts.port or 22), "-i", str(key_dir / "id_ed25519"),
@@ -195,7 +195,7 @@ class Sftp:
         return result.stdout
 
     def store(self, name: str, content: bytes) -> None:
-        with tempfile.NamedTemporaryFile(dir=haproxy.DATA_DIR / "offsite") as file:
+        with tempfile.NamedTemporaryFile(dir=storage.DATA_DIR / "offsite") as file:
             file.write(content)
             file.flush()
             target = f"{self.folder.rstrip('/')}/{name}"
@@ -209,12 +209,12 @@ class Sftp:
 
 
 def ssh_key() -> str:
-    directory = haproxy.DATA_DIR / "offsite"
+    directory = storage.DATA_DIR / "offsite"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     private = directory / "id_ed25519"
     if not private.exists():
         subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"haproxy-manager@{socket.gethostname()}",
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"reverse-proxy-manager@{socket.gethostname()}",
              "-f", str(private)], check=True, capture_output=True, timeout=20,
         )
     return private.with_suffix(".pub").read_text(encoding="utf-8").strip()
@@ -238,7 +238,7 @@ def run() -> dict:
                 raise ValueError("Set a passphrase first: copies are always encrypted")
             target = destination(settings)
             content = create(settings["offsite_passphrase"])
-            name = datetime.now(timezone.utc).strftime("haproxy-manager-%Y%m%d-%H%M%S.tar.gz.enc")
+            name = datetime.now(timezone.utc).strftime("reverse-proxy-manager-%Y%m%d-%H%M%S.tar.gz.enc")
             target.store(name, content)
             names = sorted(set(target.names()))
             if name not in names:
@@ -283,7 +283,7 @@ def start() -> None:
 
 def restore_files(files: dict[str, bytes]) -> list[str]:
     """Put the files of a copy in place; the caller has stopped the service."""
-    base = haproxy.DATA_DIR.parent
+    base = storage.DATA_DIR.parent
     written = []
     for name, content in sorted(files.items()):
         if name in CONFIG_NAMES:
@@ -296,5 +296,5 @@ def restore_files(files: dict[str, bytes]) -> list[str]:
         temporary.replace(path)
         written.append(name)
     for suffix in ("-wal", "-shm", "-journal"):
-        (haproxy.DATA_DIR / f"haproxy_manager.db{suffix}").unlink(missing_ok=True)
+        (storage.DATA_DIR / f"reverse_proxy_manager.db{suffix}").unlink(missing_ok=True)
     return written

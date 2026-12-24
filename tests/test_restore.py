@@ -11,7 +11,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.routes import config as config_routes
-from app import haproxy, models, restore, ssl_manager
+from app import models, restore, ssl_manager, storage
+from app.engines import haproxy
 
 
 CERT_BODY = "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n"
@@ -32,7 +33,7 @@ class RestorePointTests(unittest.TestCase):
         self.cert_dir.mkdir()
 
         self.patchers = [
-            patch.object(haproxy, "BACKUP_DIR", self.backup_dir),
+            patch.object(storage, "BACKUP_DIR", self.backup_dir),
             patch.object(restore, "APPLIED_DIR", self.root / "applied"),
             patch.object(ssl_manager, "CERT_DIR", self.cert_dir),
             patch.object(haproxy, "cleanup_crt_lists", return_value=0),
@@ -250,7 +251,7 @@ class RestorePointTests(unittest.TestCase):
             backend.name = "broken-new"
             self.db.commit()
             config_routes.apply_and_reload(self.db)
-            [backup] = haproxy.get_backups()
+            [backup] = storage.get_backups()
             self.assertTrue(backup["has_state"])
             self.assertIn("backend good-old", Path(backup["path"]).read_text())
 
@@ -259,7 +260,7 @@ class RestorePointTests(unittest.TestCase):
             self.assertIn("backend good-old", live.read_text())
 
             # The restore itself can be undone the same way.
-            newest = haproxy.get_backups()[0]
+            newest = storage.get_backups()[0]
             self.assertTrue(newest["has_state"])
             config_routes.restore_backup(newest["filename"], db=self.db)
             self.assertEqual(self.db.query(models.Backend).one().name, "broken-new")
@@ -272,7 +273,7 @@ class RestorePointTests(unittest.TestCase):
             config_routes.apply_and_reload(self.db)
             live.write_text("global\n# edited by hand\n", encoding="utf-8")
             config_routes.apply_and_reload(self.db)
-        self.assertFalse(haproxy.get_backups()[0]["has_state"])
+        self.assertFalse(storage.get_backups()[0]["has_state"])
 
     def test_version_1_snapshots_are_not_trusted(self):
         backup = self.backup_dir / BACKUP_NAME
@@ -308,13 +309,13 @@ class RestorePointTests(unittest.TestCase):
             certs_dir.mkdir()
             (certs_dir / "1.pem").write_text("x", encoding="utf-8")
 
-        deleted = haproxy.prune_backups(5)
+        deleted = storage.prune_backups(5)
         self.assertEqual(deleted, 1)
         oldest = self.backup_dir / "haproxy_20260101_000000_000000.cfg"
         self.assertFalse(oldest.exists())
         self.assertFalse(restore.state_path_for(oldest).exists())
         self.assertFalse(restore.certs_dir_for(oldest).exists())
-        remaining = haproxy.get_backups()
+        remaining = storage.get_backups()
         self.assertEqual(len(remaining), 5)
         self.assertTrue(all(item["has_state"] for item in remaining))
 

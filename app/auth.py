@@ -13,8 +13,8 @@ from sqlalchemy.orm import Session
 from . import models, totp
 
 
-SESSION_COOKIE = "hpm_session"
-CSRF_COOKIE = "hpm_csrf"
+SESSION_COOKIE = "rpm_session"
+CSRF_COOKIE = "rpm_csrf"
 SESSION_LIFETIME = timedelta(days=7)
 SESSION_IDLE_TIMEOUT = timedelta(hours=12)
 SESSION_TOUCH_INTERVAL = timedelta(minutes=5)

@@ -11,7 +11,7 @@ import subprocess
 
 from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names
-from ..haproxy import _target
+from ..topology import target
 from .extras import ALWAYS, Answer, Condition, HeaderChange
 from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream
 
@@ -19,8 +19,8 @@ BINARY = "/usr/local/lib/reverse-proxy-manager/caddy"
 CERTIFICATES = "/etc/reverse-proxy-manager/caddy/certs"
 ADMIN = "unix//run/reverse-proxy-caddy/admin.sock"
 ACCESS_LOG = {"output": "net", "address": "udp/127.0.0.1:8403", "soft_start": True}
-SERVICE = "hpm_service"
-SERVERS = "hpm_servers"
+SERVICE = "rpm_service"
+SERVERS = "rpm_servers"
 VARIABLES = {
     "host": "{http.request.host}", "uri": "{http.request.uri}", "path": "{http.request.uri.path}",
     "source": "{http.request.remote.host}", "method": "{http.request.method}",
@@ -181,7 +181,7 @@ class Writer:
             transport["tls"] = {"server_name": name} if name else {"insecure_skip_verify": True}
         upstreams = []
         for server in service.servers:
-            upstream: dict = {"dial": _target(server.address, server.port)}
+            upstream: dict = {"dial": target(server.address, server.port)}
             if server.max_connections:
                 upstream["max_requests"] = server.max_connections
             upstreams.append(upstream)
@@ -217,14 +217,14 @@ class Writer:
             "headers": {
                 "request": {
                     "set": {
-                        "Host": [protection.CHECK_HOST], "X-Hpm-Service": [str(service.backend.id)],
-                        "X-Hpm-Redirect": ["1"], "X-Hpm-Host": ["{http.request.hostport}"],
-                        "X-Hpm-Uri": ["{http.request.uri}"], "X-Hpm-Method": ["{http.request.method}"],
+                        "Host": [protection.CHECK_HOST], "X-Rpm-Service": [str(service.backend.id)],
+                        "X-Rpm-Redirect": ["1"], "X-Rpm-Host": ["{http.request.hostport}"],
+                        "X-Rpm-Uri": ["{http.request.uri}"], "X-Rpm-Method": ["{http.request.method}"],
                         "X-Real-IP": ["{http.request.remote.host}"],
                     },
                     "delete": ["Upgrade", "Connection"],
                 },
-                "response": {"delete": ["X-Hpm-Location", "Via"]},
+                "response": {"delete": ["X-Rpm-Location", "Via"]},
             },
             "handle_response": [{"match": {"status_code": [2]}, "routes": remember}],
         }]
@@ -243,7 +243,7 @@ class Writer:
                 [{"not": [{"remote_ip": {"ranges": backend.networks}}]}], terminal=True,
             ))
         if backend.rate_limit:
-            routes.append(_route([{"handler": "rate_limit", "rate_limits": {f"hpm_rate_{backend.id}": {
+            routes.append(_route([{"handler": "rate_limit", "rate_limits": {f"rpm_rate_{backend.id}": {
                 "key": "{http.request.remote.host}", "window": "1m", "max_events": backend.rate_limit,
             }}}]))
         if service.asks:
@@ -309,7 +309,7 @@ class Writer:
         upstreams = []
         for server in service.servers:
             network = "udp/" if service.backend.mode == "udp" else ""
-            upstream: dict = {"dial": [network + _target(server.address, server.port)]}
+            upstream: dict = {"dial": [network + target(server.address, server.port)]}
             if server.max_connections:
                 upstream["max_connections"] = server.max_connections
             if server.ssl or service.backend.ssl_to_backend:
@@ -326,7 +326,7 @@ class Writer:
         # Without a network of its own "0.0.0.0" would open the port on IPv6 as well.
         if frontend.bind_address in {"*", "0.0.0.0", ""}:
             return f"{network}4/0.0.0.0:{frontend.bind_port}"
-        return f"{network}/{_target(frontend.bind_address.strip('[]'), frontend.bind_port)}"
+        return f"{network}/{target(frontend.bind_address.strip('[]'), frontend.bind_port)}"
 
     def site(self, site: Site) -> dict:
         frontend = site.frontend
@@ -337,7 +337,7 @@ class Writer:
         def to_address(name: str, address: tuple[str, int], match: dict, visitor: bool = False) -> dict:
             headers = {"X-Real-IP": ["{http.request.remote.host}"]} if visitor else {}
             proxy = {
-                "handler": "reverse_proxy", "upstreams": [{"dial": _target(*address)}],
+                "handler": "reverse_proxy", "upstreams": [{"dial": target(*address)}],
                 "headers": {"request": {"set": headers, "delete": PROXY_HEADERS}},
             }
             return _route([{"handler": "log_append", "key": "be", "value": name}, proxy], [match], True)
@@ -382,8 +382,8 @@ class Writer:
         if site.passthrough:
             server["listener_wrappers"] = [{"wrapper": "layer4", "routes": [
                 _route([
-                    {"handler": "vars", SERVICE: f"hpm_pt_tls_{route.id}", SERVERS: "passthrough_target"},
-                    {"handler": "proxy", "upstreams": [{"dial": [_target(route.target_address, route.target_port)]}]},
+                    {"handler": "vars", SERVICE: f"rpm_pt_tls_{route.id}", SERVERS: "passthrough_target"},
+                    {"handler": "proxy", "upstreams": [{"dial": [target(route.target_address, route.target_port)]}]},
                 ], [{"tls": {"sni": route.domains}}])
                 for route in site.passthrough
             ]}, {"wrapper": "tls"}]
@@ -399,12 +399,12 @@ class Writer:
         if stream.native:
             routes += adapt(stream.native, layer4=True)
         routes.append(_route([{
-            "handler": "proxy", "proxy_protocol": "v1", "upstreams": [{"dial": [_target(*rdp.LISTEN)]}],
+            "handler": "proxy", "proxy_protocol": "v1", "upstreams": [{"dial": [target(*rdp.LISTEN)]}],
         }]))
         servers = {frontend.name: {"listen": [self._listen(frontend)], "routes": routes}}
         for port, service in stream.ways():
             handlers = [self._marker(service), self._dial(service)] if service.servers else [{"handler": "close"}]
-            servers[f"hpm_rdp_{port}"] = {"listen": [f"tcp/127.0.0.1:{port}"], "routes": [_route(handlers)]}
+            servers[f"rpm_rdp_{port}"] = {"listen": [f"tcp/127.0.0.1:{port}"], "routes": [_route(handlers)]}
         return servers
 
     def stream(self, stream: Stream) -> dict | None:
@@ -463,11 +463,11 @@ def generate(plan: Plan) -> str:
         "admin": {"listen": ADMIN, "config": {"persist": False}},
         "logging": {"logs": {
             "default": {"level": "WARN", "exclude": ["http.log.access", "layer4", "caddy.listeners.layer4"]},
-            "hpm": {
+            "rpm": {
                 "writer": ACCESS_LOG, "encoder": {"format": "json"}, "include": ["http.log.access"],
             },
             # Connections are only described at this level.
-            "hpm_tcp": {
+            "rpm_tcp": {
                 "writer": ACCESS_LOG, "encoder": {"format": "json"}, "level": "DEBUG",
                 "include": ["layer4", "caddy.listeners.layer4"],
             },

@@ -1,4 +1,4 @@
-"""Public pages behind HAProxy: signing in to services and the status page.
+"""Public pages behind the web server: signing in to services and the status page.
 
 They run as a separate application on a loopback port, so nothing of the
 manager itself becomes reachable from outside.
@@ -196,11 +196,11 @@ def _home(request: Request) -> Response:
         session = _session(db, request.cookies.get(passes.COOKIE))
         if session is None:
             return _login_page(request, portal, target)
-        tries = int(request.cookies.get("hpm_tries", "0")) if request.cookies.get("hpm_tries", "0").isdigit() else 0
+        tries = int(request.cookies.get("rpm_tries", "0")) if request.cookies.get("rpm_tries", "0").isdigit() else 0
         if target and tries < 2:
             response = RedirectResponse(target, 303)
             _send_pass(response, portal, session)
-            response.set_cookie("hpm_tries", str(tries + 1), max_age=20, secure=True, httponly=True, samesite="lax")
+            response.set_cookie("rpm_tries", str(tries + 1), max_age=20, secure=True, httponly=True, samesite="lax")
             return response
         services = allowed_services(db, session.user)
         rows = "".join(
@@ -248,12 +248,12 @@ def _login(request: Request, form: dict[str, str]) -> Response:
         db.commit()
         response = RedirectResponse(target or "/", 303)
         _send_pass(response, portal, session)
-        response.delete_cookie("hpm_tries")
+        response.delete_cookie("rpm_tries")
         return response
 
 
 def end_sessions(db, sessions: list[models.PortalSession]) -> int:
-    """Forget sessions and make HAProxy refuse their passes at once."""
+    """Forget sessions and have their passes refused at once."""
     identifiers = [session.id for session in sessions]
     for session in sessions:
         db.merge(models.RevokedPortalSession(id=session.id, expires_at=session.expires_at))
@@ -308,12 +308,12 @@ def _check(request: Request) -> Response:
     headers = request.headers
     if headers.get("host") != protection.CHECK_HOST:
         return PlainTextResponse("Not found", 404)
-    backend = applied.backend(int(headers.get("x-hpm-service") or 0))
+    backend = applied.backend(int(headers.get("x-rpm-service") or 0))
     if backend is None:
         return Response(status_code=403)
     answer: dict[str, str] = {}
     if backend["sso"]:
-        uri, host = headers.get("x-hpm-uri", ""), headers.get("x-hpm-host", "")
+        uri, host = headers.get("x-rpm-uri", ""), headers.get("x-rpm-host", "")
         path = uri.partition("?")[0]
         with SessionLocal() as db:
             session = _session(db, request.cookies.get(passes.COOKIE))
@@ -323,13 +323,13 @@ def _check(request: Request) -> Response:
         odd = any(part in path.lower() for part in ("..", "//", "%2e", "%2f", "%5c", "\\"))
         is_open = not odd and path.startswith(tuple(backend["sso_open_paths"].split()))
         if not username and not is_open:
-            wants_page = headers.get("x-hpm-method") == "GET" and "text/html" in headers.get("accept", "")
+            wants_page = headers.get("x-rpm-method") == "GET" and "text/html" in headers.get("accept", "")
             if not wants_page or portal is None:
                 return Response(status_code=401)
             location = f"https://{portal.host}/?to={quote(f'https://{host}{uri}', safe='')}"
-            if headers.get("x-hpm-redirect"):
+            if headers.get("x-rpm-redirect"):
                 return Response(status_code=302, headers={"Location": location})
-            return Response(status_code=401, headers={"X-Hpm-Location": location})
+            return Response(status_code=401, headers={"X-Rpm-Location": location})
         if username and backend["sso_users"] and username not in backend["sso_users"].split():
             return Response(status_code=403)
         if username:

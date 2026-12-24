@@ -7,9 +7,9 @@ the running configuration has to look here and not at the current tables.
 import json
 import threading
 
-from .. import haproxy
+from .. import storage
 
-STATE_PATH = haproxy.DATA_DIR / "applied" / "state.json"
+STATE_PATH = storage.DATA_DIR / "applied" / "state.json"
 _lock = threading.Lock()
 _cache: tuple = (None, {})
 

@@ -1,24 +1,26 @@
 # Certificates
 
 Reverse Proxy Manager supports self-signed and uploaded certificates plus Let's
-Encrypt issuance through HTTP-01 or Cloudflare DNS-01. Certificate operations
-do not attach a certificate to a frontend and do not apply the generated
-HAProxy configuration. Frontend changes still take effect only through
-**Apply** on the **Changes** page.
+Encrypt issuance through HTTP-01 or Cloudflare DNS-01. Certificate operations do
+not attach a certificate to a frontend and do not apply the generated
+configuration. Frontend changes still take effect only through **Apply** on the
+**Changes** page.
 
 ## HTTP-01
 
-HTTP-01 keeps the existing webroot flow. HAProxy routes
-`/.well-known/acme-challenge/` to the manager's local ACME webroot server.
-The local server returns only an individual valid challenge-token file. It
-does not expose directory indexes for the ACME webroot, `.well-known`, or the
-challenge directory.
+HTTP-01 keeps the existing webroot flow. The web server routes
+`/.well-known/acme-challenge/` to the manager's local ACME webroot server. The
+local server returns only an individual valid challenge-token file. It does not
+expose directory indexes for the ACME webroot, `.well-known`, or the challenge
+directory.
+
 Before issuing:
 
 1. Create an enabled HTTP frontend on port 80.
-2. Apply that HAProxy configuration.
-3. Ensure the requested domain reaches this HAProxy instance on port 80.
-4. In SSL Certificates choose Let's Encrypt and leave HTTP-01 selected.
+2. Apply that configuration.
+3. Ensure the requested domain reaches this server on port 80.
+4. Open **Certificates**, **New certificate**, leave **Let’s Encrypt** and
+   **Over port 80 (HTTP-01)** selected, enter the names and press **Issue**.
 
 HTTP-01 does not support wildcard names.
 
@@ -32,20 +34,21 @@ Create a least-privilege token:
 
 1. Open Cloudflare **My Profile → API Tokens → Create Token**.
 2. Choose the **Edit zone DNS** template.
-3. Under Zone Resources choose **Include → Specific zone**.
-4. Select only the zones this manager must use.
-5. Create and copy the token.
+3. Check that the permissions include Zone / DNS / Edit and Zone / Zone / Read.
+4. Under Zone Resources choose **Include → Specific zone**.
+5. Select only the zones this manager must use.
+6. Create and copy the token.
 
-In Reverse Proxy Manager open **Certificates**, **DNS accounts**. Add an account,
-enter the exact zone names and paste the token. The manager verifies the token,
-finds each exact active zone, creates a unique harmless verification TXT record
-and removes it immediately.
+In Reverse Proxy Manager open **Certificates**, **DNS accounts**. Add an
+account, enter the exact zone names and paste the token. The manager verifies
+the token, finds each exact active zone, creates a unique harmless verification
+TXT record and removes it immediately.
 
 The token is never stored in SQLite and is never returned to the browser. It is
 stored by a root-only helper in:
 
 ```text
-/etc/letsencrypt/haproxy-manager/cloudflare/<credential-ref>.ini
+/etc/letsencrypt/reverse-proxy-manager/cloudflare/<credential-ref>.ini
 ```
 
 The directory is mode `0700`; credential files are root-owned mode `0600`.
@@ -55,11 +58,12 @@ reference, verification time and a short SHA-256 fingerprint.
 ## Wildcards
 
 `*.example.com` covers names such as `app.example.com`, but it does not cover
-the apex `example.com`. The wizard therefore keeps `example.com` as the primary
-name and adds `*.example.com` as a SAN.
+the apex `example.com`. When a wildcard is the first name you enter, the manager
+therefore makes `example.com` the primary name and adds `*.example.com` as a
+SAN.
 
-Choose DNS-01, select a verified Cloudflare connection, optionally enable the
-wildcard, and run **Check DNS**. Preflight checks:
+Choose **Through Cloudflare DNS (DNS-01)**, select a DNS account, enter the
+names and press **Issue**. Before Certbot starts, the manager checks that:
 
 - every requested name belongs to one of the configured zones;
 - the token can still read the exact active zones;
@@ -70,13 +74,13 @@ Certbot creates and removes the ACME TXT records automatically.
 ## Issuance progress
 
 The web interface starts certificate issuance as a background server job and
-polls its authenticated status endpoint. The modal remains open and shows:
+polls its authenticated status endpoint. The dialog remains open and shows a
+progress bar with the current step:
 
 - Cloudflare/ACME preflight;
 - Certbot validation and DNS propagation waiting;
 - certificate metadata storage;
-- completion or the exact safe error returned by the server;
-- elapsed time and an animated progress indicator.
+- completion or the exact safe error returned by the server.
 
 Only one issuance job runs at a time, preventing competing Certbot processes.
 Closing or reloading the browser does not cancel a job already running on the
@@ -86,35 +90,37 @@ restart.
 ## Certificate sets (multiple certificates on one frontend)
 
 One HTTPS frontend can serve several independent certificates on the same bind
-address and port. Open **Certificates**, **Sets**, create a named
-set, select its certificates and mark exactly one as **default**. Then select
-that set in one or more frontend editors. A set is reusable: several frontends
-may deliberately reference the same membership and default certificate.
+address and port. Open **Certificates**, **Sets**, create a named set, select
+its certificates and mark exactly one as **default**. Then select that set in
+one or more frontend editors. A set is reusable: several frontends may
+deliberately reference the same membership and default certificate.
 
-Reverse Proxy Manager writes a content-addressed `crt-list` for each effective set:
+For HAProxy the manager writes a content-addressed `crt-list` for each effective
+set:
 
 ```text
-/opt/haproxy-manager/data/certs/crt-lists/set-<set-id>-<content-hash>.txt
+/opt/reverse-proxy-manager/data/certs/crt-lists/set-<set-id>-<content-hash>.txt
 ```
 
-Changing the set creates a new file instead of rewriting the old one. This
-keeps an older configuration backup tied to the exact certificate list it
-originally used. Unreferenced list versions are removed only after they are no
-longer referenced by the live configuration, the generated candidate, or any
-retained configuration backup. See [Storage and backups](STORAGE.md).
+Changing the set creates a new file instead of rewriting the old one. This keeps
+an older configuration backup tied to the exact certificate list it originally
+used. Unreferenced list versions are removed only after they are no longer
+referenced by the live configuration, the generated candidate, or any retained
+configuration backup. nginx and Caddy need no such file: the certificates of the
+set are named in their configuration. See [Storage and backups](STORAGE.md).
 
-HAProxy selects a certificate from the TLS SNI hostname and the actual CN/SAN
-names stored in each certificate. This means, for example, that
+The web server selects a certificate from the TLS SNI hostname and the actual
+CN/SAN names stored in each certificate. This means, for example, that
 `app.example.com` and `other.example.net` may have separate certificates while
 sharing port 443. A wildcard such as `*.example.com` matches exactly one label
 and does not cover `example.com` or `a.b.example.com`.
 
 Certificate termination is supported for both HTTP and TCP frontends. With
-**Encrypted (TLS)**, a TCP frontend's generated `bind` contains either
-`ssl crt <combined.pem>` or `ssl crt-list <list>`. SNI routing on such a
-terminated TCP frontend uses HAProxy's decrypted-connection SNI. A TCP frontend
-without **Encrypted (TLS)** remains a raw TCP listener and its SNI rules inspect the
-incoming TLS ClientHello without terminating TLS.
+**Encrypted (TLS)**, the web server decrypts the connections of a TCP frontend,
+and its SNI rules use the name from that TLS session. In HAProxy the generated
+`bind` then contains either `ssl crt <combined.pem>` or `ssl crt-list <list>`. A
+TCP frontend without **Encrypted (TLS)** remains a raw TCP listener and its SNI
+rules inspect the incoming TLS ClientHello without terminating TLS.
 
 The manager prevents ambiguous or broken sets:
 
@@ -127,25 +133,24 @@ The manager prevents ambiguous or broken sets:
   frontend or a certificate set;
 - deletion of a set is blocked while any frontend references it.
 
-Editing a shared set affects every frontend named in its **Used by** list after
-the next Apply. The manager validates all of those frontends before accepting
-the edit. Cloning a frontend keeps the named-set reference instead of creating
-a private copy.
+Editing a shared set affects every frontend that uses it after the next Apply.
+The manager validates all of those frontends before accepting the edit. Cloning
+a frontend keeps the named-set reference instead of creating a private copy.
 
 The default certificate is served to clients without SNI and, normally, to
-unknown SNI names. Enable **Reject unknown SNI** to add HAProxy `strict-sni`;
-those handshakes are then rejected instead of receiving the default
-certificate. Keep it disabled if older non-SNI clients must work.
+unknown SNI names. Switch on **Refuse unknown host names** in the entry point,
+shown when a set is selected, to have those handshakes rejected instead
+(`strict-sni` in HAProxy). Keep it disabled if older non-SNI clients must work.
 
-Certificate sets work with the existing Passthrough architecture. The public
-TCP listener still sends configured passthrough domains to their external TLS
-servers; all other connections go to the generated local TLS-termination
-frontend, where the certificate set is selected by SNI.
+Certificate sets work with the existing Passthrough architecture. The public TCP
+listener still sends configured passthrough domains to their external TLS
+servers; all other connections are decrypted on this server, with a certificate
+of the set selected by SNI.
 
-Creating or editing a certificate set and saving, cloning, enabling or
-disabling a frontend changes only the manager database. It does **not** rewrite
-the live HAProxy configuration. The selected set and generated configuration
-become effective only after **Apply** on the **Changes** page.
+Creating or editing a certificate set and saving, cloning, enabling or disabling
+a frontend changes only the manager database. It does **not** rewrite the live
+configuration. The selected set and generated configuration become effective
+only after **Apply** on the **Changes** page.
 
 ## Renewal
 
@@ -157,9 +162,9 @@ lineage retains its own authenticator:
 
 The manager invokes plain `certbot renew --non-interactive`; it never forces one
 authenticator across all lineages. The deploy hook copies the renewed lineage
-once to the manager certificate directory and reloads HAProxy so an already
-attached certificate is refreshed. It does not generate or apply a new HAProxy
-configuration.
+once to the manager certificate directory and reloads the web server in use so
+an already attached certificate is refreshed. It does not generate or apply a
+new configuration.
 
 Useful commands:
 
@@ -168,35 +173,36 @@ sudo certbot certificates
 sudo certbot renew --dry-run
 systemctl status certbot.timer
 journalctl -u certbot.service --since today
-journalctl -u haproxy-manager --since today
+journalctl -u reverse-proxy-manager --since today
 ```
 
 ## Token rotation and deletion
 
-Use **Rotate token** in DNS Providers. The replacement token is fully verified
-before the credentials file is atomically replaced.
+Open the account under **Certificates**, **DNS accounts**, enter the new token
+and press **Check and save**. The replacement token is fully verified before the
+credentials file is atomically replaced.
 
-A DNS provider cannot be deleted while any certificate references it. Deleting
-a Let's Encrypt certificate removes both the manager copy and its Certbot
+A DNS account cannot be deleted while any certificate references it. Deleting a
+Let's Encrypt certificate removes both the manager copy and its Certbot
 lineage/renewal configuration. Deletion is blocked while a frontend uses the
-certificate, and while the running HAProxy configuration still loads it: apply
-the configuration first.
+certificate, and while the running configuration still loads it: apply the
+configuration first.
 
 ## Troubleshooting certificate sets
 
-A successful TLS handshake only confirms that HAProxy selected and served a
-certificate. It does not select an application backend. Each hostname still
+A successful TLS handshake only confirms that the web server selected and served
+a certificate. It does not select an application backend. Each hostname still
 needs its own frontend routing rule, and the selected backend must have an
 available server.
 
-When a hostname returns `503`:
+When a hostname returns `503`, or `502` with nginx and Caddy:
 
 1. Check that its `host` routing rule still exists and points to the intended
    backend. Adding a new hostname should normally create another rule, not
    replace an existing hostname that must remain available.
-2. Check the backend target directly from the HAProxy host. A connection refusal
-   or a backend with no available servers produces `503` even when SNI and the
-   certificate set are correct.
+2. Check the backend target directly from this machine. When it refuses
+   connections or no server is available, HAProxy answers `503`, nginx and Caddy
+   usually `502`, even when SNI and the certificate set are correct.
 3. Remember that an unknown hostname returns `503` when the frontend has no
    default backend. The same is true for a port 80 frontend without a redirect
    or default backend.
@@ -205,10 +211,18 @@ When a hostname returns `503`:
    ```bash
    openssl s_client -connect 127.0.0.1:443 -servername app.example.com </dev/null
    curl -k --resolve app.example.com:443:127.0.0.1 https://app.example.com/
-   journalctl -u haproxy --since "10 minutes ago"
-   tail -n 100 /var/log/haproxy.log
    ```
 
-In HAProxy access logs, `backend/<NOSRV>` means the request matched a backend
-with no available server. `frontend/<NOSRV>` normally means no routing rule or
-default backend selected a destination.
+   Then look at the log of the web server in use:
+
+   ```bash
+   journalctl -u haproxy --since "10 minutes ago"              # HAProxy
+   tail -n 100 /var/log/haproxy.log                            # its requests
+   journalctl -u reverse-proxy-nginx --since "10 minutes ago"  # nginx
+   journalctl -u reverse-proxy-caddy --since "10 minutes ago"  # Caddy
+   ```
+
+The **Requests** page shows for every server which service and server a request
+went to. In HAProxy access logs, `backend/<NOSRV>` means the request matched a
+backend with no available server. `frontend/<NOSRV>` normally means no routing
+rule or default backend selected a destination.

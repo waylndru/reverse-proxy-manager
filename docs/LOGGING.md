@@ -1,8 +1,8 @@
 # Logging and diagnostics
 
 Reverse Proxy Manager uses several log destinations because the Web application,
-HAProxy and Certbot are separate processes. There is no single combined log
-file.
+the web server and Certbot are separate processes. There is no single combined
+log file.
 
 ## Quick triage
 
@@ -10,19 +10,22 @@ These commands cover most incidents:
 
 ```bash
 # Web application startup, exceptions and API access
-sudo journalctl -u haproxy-manager -n 200 --no-pager
+sudo journalctl -u reverse-proxy-manager -n 200 --no-pager
 
 # Follow Web application logs
-sudo journalctl -u haproxy-manager -f
+sudo journalctl -u reverse-proxy-manager -f
 
-# HAProxy process startup, reload and configuration errors
+# Startup, reload and configuration errors of the web server in use
 sudo journalctl -u haproxy -n 200 --no-pager
+sudo journalctl -u reverse-proxy-nginx -n 200 --no-pager
+sudo journalctl -u reverse-proxy-caddy -n 200 --no-pager
 
-# Follow proxied HTTP/TCP traffic
+# Follow proxied HTTP/TCP traffic of HAProxy
+# (for nginx and Caddy open the Requests page)
 sudo tail -F /var/log/haproxy.log
 
 # Authentication and account-security events
-sudo haproxy-managerctl audit list --limit 100
+sudo reverse-proxy-managerctl audit list --limit 100
 
 # Certificate issuance and renewal details
 sudo tail -n 200 /var/log/letsencrypt/letsencrypt.log
@@ -32,10 +35,14 @@ sudo tail -n 200 /var/log/letsencrypt/letsencrypt.log
 
 | Component | Primary destination | Contains |
 | --- | --- | --- |
-| Reverse Proxy Manager / Uvicorn | systemd journal, unit `haproxy-manager` | Startup, shutdown, Python exceptions, API method/path/status, ACME mini-server output |
+| Reverse Proxy Manager / Uvicorn | systemd journal, unit `reverse-proxy-manager` | Startup, shutdown, Python exceptions, API method/path/status, ACME mini-server output |
 | HAProxy service lifecycle | systemd journal, unit `haproxy` | Start/reload failures, parser errors, service crashes |
 | HAProxy traffic | `/var/log/haproxy.log` when rsyslog HAProxy routing is installed | HTTP/TCP connections, frontend/backend/server selection, timings, status and termination flags |
-| Authentication audit | SQLite `security_events`; read with `haproxy-managerctl audit list` | Login, logout, password, profile, unlock and session-revocation events |
+| nginx or Caddy | systemd journal, unit `reverse-proxy-nginx` or `reverse-proxy-caddy` | Start/reload failures, warnings and errors; no requests |
+| nginx for UDP beside HAProxy | systemd journal, unit `reverse-proxy-udp` | The same |
+| Remote Desktop by name | systemd journal, unit `reverse-proxy-rdp` | Errors of the program that reads the requested name |
+| Requests of any server | **Requests** page, memory of the manager only | The last 5000 requests and connections |
+| Authentication audit | SQLite `security_events`; read with `reverse-proxy-managerctl audit list` | Login, logout, password, profile, unlock and session-revocation events |
 | Certbot | `/var/log/letsencrypt/letsencrypt.log` and journal unit `certbot` | ACME orders, challenges, renewal and certificate errors |
 | Installer | Interactive terminal; failures may also be visible in the invoking shell or automation log | Package installation, backup path, service health check |
 
@@ -47,41 +54,42 @@ log records the client address, HTTP method, path and response status.
 Useful views:
 
 ```bash
-sudo systemctl status haproxy-manager --no-pager
-sudo journalctl -u haproxy-manager -f
-sudo journalctl -u haproxy-manager -n 200 --no-pager
-sudo journalctl -u haproxy-manager --since today --no-pager
-sudo journalctl -u haproxy-manager --since "30 minutes ago" --no-pager
-sudo journalctl -u haproxy-manager -p warning --since today --no-pager
-sudo journalctl -u haproxy-manager -o short-iso-precise --since today
+sudo systemctl status reverse-proxy-manager --no-pager
+sudo journalctl -u reverse-proxy-manager -f
+sudo journalctl -u reverse-proxy-manager -n 200 --no-pager
+sudo journalctl -u reverse-proxy-manager --since today --no-pager
+sudo journalctl -u reverse-proxy-manager --since "30 minutes ago" --no-pager
+sudo journalctl -u reverse-proxy-manager -p warning --since today --no-pager
+sudo journalctl -u reverse-proxy-manager -o short-iso-precise --since today
 ```
 
 Common filters:
 
 ```bash
-sudo journalctl -u haproxy-manager --since today --no-pager |
-  grep -E 'POST /api/config/(apply|apply-and-reload)'
+sudo journalctl -u reverse-proxy-manager --since today --no-pager |
+  grep -E 'POST /api/(changes|config)/apply'
 
-sudo journalctl -u haproxy-manager --since today --no-pager |
+sudo journalctl -u reverse-proxy-manager --since today --no-pager |
   grep -E ' 4[0-9]{2} | 5[0-9]{2} '
 ```
 
 The access log confirms that an API endpoint was called and records its status.
-It does not currently form a full configuration-change audit trail: it does
-not store the before/after object diff or the authenticated username for every
-frontend/backend edit. Authentication actions have the separate durable audit
-described below.
+It does not currently form a full configuration-change audit trail: it does not
+store the before/after object diff or the authenticated username for every
+frontend/backend edit. The **Journal** on the **Changes** page lists when a
+configuration was applied or rolled back. Authentication actions have the
+separate durable audit described below.
 
 After a failed start:
 
 ```bash
-sudo systemctl status haproxy-manager --no-pager -l
-sudo journalctl -u haproxy-manager -b -n 200 --no-pager
-sudo systemctl cat haproxy-manager
-sudo cat /etc/default/haproxy-manager
+sudo systemctl status reverse-proxy-manager --no-pager -l
+sudo journalctl -u reverse-proxy-manager -b -n 200 --no-pager
+sudo systemctl cat reverse-proxy-manager
+sudo cat /etc/default/reverse-proxy-manager
 ```
 
-Do not publish `/etc/default/haproxy-manager` without reviewing it for
+Do not publish `/etc/default/reverse-proxy-manager` without reviewing it for
 environment-specific values.
 
 ## Authentication security-event log
@@ -89,16 +97,16 @@ environment-specific values.
 Security events are stored in:
 
 ```text
-/opt/haproxy-manager/data/haproxy_manager.db
+/opt/reverse-proxy-manager/data/reverse_proxy_manager.db
 ```
 
 Use the CLI instead of opening the live SQLite database:
 
 ```bash
-sudo haproxy-managerctl audit list
-sudo haproxy-managerctl audit list --username admin --limit 200
-sudo haproxy-managerctl audit list --event login_failed --verbose
-sudo haproxy-managerctl audit list --json | jq .
+sudo reverse-proxy-managerctl audit list
+sudo reverse-proxy-managerctl audit list --username admin --limit 200
+sudo reverse-proxy-managerctl audit list --event login_failed --verbose
+sudo reverse-proxy-managerctl audit list --json | jq .
 ```
 
 Events include their UTC timestamp, event type, username, source IP and
@@ -114,7 +122,8 @@ For the event catalogue and lock behavior, see
 
 ## HAProxy service and traffic logs
 
-Reverse Proxy Manager generates:
+This section applies while HAProxy is the web server in use. Reverse Proxy
+Manager generates:
 
 ```text
 global
@@ -175,6 +184,31 @@ sudo cat /etc/logrotate.d/haproxy
 sudo ls -lh /var/log/haproxy.log*
 ```
 
+## nginx and Caddy logs
+
+nginx and Caddy write warnings and errors to the journal of their own services:
+
+```bash
+sudo systemctl status reverse-proxy-nginx --no-pager
+sudo journalctl -u reverse-proxy-nginx -b -n 200 --no-pager
+sudo systemctl status reverse-proxy-caddy --no-pager
+sudo journalctl -u reverse-proxy-caddy -b -n 200 --no-pager
+```
+
+They send their access log only to the manager, which shows it on the
+**Requests** page and keeps it in memory. There is no request log on disk.
+
+Validate the live configuration without applying or reloading it:
+
+```bash
+sudo nginx -t -c /etc/reverse-proxy-manager/nginx/active.conf
+sudo -u reverse-proxy-caddy /usr/local/lib/reverse-proxy-manager/caddy \
+  validate --config /etc/reverse-proxy-manager/caddy/active.json
+```
+
+What the files in `/etc/reverse-proxy-manager/` are for is described in
+[Files and services](SERVERS.md#files-and-services).
+
 ## Certbot and ACME
 
 Certbot's detailed log is:
@@ -194,13 +228,13 @@ sudo certbot certificates
 ```
 
 Reverse Proxy Manager's local HTTP-01 mini-server runs inside the
-`haproxy-manager` service on localhost port `8402`; its errors therefore appear
-in the manager journal. Requests that reach HAProxy first appear in
-`/var/log/haproxy.log`.
+`reverse-proxy-manager` service on localhost port `8402`; its errors therefore
+appear in the manager journal. The web server sees these requests first, so they
+are also on the **Requests** page and, with HAProxy, in `/var/log/haproxy.log`.
 
-For an external HTTP-01 passthrough target, HAProxy logs only its own forwarding
-connection. The remote ACME server has its own certificate-client and Web
-server logs.
+For an external HTTP-01 passthrough target, the web server logs only its own
+forwarding connection. The remote ACME server has its own certificate-client and
+Web server logs.
 
 ## Configuration, database and backups are not logs
 
@@ -209,16 +243,17 @@ with append-only logs:
 
 | Path | Purpose |
 | --- | --- |
-| `/etc/haproxy/haproxy.cfg` | Currently applied HAProxy configuration |
-| `/opt/haproxy-manager/data/haproxy_manager.db` | Desired configuration, users, sessions and security events |
-| `/opt/haproxy-manager/data/backups/` | Automatic live-config backups made before apply |
-| `/opt/haproxy-manager/data/certs/` | Manager-prepared certificate material |
-| `/opt/haproxy-manager/data/certs/crt-lists/` | Immutable generated certificate-list versions referenced by live/backup configs |
+| `/etc/haproxy/haproxy.cfg` | Currently applied configuration of HAProxy |
+| `/etc/reverse-proxy-manager/` | The same for nginx and Caddy, and for UDP beside HAProxy |
+| `/opt/reverse-proxy-manager/data/reverse_proxy_manager.db` | Desired configuration, users, sessions and security events |
+| `/opt/reverse-proxy-manager/data/backups/` | Automatic live-config backups made before apply |
+| `/opt/reverse-proxy-manager/data/certs/` | Manager-prepared certificate material |
+| `/opt/reverse-proxy-manager/data/certs/crt-lists/` | Immutable generated certificate lists, only used by HAProxy |
 | `/etc/letsencrypt/` | Certbot accounts, renewal definitions and certificates |
 | `/var/www/acme/.well-known/acme-challenge/` | Local HTTP-01 challenge webroot |
 
 Frontend/backend edits change desired state in SQLite. They do not change the
-live file or reload HAProxy until Apply is selected.
+live file or reload the web server until Apply is selected.
 
 Retention and restore behavior are documented in
 [Storage and backups](STORAGE.md).
@@ -238,10 +273,10 @@ Do not assume journal history is permanent. Export incident data before the
 host's retention window removes it:
 
 ```bash
-sudo journalctl -u haproxy-manager \
+sudo journalctl -u reverse-proxy-manager \
   --since "2026-07-30 10:00:00" \
   --until "2026-07-30 11:00:00" \
-  -o short-iso-precise > haproxy-manager-incident.log
+  -o short-iso-precise > reverse-proxy-manager-incident.log
 ```
 
 Review exported files before sharing them: access logs may contain IP
@@ -249,9 +284,10 @@ addresses, domain names, URL paths and User-Agent strings.
 
 ## Update diagnostics
 
-An update preserves `/opt/haproxy-manager/data/`, creates a pre-update backup
-under `/var/backups/haproxy-manager/`, and preserves existing entries in
-`/etc/default/haproxy-manager` while replacing only `PORT` and `HPM_TLS`.
+An update preserves `/opt/reverse-proxy-manager/data/`, creates a pre-update
+backup under `/var/backups/reverse-proxy-manager/`, and preserves existing
+entries in `/etc/default/reverse-proxy-manager` while replacing only `PORT` and
+`RPM_TLS`.
 
 If anything fails after the backup was made, or the new version does not answer
 within 30 seconds, the installer prints the service log, puts the previous
@@ -262,7 +298,7 @@ The installer prints the exact pre-update backup directory. To find recent
 backups later:
 
 ```bash
-sudo find /var/backups/haproxy-manager \
+sudo find /var/backups/reverse-proxy-manager \
   -maxdepth 1 \
   -type d \
   -name 'pre-update-*' \
@@ -274,28 +310,28 @@ sudo find /var/backups/haproxy-manager \
 If an update fails, inspect the invoking terminal first and then:
 
 ```bash
-sudo systemctl status haproxy-manager --no-pager -l
-sudo journalctl -u haproxy-manager -n 200 --no-pager
+sudo systemctl status reverse-proxy-manager --no-pager -l
+sudo journalctl -u reverse-proxy-manager -n 200 --no-pager
 ```
 
 Each pre-update directory contains:
 
 - `project.tar.gz`: the program and `data/`, without the Python environment;
-- `haproxy_manager.db`: a consistent copy of the database;
-- `environment`: the former `/etc/default/haproxy-manager`.
+- `reverse_proxy_manager.db`: a consistent copy of the database;
+- `environment`: the former `/etc/default/reverse-proxy-manager`.
 
 To return to such a version later, unpack it and install it like any other
 source, then put its database back:
 
 ```bash
-BACKUP=/var/backups/haproxy-manager/pre-update-…   # the directory to return to
-sudo mkdir /root/hpm-previous
-sudo tar -xzf "$BACKUP/project.tar.gz" -C /root/hpm-previous --exclude=./data
-sudo bash /root/hpm-previous/install.sh --non-interactive --yes
-sudo systemctl stop haproxy-manager
-sudo install -o haproxy-manager -g haproxy-manager -m 0600 \
-  "$BACKUP/haproxy_manager.db" /opt/haproxy-manager/data/haproxy_manager.db
-sudo systemctl start haproxy-manager
+BACKUP=/var/backups/reverse-proxy-manager/pre-update-…   # the directory to return to
+sudo mkdir /root/rpm-previous
+sudo tar -xzf "$BACKUP/project.tar.gz" -C /root/rpm-previous --exclude=./data
+sudo bash /root/rpm-previous/install.sh --non-interactive --yes
+sudo systemctl stop reverse-proxy-manager
+sudo install -o reverse-proxy-manager -g reverse-proxy-manager -m 0600 \
+  "$BACKUP/reverse_proxy_manager.db" /opt/reverse-proxy-manager/data/reverse_proxy_manager.db
+sudo systemctl start reverse-proxy-manager
 ```
 
 Backups are never deleted automatically. Remove directories you no longer need.
@@ -305,13 +341,32 @@ Backups are never deleted automatically. Remove directories you no longer need.
 The following read-only commands provide a useful first diagnostic snapshot:
 
 ```bash
-sudo systemctl status haproxy-manager haproxy rsyslog --no-pager
-sudo journalctl -u haproxy-manager -b -n 300 --no-pager
-sudo journalctl -u haproxy -b -n 300 --no-pager
-sudo tail -n 300 /var/log/haproxy.log
+sudo reverse-proxy-managerctl server status
+sudo systemctl status reverse-proxy-manager --no-pager
+sudo journalctl -u reverse-proxy-manager -b -n 300 --no-pager
 sudo tail -n 300 /var/log/letsencrypt/letsencrypt.log
-sudo haproxy-managerctl audit list --limit 200 --json
+sudo reverse-proxy-managerctl audit list --limit 200 --json
+```
+
+`server status` marks the web server in use. Add its part:
+
+```bash
+# HAProxy
+sudo systemctl status haproxy reverse-proxy-udp rsyslog --no-pager
+sudo journalctl -u haproxy -u reverse-proxy-udp -b -n 300 --no-pager
+sudo tail -n 300 /var/log/haproxy.log
 sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+
+# nginx
+sudo systemctl status reverse-proxy-nginx --no-pager
+sudo journalctl -u reverse-proxy-nginx -b -n 300 --no-pager
+
+# Caddy
+sudo systemctl status reverse-proxy-caddy --no-pager
+sudo journalctl -u reverse-proxy-caddy -b -n 300 --no-pager
+
+# Remote desktops by name, with any server
+sudo journalctl -u reverse-proxy-rdp -b -n 300 --no-pager
 ```
 
 Before posting such a bundle publicly, remove public IP addresses, internal

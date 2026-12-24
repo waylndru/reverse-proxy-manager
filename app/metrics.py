@@ -17,7 +17,8 @@ import time
 import urllib.request
 from collections import deque
 
-from . import engines, haproxy, journal, models
+from . import engines, journal, models
+from .engines import haproxy
 from .database import SessionLocal
 from .engines import applied
 from .engines.stats import connections, traffic
@@ -26,7 +27,7 @@ FAST_INTERVAL = 2.0
 IDLE_INTERVAL = 10.0
 SOCKET_TIMEOUT = 3.0
 # Listeners behind another one, whose traffic would be counted twice.
-INNER = ("hpm_terminated_", "hpm_rdp_")
+INNER = ("rpm_terminated_", "rpm_rdp_")
 COUNTERS = ("req", "bin", "bout", "s2", "s3", "s4", "s5", "conn")
 
 
@@ -155,7 +156,7 @@ class Collector:
             source, rows = self._fetch()
         except (OSError, ValueError) as exc:
             if self._reachable:
-                journal.add_event("haproxy_down", "critical", "haproxy", error=str(exc))
+                journal.add_event("proxy_down", "critical", engines.live(), error=str(exc))
             self._reachable = False
             self._previous = {}
             self.snapshot = {
@@ -165,7 +166,7 @@ class Collector:
             self.version += 1
             return
         if self._reachable is False:
-            journal.add_event("haproxy_up", "good", "haproxy")
+            journal.add_event("proxy_up", "good", engines.live())
         self._reachable = True
 
         elapsed = now - self._previous_at if self._previous else 0

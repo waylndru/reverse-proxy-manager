@@ -4,7 +4,7 @@ from app import protection
 from app.config_parser import parse_haproxy_config
 
 
-from app.haproxy import TLS_DEFAULTS
+from app.engines.haproxy import TLS_DEFAULTS
 
 
 class ConfigParserTests(unittest.TestCase):
@@ -16,12 +16,12 @@ frontend web
     {protection.BLOCKED_CONNECTION}
     {protection.BLOCKED_REQUEST}
 {chr(10).join(protection.misdirected_lines(["mail.example.com", "*.nas.example.com"]))}
-    use_backend hpm_portal if {{ hdr(host),host_only -i login.example.com }}
+    use_backend rpm_portal if {{ hdr(host),host_only -i login.example.com }}
     default_backend app
 backend app
     mode http
-    http-request set-var(txn.hpm_pass) req.cook(hpm_pass)
-    http-request deny deny_status 401 if !{{ var(txn.hpm_ok) -m bool }}
+    http-request set-var(txn.rpm_pass) req.cook(rpm_pass)
+    http-request deny deny_status 401 if !{{ var(txn.rpm_ok) -m bool }}
     http-request del-header Remote-User
     http-request set-header X-Kept 1
     server one 10.0.0.1:80
@@ -221,15 +221,15 @@ backend app
 frontend web
     bind 10.0.0.1:443
     mode tcp
-    default_backend hpm_tls_terminate_2
-frontend hpm_terminated_2
+    default_backend rpm_tls_terminate_2
+frontend rpm_terminated_2
     bind 127.0.0.1:18002 accept-proxy ssl crt /x.pem alpn h2,http/1.1
     mode http
     default_backend app
-backend hpm_tls_terminate_2
+backend rpm_tls_terminate_2
     mode tcp
     server local_tls 127.0.0.1:18002 send-proxy-v2
-backend hpm_pt_tls_1
+backend rpm_pt_tls_1
     mode tcp
     server passthrough_target 10.0.0.2:443
 backend app

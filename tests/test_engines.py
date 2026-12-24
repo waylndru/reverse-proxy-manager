@@ -57,7 +57,7 @@ class GeneratedConfigTests(ServiceFixture):
         self.db.commit()
         text = engines.generate(self.db, "nginx")
         helper.check_nginx_policy(text)
-        self.assertNotIn("hpm_fe", text)
+        self.assertNotIn("rpm_fe", text)
         helper.check_caddy_policy(engines.generate(self.db, "caddy"))
 
     def test_blocked_clients_and_failed_servers_reach_the_active_text(self):
@@ -96,7 +96,7 @@ class PolicyTests(unittest.TestCase):
             "http { access_log /etc/cron.d/x; }", "http { server { root /; } }",
             "http { server { location / { alias /etc/; } } }", 'http { server { "root" /; } }',
             "http { server { ssl_certificate /etc/ssl/private/x.pem; } }",
-            "http { server { ssl_certificate_key /opt/haproxy-manager/data/certs/../portal/key; } }",
+            "http { server { ssl_certificate_key /opt/reverse-proxy-manager/data/certs/../portal/key; } }",
             "http { server { proxy_ssl_key_log /etc/cron.d/x; } }", "http { proxy_cache_path /etc/x; }",
             "http { server { location / { proxy_store /x; } } }", "http { map $a $b { include /etc/shadow; } }",
             "http { server { location / { proxy_pass http://unix:/run/docker.sock:/; } } }",
@@ -132,7 +132,7 @@ class LogTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_nginx_request(self):
-        entry = logs.parse('<190>Dec 23 15:09:50 hpm: ' + json.dumps({
+        entry = logs.parse('<190>Dec 23 15:09:50 rpm: ' + json.dumps({
             "type": "http", "ip": "::ffff:192.0.2.1", "fe": "web", "be": "shop", "to": "10.0.0.5:80, 10.0.0.6:80",
             "tls": "on", "status": "200", "bytes": "12", "time": "0.020", "wait": "0.001, 0.005",
             "host": "Shop.example.com", "ua": "x", "method": "GET", "path": "/a?token=1",

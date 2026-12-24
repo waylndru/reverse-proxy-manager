@@ -1,7 +1,7 @@
 """Metrics history and event journal, kept apart from the configuration database.
 
 ``data/metrics.db`` can be deleted at any time: it holds observations only and
-is neither part of restore points nor required for managing HAProxy.
+is neither part of restore points nor required for managing the web server.
 """
 
 import json
@@ -11,9 +11,9 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import haproxy
+from . import storage
 
-DB_PATH: Path = haproxy.DATA_DIR / "metrics.db"
+DB_PATH: Path = storage.DATA_DIR / "metrics.db"
 MINUTE_RETENTION = 48 * 3600
 QUARTER_RETENTION = 90 * 86400
 EVENT_RETENTION = 180 * 86400

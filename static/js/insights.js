@@ -2,7 +2,7 @@
 import { t, tn, milliseconds, bytes, store, titleOf } from './core.js';
 
 const FINDINGS = {
-  haproxy_unreachable: ['{engine} is not answering', 'Check the {engine} service in Settings.'],
+  proxy_unreachable: ['{engine} is not answering', 'Check the {engine} service in Settings.'],
   live_data_limited: ['Request log is not connected yet', 'Apply the configuration once to see live requests.'],
   rule_unreachable: ['Rule {value} never matches', 'On {frontend}, the rule {by} above it takes these requests first.'],
   host_without_certificate: ['No certificate covers {host}', 'Browsers will warn about it on {frontend}.'],
@@ -39,7 +39,7 @@ export function insightLink({ page, target, code }) {
 
 const EVENTS = {
   server_down: '{subject} stopped answering', server_up: '{subject} answers again',
-  haproxy_down: '{engine} stopped answering', haproxy_up: '{engine} answers again',
+  proxy_down: '{engine} stopped answering', proxy_up: '{engine} answers again',
   applied: 'Configuration applied', apply_failed: 'Configuration was not accepted',
   confirmed: 'New configuration kept', rolled_back: 'Previous configuration restored',
   rollback_failed: 'Automatic rollback failed', server_state: '{subject} switched to {state}',

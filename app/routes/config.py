@@ -3,7 +3,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import engines, haproxy, models, restore
+from .. import engines, models, restore, storage
+from ..engines import haproxy
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 
@@ -30,7 +31,7 @@ def _generate(db: Session) -> tuple[str, dict]:
 
 def _finalize_storage(db: Session, config: str) -> str:
     try:
-        removed_backups = haproxy.prune_backups(_config_backup_limit(db))
+        removed_backups = storage.prune_backups(_config_backup_limit(db))
         removed_lists = haproxy.cleanup_crt_lists(config)
     except (OSError, ValueError) as exc:
         return f" Storage cleanup warning: {exc}"
@@ -81,7 +82,7 @@ def apply_and_reload(db: Session = Depends(get_db)):
 
 @router.get("/api/backups")
 def list_backups():
-    return haproxy.get_backups()
+    return storage.get_backups()
 
 
 @router.post("/api/backups/{filename}/restore")
@@ -90,9 +91,9 @@ def restore_backup(
     allow_config_only: bool = False,
     db: Session = Depends(get_db),
 ):
-    if filename != Path(filename).name or not haproxy.BACKUP_RE.fullmatch(filename):
+    if filename != Path(filename).name or not storage.BACKUP_RE.fullmatch(filename):
         raise HTTPException(400, "Invalid backup filename")
-    backup_dir = haproxy.BACKUP_DIR.resolve()
+    backup_dir = storage.BACKUP_DIR.resolve()
     backup_path = (backup_dir / filename).resolve()
     if backup_path.parent != backup_dir or not backup_path.is_file():
         raise HTTPException(404, "Backup not found")
@@ -100,7 +101,7 @@ def restore_backup(
         raise HTTPException(400, "Backup is too large")
 
     with FRONTEND_WRITE_LOCK:
-        if not haproxy.backup_has_state(backup_path):
+        if not storage.backup_has_state(backup_path):
             if not allow_config_only:
                 raise HTTPException(
                     409,

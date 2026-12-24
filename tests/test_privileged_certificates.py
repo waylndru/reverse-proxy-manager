@@ -8,10 +8,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 
-HELPER_PATH = Path(__file__).resolve().parents[1] / "scripts" / "haproxy-manager-privileged"
+HELPER_PATH = Path(__file__).resolve().parents[1] / "scripts" / "reverse-proxy-manager-privileged"
 SPEC = importlib.util.spec_from_loader(
-    "haproxy_manager_privileged",
-    SourceFileLoader("haproxy_manager_privileged", str(HELPER_PATH)),
+    "reverse_proxy_manager_privileged",
+    SourceFileLoader("reverse_proxy_manager_privileged", str(HELPER_PATH)),
 )
 helper = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(helper)

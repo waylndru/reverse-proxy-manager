@@ -9,7 +9,10 @@ from dataclasses import dataclass, field, replace
 
 from sqlalchemy.orm import Session
 
-from .. import haproxy, models, protection
+from .. import models, protection
+from ..topology import (
+    RDP_TIMEOUT, Topology, backend_tls_options, collect, frontend_certificates, get_global_defaults, rdp_ways,
+)
 from .extras import ALWAYS, Answer, Extras, Test, milliseconds, negate, translate
 
 CADDY_UDP_TIMEOUT = 30  # seconds; fixed in caddy-l4
@@ -56,7 +59,7 @@ class Service:
         """Name the certificate of a server must carry; empty when it is not verified."""
         if not self.backend.ssl_verify:
             return ""
-        haproxy._backend_tls_options(self.backend, server)  # refuses an address without a name
+        backend_tls_options(self.backend, server)  # refuses an address without a name
         return self.backend.ssl_server_name or server.address
 
 
@@ -138,7 +141,7 @@ class Stream:
     def ways(self) -> list[tuple[int, Service]]:
         """Inner ports of an RDP entry and where they lead."""
         services = {service.backend.id: service for service in self.services}
-        return [(port, services[backend.id]) for port, _name, backend in haproxy.rdp_ways(self.frontend)]
+        return [(port, services[backend.id]) for port, _name, backend in rdp_ways(self.frontend)]
 
     @property
     def services(self) -> list[Service]:
@@ -194,7 +197,7 @@ def _extras(plan: Plan, item, engine: str, *, tls: bool, mode: str, acls: dict |
     return extras, ""
 
 
-def datagrams(topology: haproxy.Topology, values: dict) -> Plan:
+def datagrams(topology: Topology, values: dict) -> Plan:
     """Only the UDP entries, for the nginx beside HAProxy."""
     plan = Plan(values, None, {
         backend.id: Service(backend, Extras(), (backend.extra_nginx or "").strip())
@@ -214,8 +217,8 @@ def build(db: Session, engine: str) -> Plan:
     from . import supports_http3
 
     quic = supports_http3(engine)
-    topology = haproxy.collect(db)
-    values = haproxy.get_global_defaults(db)
+    topology = collect(db)
+    values = get_global_defaults(db)
     portal = protection.portal_settings(values)
     plan = Plan(values, portal, {})
     for backend in topology.backends:
@@ -239,7 +242,7 @@ def build(db: Session, engine: str) -> Plan:
 
     for frontend in topology.frontends:
         tls = bool(frontend.ssl_enabled)
-        certificates, default_id = haproxy.frontend_certificates(frontend) if tls else ([], None)
+        certificates, default_id = frontend_certificates(frontend) if tls else ([], None)
         default_certificate = next((item for item in certificates if item.id == default_id), None)
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
         default = plan.services.get(frontend.default_backend_id)
@@ -253,7 +256,7 @@ def build(db: Session, engine: str) -> Plan:
             ]
             for service in [*(route.service for route in routes), default] if frontend.rdp else ():
                 if service:
-                    service.extras.timeouts.setdefault("tunnel", milliseconds(haproxy.RDP_TIMEOUT))
+                    service.extras.timeouts.setdefault("tunnel", milliseconds(RDP_TIMEOUT))
             plan.streams.append(Stream(
                 frontend, certificates, default_certificate, extras, native, routes, default
             ))

@@ -1,7 +1,7 @@
 """Runs one saved configuration on HAProxy, nginx and Caddy and compares the answers.
 
 Only for a machine or container that is thrown away afterwards:
-    HPM_DISPOSABLE=yes python tests/engines.py [DATA_DIR]
+    RPM_DISPOSABLE=yes python tests/engines.py [DATA_DIR]
 Without DATA_DIR a sample that uses every feature is created. HTTP/3 is compared too
 when the package aioquic can be imported and the server supports it. The addresses of all
 servers are taken over by small stand-ins on the loopback interface.
@@ -25,15 +25,16 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-if os.environ.get("HPM_DISPOSABLE") != "yes":
+if os.environ.get("RPM_DISPOSABLE") != "yes":
     raise SystemExit("This changes the network of the whole system; run it in a disposable container")
 ROOT = Path(__file__).resolve().parent.parent
-BASE = Path("/opt/haproxy-manager")
+BASE = Path("/opt/reverse-proxy-manager")
 os.chdir(BASE)
 sys.path.insert(0, str(BASE))
 sys.dont_write_bytecode = True
 
-from app import accesslog, engines, haproxy, models, passes, portal, protection, rdp, restore, sitecheck  # noqa: E402
+from app import accesslog, engines, models, passes, portal, protection, rdp, restore, sitecheck, topology  # noqa: E402
+from app.engines import haproxy  # noqa: E402
 from app.database import SessionLocal, init_db  # noqa: E402
 from app.engines import caddy, nginx, plan  # noqa: E402
 
@@ -359,7 +360,7 @@ def ask(port: int, host: str, path: str = "/", *, tls: bool = True, sni: str | N
         result["seen"] = {name: value["headers"][name] for name in SEEN if name in value["headers"]}
     except (ValueError, KeyError, TypeError):
         if response.status in (200, 503) and response.getheader("Content-Type", "").startswith("text/html"):
-            result["page"] = hashlib.sha256(data).hexdigest()[:12] if b"hpm" not in data else ""
+            result["page"] = hashlib.sha256(data).hexdigest()[:12] if b"rpm" not in data else ""
     return result
 
 
@@ -559,7 +560,7 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
                     result[f"tcp {port} {name} certificate"] = certificate(port, name)
             continue
         hosts = {item["host"] for item in sitecheck.targets(db) if item["port"] == port}
-        certificates = haproxy.frontend_certificates(frontend)[0] if tls else []
+        certificates = topology.frontend_certificates(frontend)[0] if tls else []
         names = [certificate.domain.replace("*", "nobody") for certificate in certificates]
         for host in sorted({*hosts, *names, "unknown.example.net"}):
             for path in ("/", "/a/b?q=1&to=https://x", "/.well-known/acme-challenge/token"):
@@ -600,7 +601,7 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
         "sign-in for scripts": ask(443, "sso.example.com"), "signed in": ask(443, "sso.example.com", "/x", headers=sign_in),
         "signed in, spoofed": ask(443, "sso.example.com", headers={**sign_in, "Remote-User": "root"}),
         "not anna": ask(443, "sso.example.com", headers={"Cookie": other_cookie}),
-        "forged pass": ask(443, "sso.example.com", headers={"Cookie": "hpm_pass=a.eyJzaWQiOiJ4In0.b"}),
+        "forged pass": ask(443, "sso.example.com", headers={"Cookie": "rpm_pass=a.eyJzaWQiOiJ4In0.b"}),
         "open path": ask(443, "sso.example.com", "/public/x", headers={"Remote-User": "root"}),
         "odd open path": ask(443, "sso.example.com", "/public/../x"),
         "signed in websocket": websocket(443, "sso.example.com", sign_in), "sign-in websocket": websocket(443, "sso.example.com"),
@@ -694,7 +695,7 @@ def main() -> None:
             addresses[route.acme_address or route.target_address, route.acme_port, False] = (False, False)
     computers.update(
         (server.address, server.port) for frontend in db.query(models.Frontend).filter_by(rdp=True, enabled=True)
-        for _port, _name, backend in haproxy.rdp_ways(frontend) for server in backend.servers
+        for _port, _name, backend in topology.rdp_ways(frontend) for server in backend.servers
     )
     sh("ip", "link", "set", "lo", "up")
     sh("ip", "address", "add", f"{OUTSIDE}/32", "dev", "lo")
@@ -749,7 +750,7 @@ def main() -> None:
         if computers:
             seen = {(item["host"], item["be"], item["ip"], item["ua"]) for item in receiver.entries if item["type"] == "rdp"}
             if not folder and ("pc.example.com", "pc", OUTSIDE, "owner") not in seen or any(
-                item["type"] == "tcp" and "hpm_rdp" in item["fe"] + item["be"] for item in receiver.entries
+                item["type"] == "tcp" and "rpm_rdp" in item["fe"] + item["be"] for item in receiver.entries
             ):
                 failed = True
                 print(f"\n{engine}: RDP sessions are not in the log as they should be: {sorted(seen)}")

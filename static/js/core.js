@@ -7,7 +7,7 @@ export const language = document.documentElement.lang;
 /** Translate an English source string and fill in {placeholders}. */
 const ENGINES = { haproxy: 'HAProxy', nginx: 'nginx', caddy: 'Caddy' };
 /** Every text may name the web server in use as {engine}. */
-export const engineName = (name = store.live?.engine) => ENGINES[name] || 'HAProxy';
+export const engineName = (name = store.live?.engine) => ENGINES[name] || (language === 'ru' ? 'веб-сервер' : 'the web server');
 export function t(text, values) {
   let result = language === 'ru' ? ru[text] ?? text : text;
   return result.includes('{') ? result.replace(/\{(\w+)\}/g, (match, key) => values?.[key] ?? (key === 'engine' ? engineName() : match)) : result;
@@ -101,7 +101,7 @@ function readableError(detail, status) {
 }
 export async function api(path, method = 'GET', body) {
   const options = { method, headers: {} };
-  if (method !== 'GET') options.headers['X-CSRF-Token'] = decodeURIComponent(cookie('hpm_csrf'));
+  if (method !== 'GET') options.headers['X-CSRF-Token'] = decodeURIComponent(cookie('rpm_csrf'));
   if (body !== undefined) {
     options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);

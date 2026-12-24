@@ -50,7 +50,7 @@ function Sites({ result }) {
 
 export function Changes() {
   const { changes } = store;
-  const [confirmSeconds, setConfirmSeconds] = useState(localStorage.getItem('hpm.confirm') || '120');
+  const [confirmSeconds, setConfirmSeconds] = useState(localStorage.getItem('rpm.confirm') || '120');
   const [checkSites, setCheckSites] = useState(true);
   const [raw, setRaw] = useState(false);
   const [takeOver, setTakeOver] = useState(false);
@@ -60,7 +60,7 @@ export function Changes() {
   useEffect(() => { refreshReview().catch(() => {}); }, []);
   const apply = async () => {
     setBusy(true); setResult(null);
-    localStorage.setItem('hpm.confirm', confirmSeconds);
+    localStorage.setItem('rpm.confirm', confirmSeconds);
     const answer = await attempt(() => api('/changes/apply', 'POST', { confirm_seconds: Number(confirmSeconds), check_sites: checkSites, take_over: takeOver }));
     setBusy(false);
     if (answer) { setResult(answer); if (!answer.rolled_back) toast(t('{engine} is running the new configuration')); }

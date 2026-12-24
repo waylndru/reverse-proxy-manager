@@ -51,7 +51,7 @@ def _single_line(value: str, field_name: str, max_length: int = 255) -> str:
     return value
 
 
-def _haproxy_name(value: str) -> str:
+def _proxy_name(value: str) -> str:
     value = _single_line(value, "name", 100)
     if not NAME_RE.fullmatch(value):
         raise ValueError("name may contain only letters, numbers, '.', '_' and '-'")
@@ -73,7 +73,7 @@ def _own_directives(value: str) -> str:
         raise ValueError("directives are too long")
     if any(ord(char) < 32 and char not in "\t\r\n" for char in value):
         raise ValueError("directives contain control characters")
-    if re.search(r"(?m)^\s*import\b|# hpm:", value):
+    if re.search(r"(?m)^\s*import\b|# rpm:", value):
         raise ValueError("'import' and markers of the manager are not allowed")
     return value
 
@@ -123,7 +123,7 @@ class ServerCreate(StrictModel):
     ssl: bool = False
     enabled: bool = True
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
 
     @field_validator("address")
     @classmethod
@@ -231,7 +231,7 @@ class BackendCreate(ProtectionFields):
     extra_caddy: str = ""
     servers: list[ServerCreate] = Field(default_factory=list, max_length=500)
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
     _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
@@ -377,7 +377,7 @@ class FrontendCreate(StrictModel):
     extra_caddy: str = ""
     routing_rules: list[RoutingRuleCreate] = Field(default_factory=list, max_length=1000)
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
     _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
@@ -491,7 +491,7 @@ class FrontendImport(StrictModel):
     extra_nginx: str = ""
     extra_caddy: str = ""
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
     _validate_extra = field_validator("extra_config")(_extra_config)
     _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
@@ -510,7 +510,7 @@ def _passthrough_target(value: str, field_name: str = "target_address") -> str:
         raise ValueError(f"{field_name} must not contain whitespace")
     normalized = value.lower().strip("[]")
     if normalized == "localhost":
-        raise ValueError(f"{field_name} must not point back to HAProxy localhost")
+        raise ValueError(f"{field_name} must not point back to this server (localhost)")
     try:
         address = ipaddress.ip_address(normalized)
     except ValueError:
@@ -518,7 +518,7 @@ def _passthrough_target(value: str, field_name: str = "target_address") -> str:
             raise ValueError(f"{field_name} is not a valid IP address or hostname")
     else:
         if address.is_loopback or address.is_unspecified:
-            raise ValueError(f"{field_name} must not point back to HAProxy localhost")
+            raise ValueError(f"{field_name} must not point back to this server (localhost)")
     return value
 
 
@@ -534,7 +534,7 @@ class PassthroughRouteCreate(StrictModel):
     acme_port: int = Field(default=80, ge=1, le=65535)
     enabled: bool = True
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
     _validate_target = field_validator("target_address")(_passthrough_target)
 
     @field_validator("acme_address")
@@ -714,7 +714,7 @@ class DNSProviderCreate(StrictModel):
     zones: list[str] = Field(min_length=1, max_length=20)
     api_token: str = Field(min_length=20, max_length=512)
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
 
     @field_validator("zones")
     @classmethod
@@ -915,7 +915,7 @@ class RouteCreate(RoutingRuleCreate):
 
 
 class ServicePublish(ProtectionFields):
-    """Everything needed to put an application behind HAProxy in one step."""
+    """Everything needed to publish an application in one step."""
 
     hostname: str
     path: str = "/"
@@ -953,7 +953,7 @@ class PortPublish(StrictModel):
     udp_timeout: int = Field(default=60, ge=1, le=86_400)
     allow_networks: str = Field(default="", max_length=1200)
 
-    _validate_name = field_validator("name")(_haproxy_name)
+    _validate_name = field_validator("name")(_proxy_name)
 
 
 class ComputerPublish(StrictModel):
@@ -1006,7 +1006,7 @@ class ServerStateRequest(StrictModel):
     server: str
     state: Literal["ready", "drain", "maint"]
 
-    _validate_names = field_validator("backend", "server")(_haproxy_name)
+    _validate_names = field_validator("backend", "server")(_proxy_name)
 
 
 def _host_or_empty(value: str) -> str:

@@ -6,7 +6,7 @@ const usage = item => store.frontends.filter(frontend => frontend.ssl_cert_id ==
 const STAGES = { queued: 'Waiting in line', running: 'Working', completed: 'Done', failed: 'Failed' };
 
 function IssueDialog({ providers, onClose }) {
-  const [form, setForm] = useState({ kind: 'letsencrypt', names: '', email: localStorage.getItem('hpm.email') || '', challenge: 'http-01', provider: providers[0]?.id, wait: 30, cert: '', key: '' });
+  const [form, setForm] = useState({ kind: 'letsencrypt', names: '', email: localStorage.getItem('rpm.email') || '', challenge: 'http-01', provider: providers[0]?.id, wait: 30, cert: '', key: '' });
   const [job, setJob] = useState(null);
   const change = patch => setForm(value => ({ ...value, ...patch }));
   const busy = job && !['completed', 'failed'].includes(job.status);
@@ -20,7 +20,7 @@ function IssueDialog({ providers, onClose }) {
     const encrypt = form.kind === 'letsencrypt';
     const dns = encrypt && form.challenge === 'dns-01';
     const body = { domain: domain.replace(/^\*\./, ''), san_domains: [...(domain.startsWith('*.') ? [domain] : []), ...rest].join(','), cert_type: form.kind, email: encrypt ? form.email : '', challenge_type: dns ? 'dns-01' : 'http-01', dns_provider_id: dns ? Number(form.provider) : null, propagation_seconds: form.wait };
-    if (encrypt) localStorage.setItem('hpm.email', form.email);
+    if (encrypt) localStorage.setItem('rpm.email', form.email);
     try {
       let state = { ...(await api('/certificates/jobs', 'POST', body)), status: 'queued' };
       setJob(state);

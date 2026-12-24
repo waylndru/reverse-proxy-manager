@@ -10,11 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .. import haproxy, journal
+from .. import journal, storage
 from ..privileged import PrivilegedOperationError, run_helper
 from . import LABELS, NAMES, live, supports_http3, version
 
-CACHE = haproxy.DATA_DIR / "versions.json"
+CACHE = storage.DATA_DIR / "versions.json"
 SOURCES = Path("/etc/apt/sources.list.d")
 FIRST_BRANCH = (3, 2)  # the oldest long-term branch of HAProxy that is offered from its own archive
 MAX_AGE = 86400

@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker, DeclarativeBase
 
 from .migrations import run_migrations
 
-engine = create_engine("sqlite:///data/haproxy_manager.db", connect_args={"check_same_thread": False})
+engine = create_engine("sqlite:///data/reverse_proxy_manager.db", connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(bind=engine)
 
 

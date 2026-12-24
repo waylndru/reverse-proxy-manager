@@ -13,7 +13,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app import accesslog, config_parser, engines, haproxy, models, rdp, schemas, trace
+from app import accesslog, config_parser, engines, models, rdp, schemas, topology, trace
+from app.engines import haproxy
 from app.engines import logs
 from app.routes import services
 from tests.test_datagrams import DatagramFixture
@@ -261,7 +262,7 @@ class EntryTests(DatagramFixture):
         self.publish()
         self.publish("server.example.com", "10.0.0.30", allow_networks="192.168.0.0/16")
         entry = self.db.query(models.Frontend).filter_by(rdp=True).one()
-        ports = [port for port, _name, _backend in haproxy.rdp_ways(entry)]
+        ports = [port for port, _name, _backend in topology.rdp_ways(entry)]
         for engine in ("haproxy", "nginx", "caddy"):
             config = engines.generate(self.db, engine)
             sockets = helper.needed_sockets(engine, config)
@@ -308,7 +309,7 @@ class EntryTests(DatagramFixture):
         self.assertEqual(trace.trace(self.db, "rdp://shop.example.com:80", live=False)["steps"][-1]["code"], "not_rdp")
 
     def test_the_way_inside_is_not_logged_twice(self):
-        for front, back in (("front-rdp", "hpm_rdp_to_3/dispatcher"), ("hpm_rdp_3", "rdp-pc/main")):
+        for front, back in (("front-rdp", "rpm_rdp_to_3/dispatcher"), ("rpm_rdp_3", "rdp-pc/main")):
             self.assertIsNone(accesslog.parse_line(
                 f"192.0.2.9:5000 [23/Dec/2026:10:00:00.000] {front} {back} 1/0/60000 900 -- 1/1/0/0/0 0/0"
             ))

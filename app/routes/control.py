@@ -11,7 +11,6 @@ def get_status():
 
 
 @router.post("/api/server/{action}")
-@router.post("/api/haproxy/{action}", include_in_schema=False)
 def control(action: str):
     """Start, stop, reload or restart the web server that is in use."""
     if action not in {"start", "stop", "reload", "restart"}:

@@ -15,8 +15,8 @@ def server_name(backend: str, address: str) -> str:
     address = address.split(",")[-1].split(" : ")[-1].strip()
     if not address:
         return NO_SERVER
-    if backend.startswith("hpm_"):
-        return "passthrough_target" if backend.startswith("hpm_pt_tls_") else "portal"
+    if backend.startswith("rpm_"):
+        return "passthrough_target" if backend.startswith("rpm_pt_tls_") else "portal"
     tables = applied.tables()
     identifier = next((row["id"] for row in tables.get("backends", []) if row["name"] == backend), None)
     host, _, port = address.rpartition(":")
@@ -58,7 +58,7 @@ def nginx(value: dict) -> dict | None:
         "tls": bool(value["tls"]),
     }
     if value["type"] != "http":
-        if value["be"].startswith("hpm_tls_terminate_"):
+        if value["be"].startswith("rpm_tls_terminate_"):
             return None  # the decrypted half is logged as requests
         backend = "" if ":" in value["be"] else value["be"]
         return _entry(
@@ -139,7 +139,7 @@ class Caddy:
         else:
             for route in tables.get("passthrough_routes", []):
                 if upstream.rpartition(":") == (route["target_address"], ":", str(route["target_port"])):
-                    backend = f"hpm_pt_tls_{route['id']}"
+                    backend = f"rpm_pt_tls_{route['id']}"
                     frontend = next(
                         (row["name"] for row in tables["frontends"] if row["id"] == route["frontend_id"]), ""
                     )

@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Installs an old release, updates it and breaks an update on purpose.
 # Only for a machine that is thrown away afterwards:
-#   sudo HPM_DISPOSABLE=yes bash tests/install.sh [OLD_RELEASE]
+#   sudo RPM_DISPOSABLE=yes bash tests/install.sh [OLD_RELEASE]
 set -Eeuo pipefail
-[[ "${HPM_DISPOSABLE:-}" == yes && ! -e /opt/haproxy-manager ]] || {
+[[ "${RPM_DISPOSABLE:-}" == yes && ! -e /opt/reverse-proxy-manager && ! -e /opt/haproxy-manager ]] || {
     echo "This changes the whole system; run it on a disposable machine" >&2
     exit 1
 }
 OLD="${1:-v2.0.0}"
 SOURCE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-APP=/opt/haproxy-manager
+APP=/opt/reverse-proxy-manager
+# Releases before 4.0 had another name, which an update takes away.
+WAS=haproxy-manager
 PASSWORD="Install-test-1!"
 WORK="$(mktemp -d)"
-trap 'echo "FAILED at line $LINENO" >&2; journalctl -u haproxy-manager -n 40 --no-pager >&2' ERR
+trap 'echo "FAILED at line $LINENO" >&2; journalctl -u reverse-proxy-manager -n 40 --no-pager >&2' ERR
 
 step() { printf '\n##### %s %s\n' "$(date +%T)" "$*"; }
 version() { sed -n 's/^app = FastAPI(.*version="\([^"]*\)".*/\1/p' "$1/app/main.py"; }
@@ -51,50 +53,123 @@ data_kept() {
 }
 
 step "One-line installation of $OLD"
-HPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
+RPM_REF="$OLD" bash -s -- --non-interactive --yes < "$SOURCE/bootstrap.sh"
 healthy https
-[[ "$(version $APP)" == "${OLD#v}" ]]
-at_terminal 'haproxy-managerctl user create --username owner --display-name Owner' \
+[[ "$(version /opt/$WAS)" == "${OLD#v}" ]]
+at_terminal "${WAS}ctl user create --username owner --display-name Owner" \
     'New password: ' "$PASSWORD" 'Confirm password: ' "$PASSWORD"
 sign_in https
 CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
-curl -fsSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
-    -d '{"name":"kept-service","mode":"http","balance":"roundrobin","servers":[{"name":"one","address":"192.0.2.1","port":80}]}' \
-    https://127.0.0.1:8888/api/backends >/dev/null
+call() {
+    curl --fail-with-body -sSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
+        "${@:3}" -X "$1" "https://127.0.0.1:8888/api/$2" -o "$WORK/answer" || { cat "$WORK/answer" >&2; return 1; }
+    cat "$WORK/answer"
+}
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=old.example.com \
+    -addext subjectAltName=DNS:old.example.com -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
+# Releases before 4.0 lost the line break between the two, hence the comment signs.
+python3 -c 'import json, sys; print(json.dumps({"domain": "old.example.com", "cert_pem": open(sys.argv[1]).read() + "#", "key_pem": "#\n" + open(sys.argv[2]).read()}))' \
+    "$WORK/cert.pem" "$WORK/key.pem" > "$WORK/upload"
+call POST certificates/upload -d "@$WORK/upload" > "$WORK/certificate"
+python3 -m http.server 8099 --bind 127.0.0.1 --directory "$WORK/" > /dev/null 2>&1 &
+call POST backends -d '{"name":"kept-service","mode":"http","balance":"roundrobin","rate_limit":600,"servers":[{"name":"one","address":"127.0.0.1","port":8099}]}' > "$WORK/service"
+number() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$1"; }
+call POST frontends -d "{\"name\":\"kept-entry\",\"bind_port\":443,\"mode\":\"http\",\"ssl_enabled\":true,\"ssl_crt_list\":true,\"ssl_certificate_ids\":[$(number "$WORK/certificate")],\"ssl_default_certificate_id\":$(number "$WORK/certificate"),\"default_backend_id\":$(number "$WORK/service")}" > /dev/null
+call POST config/apply -d '{}' > /dev/null
+# The first releases could only reload a server that was running already.
+systemctl restart haproxy
+site_opens() { curl -fsSk --max-time 5 --resolve old.example.com:443:127.0.0.1 https://old.example.com/cert.pem | cmp - "$WORK/cert.pem"; }
+waits_for_apply() {
+    sign_in https
+    curl -fsSk -b "$WORK/jar" https://127.0.0.1:8888/api/changes |
+        python3 -c 'import json, sys; changes = json.load(sys.stdin); print(changes["diff"] or changes["error"] or ""); sys.exit(not changes["dirty"])'
+}
+sleep 1
+site_opens
 data_kept https
-echo 'HPM_HSTS=false' >> /etc/default/haproxy-manager
+echo 'HPM_HSTS=false' >> /etc/default/$WAS
+mkdir -p /etc/letsencrypt/$WAS/cloudflare /etc/letsencrypt/renewal /var/backups/$WAS/by-hand
+echo secret > /etc/letsencrypt/$WAS/cloudflare/one.ini
+printf 'renew_hook = /etc/letsencrypt/renewal-hooks/deploy/%s\ndns_cloudflare_credentials = /etc/letsencrypt/%s/cloudflare/one.ini\n' \
+    $WAS $WAS > /etc/letsencrypt/renewal/old.example.com.conf
 haproxy_started="$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)"
+shared() { { find /var/www/acme -exec stat -c "%n %U %G %a" {} +; find /etc/haproxy /etc/letsencrypt /etc/default/$WAS /etc/sudoers.d /opt/$WAS/app -type f -exec sha256sum {} + -exec stat -c '%n %U %G %a' {} +; } | sort; }
 
-step "Update to this version"
+step "A failed move to the new name leaves the old version as it was"
+shared > "$WORK/before"
+cp -r "$SOURCE" "$WORK/broken"
+sed -i 's/^app = FastAPI(.*/raise RuntimeError("broken on purpose")/' "$WORK/broken/app/main.py"
+sed -i 's/{1\.\.30}/{1..8}/' "$WORK/broken/install.sh"
+if bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1; then false; fi
+tail -n 4 "$WORK/log"
+grep -q "previous version is installed again" "$WORK/log"
+shared | diff "$WORK/before" -
+[[ ! -e $APP && ! -e /etc/default/reverse-proxy-manager ]]
+data_kept https
+site_opens
+rm -r "$WORK/broken"
+
+step "A move that is killed half-way is put back and done again"
+bash "$SOURCE/install.sh" --non-interactive --yes > "$WORK/log" 2>&1 &
+until [[ -e $APP/data/reverse_proxy_manager.db ]]; do sleep 0.05; done
+kill -9 $!
+wait $! || true
+site_opens
+
+step "Update to this version, which moves everything to the new name"
+git -c init.defaultBranch=x init -q /opt/$WAS 2>/dev/null || mkdir /opt/$WAS/.git
+mkdir -p /etc/systemd/system/$WAS.service.d
+echo "$(printf '[Service]\nEnvironment=HPM_COOKIE_SECURE=auto\n')" > /etc/systemd/system/$WAS.service.d/own.conf
+(while sleep 0.2; do site_opens || echo; done) > "$WORK/gaps" 2>&1 &
+watcher=$!
 bash "$SOURCE/install.sh" --non-interactive --yes
+kill $watcher
+[[ ! -s "$WORK/gaps" ]] || { cat "$WORK/gaps"; false; }
 healthy https
 [[ "$(version $APP)" == "$(version "$SOURCE")" ]]
 data_kept https
-grep -qx 'HPM_HSTS=false' /etc/default/haproxy-manager
-[[ "$(systemctl show -p User --value haproxy-manager)" == haproxy-manager ]]
+site_opens
+grep -qx 'RPM_HSTS=false' /etc/default/reverse-proxy-manager
+[[ "$(systemctl show -p User --value reverse-proxy-manager)" == reverse-proxy-manager ]]
 [[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)" == "$haproxy_started" ]]
 [[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
 $APP/venv/bin/pip --version > /dev/null
 systemctl is-active --quiet reverse-proxy-rdp.socket
+[[ "$(cat /etc/letsencrypt/reverse-proxy-manager/cloudflare/one.ini)" == secret && -d /var/backups/reverse-proxy-manager/by-hand ]]
+# Not a file, account or setting is left with the old name.
+leftovers="$(find / -xdev \( -path /proc -o -path /sys -o -path "$SOURCE" -o -path "$WORK" -o -path /var/log -o -path /tmp \) -prune \
+    -o -name "*${WAS}*" -print -o -name '*haproxy_manager*' ! -path '/var/backups/*' -print)"
+[[ -z "$leftovers" ]] || { echo "$leftovers"; false; }
+if grep -rlE "$WAS|(^|[^p])hpm_|HPM_" /etc /run/systemd "$APP/data" --exclude='*-' 2>/dev/null; then false; fi
+if id $WAS 2>/dev/null; then false; fi
+grep -qx 'Environment=RPM_COOKIE_SECURE=auto' /etc/systemd/system/reverse-proxy-manager.service.d/own.conf
+ls -d /var/backups/reverse-proxy-manager/pre-update-*/git
+# Older releases wrote the configuration differently; the last one of version 3 did not.
+[[ "$OLD" != v3.2.2 ]] || ! waits_for_apply
+rm /etc/letsencrypt/renewal/old.example.com.conf
 
 step "The privileged helper works and refuses foreign directives"
-runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check < /etc/haproxy/haproxy.cfg
+runuser -u reverse-proxy-manager -- sudo -n /usr/local/sbin/reverse-proxy-manager-privileged check < /etc/haproxy/haproxy.cfg
 if printf 'global\n lua-load /tmp/x.lua\n' |
-   runuser -u haproxy-manager -- sudo -n /usr/local/sbin/haproxy-manager-privileged check; then
+   runuser -u reverse-proxy-manager -- sudo -n /usr/local/sbin/reverse-proxy-manager-privileged check; then
     false
 fi
 
 step "The documented way back to the older version, and forward again"
-BACKUP="$(ls -d /var/backups/haproxy-manager/pre-update-* | head -n 1)"
+cp -r "$SOURCE" "$WORK/newer"
+sed -i 's/^\(app = FastAPI(.*version=\)"[^"]*"/\1"99.0.0"/' "$WORK/newer/app/main.py"
+bash "$WORK/newer/install.sh" --non-interactive --yes > /dev/null
+[[ "$(version $APP)" == 99.0.0 ]]
+BACKUP="$(ls -td /var/backups/reverse-proxy-manager/pre-update-* | head -n 1)"
 mkdir "$WORK/previous"
 tar -xzf "$BACKUP/project.tar.gz" -C "$WORK/previous" --exclude=./data
 bash "$WORK/previous/install.sh" --non-interactive --yes > /dev/null
-systemctl stop haproxy-manager
-install -o haproxy-manager -g haproxy-manager -m 0600 \
-    "$BACKUP/haproxy_manager.db" $APP/data/haproxy_manager.db
-systemctl start haproxy-manager
+systemctl stop reverse-proxy-manager
+install -o reverse-proxy-manager -g reverse-proxy-manager -m 0600 \
+    "$BACKUP/reverse_proxy_manager.db" $APP/data/reverse_proxy_manager.db
+systemctl start reverse-proxy-manager
 for _ in {1..20}; do ! healthy https 2>/dev/null || break; sleep 1; done
-[[ "$(version $APP)" == "${OLD#v}" ]]
+[[ "$(version $APP)" == "$(version "$SOURCE")" ]]
 data_kept https
 bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
 data_kept https
@@ -113,11 +188,11 @@ data_kept https
 [[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
 
 step "An update that cannot get its packages changes nothing"
-echo 'no-such-package-hpm==1.0' >> "$WORK/broken/requirements.lock"
-running="$(systemctl show -p MainPID --value haproxy-manager)"
+echo 'no-such-package-rpm==1.0' >> "$WORK/broken/requirements.lock"
+running="$(systemctl show -p MainPID --value reverse-proxy-manager)"
 if bash "$WORK/broken/install.sh" --non-interactive --yes > "$WORK/log" 2>&1; then false; fi
 tail -n 2 "$WORK/log"
-[[ "$(systemctl show -p MainPID --value haproxy-manager)" == "$running" ]]
+[[ "$(systemctl show -p MainPID --value reverse-proxy-manager)" == "$running" ]]
 healthy https
 
 step "Switch to plain HTTP, then keep it"
@@ -128,13 +203,13 @@ healthy http
 data_kept http
 
 step "A listen address of its own is not mistaken for a failure"
-echo 'HPM_HOST=127.0.0.2' >> /etc/default/haproxy-manager
+echo 'RPM_HOST=127.0.0.2' >> /etc/default/reverse-proxy-manager
 bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
 curl -fsS http://127.0.0.2:8888/healthz
 
 step "A new installation of this version, answering its questions"
-systemctl disable -q --now haproxy-manager
-rm -rf "$APP" /etc/default/haproxy-manager
+systemctl disable -q --now reverse-proxy-manager
+rm -rf "$APP" /etc/default/reverse-proxy-manager
 at_terminal "bash $SOURCE/install.sh" 'port [8888]: ' '' 'Continue? [Y/n] ' '' \
     'Username [admin]: ' owner 'Display name [Administrator]: ' '' \
     'New password: ' "$PASSWORD" 'Confirm password: ' "$PASSWORD"
@@ -143,14 +218,14 @@ sign_in https
 
 step "Hand the sites to nginx, to Caddy and back, update every server in use"
 timeout 900 python3 -u "$SOURCE/tests/servers.py" owner "$PASSWORD"
-haproxy-managerctl server status
+reverse-proxy-managerctl server status
 
 step "The three servers answer the same way"
-systemctl stop haproxy-manager haproxy
+systemctl stop reverse-proxy-manager haproxy
 # A network and data of its own; nothing of the machine is touched.
 timeout 200 unshare --net --mount bash -c "
     mount -t tmpfs tmpfs $APP/data
-    HPM_DISPOSABLE=yes HPM_DISABLE_COLLECTORS=1 $APP/venv/bin/python -B $SOURCE/tests/engines.py"
-systemctl start haproxy haproxy-manager
+    RPM_DISPOSABLE=yes RPM_DISABLE_COLLECTORS=1 $APP/venv/bin/python -B $SOURCE/tests/engines.py"
+systemctl start haproxy reverse-proxy-manager
 
 printf '\n\nInstallation and updates work.\n'

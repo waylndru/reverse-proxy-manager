@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
-from app import auth, bot, discovery, guard, haproxy, models, notify, offsite, passes, portal, protection, qr, totp, watch
+from app import auth, bot, discovery, engines, guard, models, notify, offsite, passes, portal, protection, qr, storage, totp, watch
 
 
 class DatabaseFixture(unittest.TestCase):
@@ -200,13 +200,13 @@ class CopyTests(unittest.TestCase):
             data = Path(directory) / "data"
             (data / "certs").mkdir(parents=True)
             (data / "certs" / "a.pem").write_text("secret key")
-            connection = sqlite3.connect(data / "haproxy_manager.db")
+            connection = sqlite3.connect(data / "reverse_proxy_manager.db")
             for table in ("user_sessions", "portal_sessions", "backends"):
                 connection.execute(f"CREATE TABLE {table} (id INTEGER)")
                 connection.execute(f"INSERT INTO {table} VALUES (1)")
             connection.commit()
             connection.close()
-            with patch.object(haproxy, "DATA_DIR", data), patch.object(haproxy, "HAPROXY_CONFIG", str(data / "none")):
+            with patch.object(storage, "DATA_DIR", data), patch.object(engines.haproxy, "CONFIG", str(data / "none")):
                 copy = offsite.create("a long passphrase")
                 self.assertNotIn(b"secret key", copy)
                 files = offsite.unpack(copy, "a long passphrase")
@@ -217,7 +217,7 @@ class CopyTests(unittest.TestCase):
                 (data / "certs" / "a.pem").unlink()
                 offsite.restore_files(files)
                 self.assertEqual((data / "certs" / "a.pem").read_text(), "secret key")
-                connection = sqlite3.connect(data / "haproxy_manager.db")
+                connection = sqlite3.connect(data / "reverse_proxy_manager.db")
                 counts = [connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("user_sessions", "backends")]
                 connection.close()
                 self.assertEqual(counts, [0, 1])

@@ -1,4 +1,4 @@
-"""Requests to published sites through the local HAProxy."""
+"""Requests to published sites through the local web server."""
 
 import functools
 import http.client
@@ -15,7 +15,7 @@ from . import models, rdp
 
 TIMEOUT = 3.0
 # Random, so a visitor cannot pass for one of our own checks in the log.
-USER_AGENT = f"haproxy-manager-check/{secrets.token_hex(8)}"
+USER_AGENT = f"reverse-proxy-manager-check/{secrets.token_hex(8)}"
 
 
 @functools.lru_cache(maxsize=1)
@@ -144,11 +144,11 @@ def targets(db: Session) -> list[dict]:
             frontend_id=frontend.id, enabled=True
         ):
             names.extend(
-                (name, f"hpm_pt_tls_{route.id}", None)
+                (name, f"rpm_pt_tls_{route.id}", None)
                 for name in route.domains if not name.startswith("*.")
             )
         if frontend.ssl_enabled:
-            names.extend((name, "hpm_portal", None) for name in own)
+            names.extend((name, "rpm_portal", None) for name in own)
         for name, backend, backend_id in names:
             found.setdefault((name.lower(), frontend.bind_port), {
                 "host": name.lower(), "port": frontend.bind_port,

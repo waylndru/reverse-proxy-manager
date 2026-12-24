@@ -394,7 +394,7 @@ class ServerTests(unittest.TestCase):
             self.assertFalse(options["proxy_headers"])
 
     def test_plain_http_has_to_be_requested(self):
-        with patch.dict("os.environ", {"HPM_TLS": "false", "PORT": "9000"}, clear=True):
+        with patch.dict("os.environ", {"RPM_TLS": "false", "PORT": "9000"}, clear=True):
             options = server.server_options()
         self.assertNotIn("ssl_certfile", options)
         self.assertEqual(options["port"], 9000)

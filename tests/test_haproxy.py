@@ -9,7 +9,8 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import protection, haproxy, models
+from app import models, protection, storage
+from app.engines import haproxy
 
 
 class HAProxyConfigTests(unittest.TestCase):
@@ -225,14 +226,14 @@ class HAProxyConfigTests(unittest.TestCase):
 
         config = haproxy.generate_config(self.db)
         outer = config.split("frontend https", 1)[1].split("\n\n", 1)[0]
-        inner = config.split(f"frontend hpm_terminated_{https.id}", 1)[1].split("\n\n", 1)[0]
+        inner = config.split(f"frontend rpm_terminated_{https.id}", 1)[1].split("\n\n", 1)[0]
         http_section = config.split("frontend http", 1)[1].split("\n\n", 1)[0]
 
         self.assertIn("bind *:443", outer)
         self.assertNotIn("bind *:443 ssl", outer)
         self.assertIn("mode tcp", outer)
         self.assertIn("req.ssl_sni -i mail.example.com", outer)
-        self.assertIn(f"default_backend hpm_tls_terminate_{https.id}", outer)
+        self.assertIn(f"default_backend rpm_tls_terminate_{https.id}", outer)
         self.assertIn(
             f"bind 127.0.0.1:{18000 + https.id} accept-proxy ssl crt {test_certificate}",
             inner,
@@ -243,11 +244,11 @@ class HAProxyConfigTests(unittest.TestCase):
             f"{protection.MISDIRECTED}-i mail.example.com autodiscover.example.com }}", inner
         )
         self.assertNotIn("status 421", outer + http_section)
-        self.assertIn(f"backend hpm_pt_tls_{route.id}", config)
+        self.assertIn(f"backend rpm_pt_tls_{route.id}", config)
         self.assertIn("server passthrough_target 10.0.0.25:443 check", config)
-        self.assertIn(f"backend hpm_pt_acme_{route.id}", config)
+        self.assertIn(f"backend rpm_pt_acme_{route.id}", config)
         self.assertLess(
-            http_section.index(f"use_backend hpm_pt_acme_{route.id}"),
+            http_section.index(f"use_backend rpm_pt_acme_{route.id}"),
             http_section.index("use_backend acme_challenge"),
         )
         if shutil.which("haproxy") and os.environ.get("HAPROXY_TEST_CERT"):
@@ -351,7 +352,7 @@ class HAProxyConfigTests(unittest.TestCase):
             self.db.commit()
 
             crt_list_dir = temp_path / "crt-lists"
-            with patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir):
+            with patch.object(storage, "CRT_LIST_DIR", crt_list_dir):
                 config = haproxy.generate_config(self.db)
 
             crt_lists = list(
@@ -417,11 +418,11 @@ class HAProxyConfigTests(unittest.TestCase):
             self.db.commit()
 
             crt_list_dir = temp_path / "crt-lists"
-            with patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir):
+            with patch.object(storage, "CRT_LIST_DIR", crt_list_dir):
                 config = haproxy.generate_config(self.db)
 
             outer = config.split("frontend mixed-set", 1)[1].split("\n\n", 1)[0]
-            inner_name = f"frontend hpm_terminated_{frontend.id}"
+            inner_name = f"frontend rpm_terminated_{frontend.id}"
             inner = config.split(inner_name, 1)[1].split("\n\n", 1)[0]
             self.assertNotIn(" ssl ", outer)
             crt_lists = list(
@@ -494,7 +495,7 @@ class HAProxyConfigTests(unittest.TestCase):
             self.db.commit()
 
             crt_list_dir = temp_path / "crt-lists"
-            with patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir):
+            with patch.object(storage, "CRT_LIST_DIR", crt_list_dir):
                 config = haproxy.generate_config(self.db)
 
             crt_lists = list(crt_list_dir.glob(f"set-{certificate_set.id}-*.txt"))
@@ -507,7 +508,7 @@ class HAProxyConfigTests(unittest.TestCase):
 
             certificate_set.default_certificate_id = second.id
             self.db.commit()
-            with patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir):
+            with patch.object(storage, "CRT_LIST_DIR", crt_list_dir):
                 changed_config = haproxy.generate_config(self.db)
             changed_lists = list(
                 crt_list_dir.glob(f"set-{certificate_set.id}-*.txt")
@@ -519,7 +520,7 @@ class HAProxyConfigTests(unittest.TestCase):
         completed = SimpleNamespace(returncode=0, stdout="valid", stderr="")
         with tempfile.TemporaryDirectory() as temp_dir:
             with (
-                patch.object(haproxy, "TMP_DIR", Path(temp_dir)),
+                patch.object(storage, "TMP_DIR", Path(temp_dir)),
                 patch.object(haproxy.subprocess, "run", return_value=completed) as run_mock,
             ):
                 valid, _ = haproxy.validate_config("global\n")

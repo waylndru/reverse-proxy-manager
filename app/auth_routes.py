@@ -17,7 +17,7 @@ def _request_meta(request: Request) -> tuple[str, str]:
 
 
 def _secure_cookie(request: Request) -> bool:
-    configured = os.environ.get("HPM_COOKIE_SECURE", "auto").strip().lower()
+    configured = os.environ.get("RPM_COOKIE_SECURE", "auto").strip().lower()
     if configured in {"1", "true", "yes"}:
         return True
     if configured in {"0", "false", "no"}:

@@ -1,39 +1,40 @@
 # Command-line reference
 
-`haproxy-managerctl` is the root-console administration tool for owner
-accounts, sessions and the authentication security-event log.
+`reverse-proxy-managerctl` is the root-console administration tool for owner
+accounts, sessions, encrypted copies, the web server and the authentication
+security-event log.
 
 The installer places it at:
 
 ```text
-/usr/local/sbin/haproxy-managerctl
+/usr/local/sbin/reverse-proxy-managerctl
 ```
 
 Run it through `sudo`:
 
 ```bash
-sudo haproxy-managerctl --help
-sudo haproxy-managerctl user --help
-sudo haproxy-managerctl user reset-password --help
-sudo haproxy-managerctl sessions --help
-sudo haproxy-managerctl audit --help
-sudo haproxy-managerctl audit list --help
+sudo reverse-proxy-managerctl --help
+sudo reverse-proxy-managerctl user --help
+sudo reverse-proxy-managerctl user reset-password --help
+sudo reverse-proxy-managerctl sessions --help
+sudo reverse-proxy-managerctl audit --help
+sudo reverse-proxy-managerctl audit list --help
 ```
 
-The wrapper changes to `/opt/haproxy-manager` and runs the Python CLI as the
-unprivileged `haproxy-manager` service account. Passwords are prompted on the
-terminal and cannot be supplied as arguments.
+The wrapper changes to `/opt/reverse-proxy-manager` and runs the Python CLI as
+the unprivileged `reverse-proxy-manager` service account. Passwords are prompted
+on the terminal and cannot be supplied as arguments.
 
-The installer and updater place this document, the authentication guide and
-the logging guide in `/opt/haproxy-manager/docs/`.
+The installer and updater place this document and the other guides in
+`/opt/reverse-proxy-manager/docs/`.
 
 ## User commands
 
 ### `user create`
 
 ```bash
-sudo haproxy-managerctl user create
-sudo haproxy-managerctl user create \
+sudo reverse-proxy-managerctl user create
+sudo reverse-proxy-managerctl user create \
   --username admin \
   --display-name "Administrator"
 ```
@@ -44,7 +45,7 @@ while an owner already exists.
 ### `user list`
 
 ```bash
-sudo haproxy-managerctl user list
+sudo reverse-proxy-managerctl user list
 ```
 
 Lists username, role and active/disabled state. Client addresses that are
@@ -53,9 +54,9 @@ currently blocked from signing in are listed below with their UTC expiration.
 ### `user reset-password`
 
 ```bash
-sudo haproxy-managerctl user reset-password USERNAME
-sudo haproxy-managerctl user reset-password USERNAME --revoke-sessions
-sudo haproxy-managerctl user reset-password USERNAME --keep-sessions
+sudo reverse-proxy-managerctl user reset-password USERNAME
+sudo reverse-proxy-managerctl user reset-password USERNAME --revoke-sessions
+sudo reverse-proxy-managerctl user reset-password USERNAME --keep-sessions
 ```
 
 Prompts twice for the new password, validates the password policy, clears the
@@ -72,16 +73,17 @@ Pressing Enter revokes all sessions.
 ### `user unlock`
 
 ```bash
-sudo haproxy-managerctl user unlock USERNAME
+sudo reverse-proxy-managerctl user unlock USERNAME
 ```
 
 Clears the login blocks and failed-attempt counters of all client addresses
-(they are not tied to an account) without changing the password or revoking sessions.
+(they are not tied to an account) without changing the password or revoking
+sessions.
 
 ### `user exists`
 
 ```bash
-sudo haproxy-managerctl user exists
+sudo reverse-proxy-managerctl user exists
 ```
 
 Installer-oriented probe. It prints nothing and exits with status `0` if any
@@ -90,7 +92,7 @@ account exists, or status `1` otherwise.
 Example:
 
 ```bash
-if sudo haproxy-managerctl user exists; then
+if sudo reverse-proxy-managerctl user exists; then
   echo "Owner configured"
 fi
 ```
@@ -98,7 +100,7 @@ fi
 ### `user disable-second-factor`
 
 ```bash
-sudo haproxy-managerctl user disable-second-factor USERNAME
+sudo reverse-proxy-managerctl user disable-second-factor USERNAME
 ```
 
 Signs in without one-time codes again, for example after losing the phone. The
@@ -109,20 +111,21 @@ password stays the same.
 ### `copy restore`
 
 ```bash
-sudo haproxy-managerctl copy restore FILE
+sudo reverse-proxy-managerctl copy restore FILE
 ```
 
 Asks for the passphrase, stops the manager, replaces its data with the copy and
-starts it again. The web server keeps running with its current configuration until you
-sign in and apply the restored one. A wrong passphrase or a damaged file changes
-nothing. See [copies on another machine](STORAGE.md#copies-on-another-machine).
+starts it again. The web server keeps running with its current configuration
+until you sign in and apply the restored one. A wrong passphrase or a damaged
+file changes nothing. See
+[copies on another machine](STORAGE.md#copies-on-another-machine).
 
 ## Server commands
 
 ### `server status`
 
 ```bash
-sudo haproxy-managerctl server status
+sudo reverse-proxy-managerctl server status
 ```
 
 Shows the versions of HAProxy, nginx and Caddy and marks the one in use.
@@ -130,7 +133,7 @@ Shows the versions of HAProxy, nginx and Caddy and marks the one in use.
 ### `server use`
 
 ```bash
-sudo haproxy-managerctl server use haproxy|nginx|caddy [--take-over]
+sudo reverse-proxy-managerctl server use haproxy|nginx|caddy [--take-over]
 ```
 
 Installs the server when it is missing and hands the saved configuration over to
@@ -145,7 +148,7 @@ run by the manager and holds the ports. See
 ### `sessions list`
 
 ```bash
-sudo haproxy-managerctl sessions list USERNAME
+sudo reverse-proxy-managerctl sessions list USERNAME
 ```
 
 Lists non-revoked server-side sessions, newest activity first. Each line
@@ -155,7 +158,7 @@ User-Agent.
 ### `sessions revoke`
 
 ```bash
-sudo haproxy-managerctl sessions revoke USERNAME
+sudo reverse-proxy-managerctl sessions revoke USERNAME
 ```
 
 Revokes every active session for the account and reports the number revoked.
@@ -167,7 +170,7 @@ administrator.
 ### `audit list`
 
 ```bash
-sudo haproxy-managerctl audit list
+sudo reverse-proxy-managerctl audit list
 ```
 
 Returns the newest authentication security events first. The default limit is
@@ -176,9 +179,9 @@ Returns the newest authentication security events first. The default limit is
 Filters can be combined:
 
 ```bash
-sudo haproxy-managerctl audit list --username admin
-sudo haproxy-managerctl audit list --event login_failed
-sudo haproxy-managerctl audit list \
+sudo reverse-proxy-managerctl audit list --username admin
+sudo reverse-proxy-managerctl audit list --event login_failed
+sudo reverse-proxy-managerctl audit list \
   --username admin \
   --event login_failed \
   --limit 200
@@ -197,12 +200,12 @@ Available options:
 JSON Lines are convenient for scripts:
 
 ```bash
-sudo haproxy-managerctl audit list --json --limit 100
-sudo haproxy-managerctl audit list --json --event login_failed | jq .
+sudo reverse-proxy-managerctl audit list --json --limit 100
+sudo reverse-proxy-managerctl audit list --json --event login_failed | jq .
 ```
 
-The audit command is read-only. It does not alter accounts, sessions, HAProxy
-desired state or the live HAProxy configuration.
+The audit command is read-only. It does not alter accounts, sessions, the
+desired state or the live configuration.
 
 ## Exit status
 

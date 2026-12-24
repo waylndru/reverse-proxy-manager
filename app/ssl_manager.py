@@ -123,6 +123,8 @@ def generate_self_signed(domain: str, san_domains: str = "") -> dict:
 
 
 def save_uploaded_cert(domain: str, cert_pem: str, key_pem: str) -> dict:
+    # Both go into one file, where the key has to start on a line of its own.
+    cert_pem, key_pem = cert_pem.rstrip() + "\n", key_pem.rstrip() + "\n"
     cert_dir = _safe_cert_dir(domain)
     TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 

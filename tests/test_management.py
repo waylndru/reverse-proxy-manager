@@ -15,7 +15,8 @@ from app.routes import certificates as certificates_routes
 from app.routes import frontends as frontends_routes
 from app.routes import imports as imports_routes
 from app.routes import passthrough as passthrough_routes
-from app import haproxy, models, schemas, ssl_manager
+from app import models, schemas, ssl_manager, storage
+from app.engines import haproxy
 
 
 class ManagementOperationTests(unittest.TestCase):
@@ -569,7 +570,7 @@ class ManagementOperationTests(unittest.TestCase):
             "defaults\n"
             "    timeout connect 5s\n"
             "frontend https-in\n"
-            "    bind *:8443 ssl crt-list /tmp/hpm-crt-lists/set-1.txt strict-sni\n"
+            "    bind *:8443 ssl crt-list /tmp/rpm-crt-lists/set-1.txt strict-sni\n"
             "    mode http\n"
             "    default_backend app\n"
             "frontend plain-in\n"
@@ -634,7 +635,7 @@ class ManagementOperationTests(unittest.TestCase):
         self.assertEqual(frontend.ssl_default_certificate_id, first.id)
 
         crt_list_dir = Path(self.temp_dir.name) / "crt-lists"
-        with patch.object(haproxy, "CRT_LIST_DIR", crt_list_dir):
+        with patch.object(storage, "CRT_LIST_DIR", crt_list_dir):
             config = haproxy.generate_config(self.db)
         self.assertIn("mode tcp", config)
         self.assertIn("ssl crt-list", config)

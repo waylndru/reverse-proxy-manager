@@ -251,7 +251,7 @@ def set_frontend_enabled(
     data: schemas.FrontendEnabledUpdate,
     db: Session = Depends(get_db),
 ):
-    """Save the desired frontend state without applying the HAProxy config."""
+    """Save the desired frontend state without applying it."""
     with FRONTEND_WRITE_LOCK:
         frontend = db.get(models.Frontend, frontend_id)
         if not frontend:
