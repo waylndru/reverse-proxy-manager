@@ -566,6 +566,8 @@ def raw(lines: list[str], sni: str = "sso.example.com", source: str = "127.0.0.1
     for part in re.findall(rb'\{"server".*?"padding"', data):
         value = json.loads(part.rpartition(b",")[0] + b"}")
         names = {key: item for key, item in value["headers"].items() if key.replace("_", "-") in {"remote-user", "x-real-ip"} and item != "127.0.0.1"}
+        if passes.COOKIE in value["headers"].get("cookie", ""):
+            names["cookie"] = passes.COOKIE  # whoever has it could sign in as the visitor
         reached.append(f"{value['server']} {value['path']} {names or ''}".strip())
     return " + ".join(reached) or "kept out"
 
@@ -594,6 +596,16 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
         "manager's own headers": [
             "GET /x HTTP/1.1", host, "X-Rpm-Uri: /public/", "X-Rpm-Host: plain.example.com", "X-Rpm-Service: 1", "X-Rpm-User: anna", "X-Rpm-Method: GET", end,
         ],
+        **{
+            f"passes to another service {number}": ["GET /x HTTP/1.1", f"Host: {name}.example.com", *(f"Cookie: {line}" for line in lines), end]
+            for number, (name, lines) in enumerate((name, lines) for name in ("app", "plain") for lines in (
+                (f"{pass_cookie}; {other_cookie}",), (f"{other_cookie}; a=1; {pass_cookie}; b=2",), (pass_cookie, other_cookie),
+                (f"{pass_cookie}; {pass_cookie}; {pass_cookie}",), (f'a="x; {pass_cookie}"',), (f"a=1;{pass_cookie};{other_cookie}",),
+            ))
+        },
+        **{f"rule {path}": [f"GET {path} HTTP/1.1", "Host: app.example.com", end] for path in (
+            "/%61pi/x", "//api/x", "/x/../api/x", "/x/%2e%2e/API/x", "/./api/x", "/api%2fx", "/%2561pi/../api/x", "/%41PI/x", "/%zz/../api/x",
+        )},
         "two passes": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}; {pass_cookie}", end],
         "two passes turned": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}; {other_cookie}", end],
         "two cookie lines": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}", f"Cookie: {pass_cookie}", end],
@@ -617,6 +629,7 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
     result["attack: smuggled by encoding"] = raw(
         ["POST /public/ok HTTP/1.1", host, "Content-Length: 4", "Transfer-Encoding: xchunked", "Transfer-Encoding : chunked"], more="0\r\n\r\n" + hidden)
     result["attack: name of an open service, encrypted for another"] = raw(["GET /x HTTP/1.1", host, end], sni="plain.example.com")
+    ordinary = raw(["GET /x HTTP/1.1", "Host: app.example.com", end]).split(":")[0].rpartition(".")[0]
     # Servers read odd requests differently; what counts is that nobody gets where they must not be.
     closed = {
         raw([f"GET {path} HTTP/1.1", f"Host: {name}.example.com", *more, end], source=OUTSIDE).split(":")[0]
@@ -631,7 +644,8 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
             server, _, rest = one.partition(" ")
             path, _, names = rest.partition(" ")
             signed_in = pass_cookie in "".join(tries.get(name.removeprefix("attack: "), []))
-            if re.search(r"root|6\.6\.6\.6", names) or server.split(":")[0] in closed and path not in open_paths and not signed_in:
+            misled = name.startswith("attack: rule ") and server.startswith(f"{ordinary}.")
+            if misled or re.search(rf"root|6\.6\.6\.6|{passes.COOKIE}", names) or server.split(":")[0] in closed and path not in open_paths and not signed_in:
                 through[name] = reached
     return {"closed services": len(closed), "attacks": len(result), "attacks that got through": through}
 
@@ -832,6 +846,15 @@ def main() -> None:
         process, _text = start(engine, db)
         started = time.monotonic()
         results[engine] = battery(engine, db, not folder, *cookies)
+        if not folder:
+            for name, size in (("x", 1), ("long", 7000)):
+                raw([f"GET /log-{name}?{'q' * size} HTTP/1.1", "Host: app.example.com", "User-Agent: " + "\x80" * size, "Connection: close"])
+            until = time.monotonic() + 10
+            while (missing := {"/log-x", "/log-long"} - {item.get("path") for item in receiver.entries}) and time.monotonic() < until:
+                time.sleep(0.1)
+            if missing:
+                failed = True
+                print(f"\n{engine}: requests that nobody would see in the log: {missing}")
         logged = len(receiver.entries)
         process.terminate()
         process.wait(20)

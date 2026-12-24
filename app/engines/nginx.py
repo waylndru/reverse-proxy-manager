@@ -707,13 +707,13 @@ def generate(plan: Plan) -> str:
     http_services = [service for service in plan.services.values() if service.backend.mode == "http"]
     http = [
         "default_type application/octet-stream;",
-        # Without sites its variables would be unknown.
-        *([*LOG_FORMAT, ACCESS_LOG] if sites else []),
         "server_tokens off;", "merge_slashes off;", "underscores_in_headers on;", "root /var/empty;",
         "client_max_body_size 0;", f"client_header_timeout {client};", f"client_body_timeout {client};",
         f"send_timeout {client};", f"keepalive_timeout {client};", "large_client_header_buffers 8 32k;",
         "server_names_hash_max_size 4096;", "server_names_hash_bucket_size 256;",
         "map_hash_max_size 4096;", "map_hash_bucket_size 256;", "variables_hash_max_size 4096;",
+        # After the sizes for maps. Without sites its variables would be unknown.
+        *([*LOG_FORMAT, ACCESS_LOG] if sites else []),
         "proxy_headers_hash_max_size 1024;", "proxy_headers_hash_bucket_size 128;",
         "proxy_http_version 1.1;", "proxy_buffering off;", "proxy_request_buffering off;", "proxy_buffer_size 32k;",
         "proxy_buffers 8 32k;",

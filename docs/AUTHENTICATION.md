@@ -60,6 +60,10 @@ After a successful login, the server sets:
 - `rpm_csrf` — a `SameSite=Strict` CSRF cookie whose value must also be sent in
   the `X-CSRF-Token` header for writes.
 
+Browsers send cookies to every port of a host name. Give the manager a name of
+its own, on which no published application runs, so that no application receives
+`rpm_session`.
+
 Only hashes of the opaque session and CSRF tokens are stored in SQLite.
 Sessions have:
 
