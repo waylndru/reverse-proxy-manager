@@ -61,8 +61,9 @@ at_terminal "${WAS}ctl user create --username owner --display-name Owner" \
 sign_in https
 CSRF="$(awk '$6 == "hpm_csrf" {print $7}' "$WORK/jar")"
 call() {
-    curl -fsSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
-        "${@:3}" -X "$1" "https://127.0.0.1:8888/api/$2"
+    curl --fail-with-body -sSk -b "$WORK/jar" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
+        "${@:3}" -X "$1" "https://127.0.0.1:8888/api/$2" -o "$WORK/answer" || { cat "$WORK/answer" >&2; return 1; }
+    cat "$WORK/answer"
 }
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=old.example.com \
     -addext subjectAltName=DNS:old.example.com -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
@@ -74,7 +75,9 @@ python3 -m http.server 8099 --bind 127.0.0.1 --directory "$WORK/" > /dev/null 2>
 call POST backends -d '{"name":"kept-service","mode":"http","balance":"roundrobin","rate_limit":600,"servers":[{"name":"one","address":"127.0.0.1","port":8099}]}' > "$WORK/service"
 number() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$1"; }
 call POST frontends -d "{\"name\":\"kept-entry\",\"bind_port\":443,\"mode\":\"http\",\"ssl_enabled\":true,\"ssl_crt_list\":true,\"ssl_certificate_ids\":[$(number "$WORK/certificate")],\"ssl_default_certificate_id\":$(number "$WORK/certificate"),\"default_backend_id\":$(number "$WORK/service")}" > /dev/null
-call POST config/apply-and-reload -d '{}' > /dev/null
+call POST config/apply -d '{}' > /dev/null
+# The first releases could only reload a server that was running already.
+systemctl restart haproxy
 site_opens() { curl -fsSk --max-time 5 --resolve old.example.com:443:127.0.0.1 https://old.example.com/cert.pem | cmp - "$WORK/cert.pem"; }
 waits_for_apply() {
     sign_in https
