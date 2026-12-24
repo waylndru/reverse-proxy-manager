@@ -1,7 +1,7 @@
-import { html, useState, useEffect, useRef, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Dialog } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, find, byPriority, number, speed, milliseconds, duration, serviceState, lampOf, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
+import { html, useState, useEffect, useRef, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Segmented, Note, Empty, useLoad, confirmAction, Form, Submit, useEdits } from '../ui.js';
+import { t, tn, store, api, attempt, amend, refresh, find, byPriority, number, speed, milliseconds, duration, serviceState, stateName, addressesOf, ruleLabel, toast, lineStyle, titleOf } from '../core.js';
 import { AvailabilityBars } from '../charts.js';
-import { stateWord, stateTone, kindOf } from '../map.js';
+import { stateTone, kindOf } from '../map.js';
 import { Discovery } from './discovery.js';
 import { History } from './overview.js';
 
@@ -90,11 +90,16 @@ export function BackendForm({ value, change }) {
     <${Switch} checked=${value.enabled} onChange=${enabled => change({ enabled })} label=${t('Service is switched on')} /></div>`;
 }
 
-export const editable = backend => {
+const editable = backend => {
   const { id, created_at, ...rest } = backend;
   return { ...rest, auth_users: backend.auth_users.map(user => ({ ...user, saved: true })), servers: backend.servers.map(({ id: _id, backend_id, ...server }) => server) };
 };
-export const payload = value => cleanProtection(value);
+const payload = value => cleanProtection(value);
+/** Saves these fields alone; `patch` may be a function of what is saved now. */
+export const saveBackend = (id, patch) => amend('/backends', id, saved => {
+  const value = editable(saved);
+  return payload({ ...value, ...(typeof patch === 'function' ? patch(value) : patch) });
+});
 
 /** A file that the Remote Desktop programs of Windows, macOS, iOS and Android open. */
 function saveConnection(host, port) {
@@ -123,17 +128,18 @@ function Addresses({ backend }) {
     ${list.length ? html`<ul class="stops">${list.map(({ frontend, rule }) => {
       const scheme = frontend.mode !== 'http' ? frontend.mode : frontend.ssl_enabled ? 'https' : 'http';
       const usual = frontend.bind_port === (scheme === 'https' ? 443 : 80) ? '' : `:${frontend.bind_port}`;
-      const url = rule && frontend.mode === 'http' && (rule.rule_type === 'host' || rule.match_host) ? `${scheme}://${rule.match_host || rule.match_value}${usual}${rule.rule_type === 'host' ? '' : rule.match_value}` : '';
+      const name = rule && frontend.mode === 'http' && (rule.match_host || (rule.rule_type === 'host' && rule.match_value));
+      const url = name && !name.includes('*') ? `${scheme}://${name}${usual}${rule.rule_type === 'host' ? '' : rule.match_value}` : '';
       const site = rule && sites?.find(item => item.host === (rule.match_host || rule.match_value) && item.backend === backend.name && item.port === frontend.bind_port);
       return html`<li key=${rule?.id || `d${frontend.id}`} class=${site && !site.ok ? 'bad' : ''}><div>${url ? html`<a class="stop-title" href=${url} target="_blank" rel="noopener noreferrer">${ruleLabel(rule)}</a>` : html`<b class="stop-title">${rule ? ruleLabel(rule) : t('everything else')}</b>`}
           <small>${t('through')} <a href="#/entries/${frontend.id}">${frontend.name}, ${kindOf(frontend)} ${frontend.bind_port}</a></small></div>
         <span class="stop-state">${site ? (site.ok ? t('opens in {time}', { time: milliseconds(site.ms) }) : html`<b class="bad-text">${site.status > 0 ? t('error {code}', { code: site.status }) : t('does not open')}</b>`) : rule && frontend.rdp ? html`<button type="button" class="link" onClick=${() => saveConnection(rule.match_value, frontend.bind_port)} title=${t('Opens the connection in the Remote Desktop program')}>${t('Download {name}', { name: '.rdp' })}</button>` : ''}</span>
         ${rule ? html`<button type="button" class="icon-button" aria-label=${t('Remove address {name}', { name: ruleLabel(rule) })} onClick=${() => remove(rule)}><${Icon} name="close" /></button>` : html`<span></span>`}</li>`; })}</ul>` : html`<p class="muted">${t('Nothing leads to this service yet.')}</p>`}
-    ${entries.length > 0 && html`<form class="address-form" onSubmit=${event => { event.preventDefault(); add(); }}>
+    ${entries.length > 0 && html`<${Form} class="address-form" onSubmit=${add}>
       <${Text} class="mono" aria-label=${t('Host name')} placeholder=${find(entries, form.frontend_id)?.rdp ? 'pc.example.com' : 'app.example.com'} value=${form.host} onInput=${host => setForm({ ...form, host })} required />
       ${backend.mode === 'http' && html`<${Text} class="mono" aria-label=${t('Path')} placeholder=${t('/path, if needed')} value=${form.path} onInput=${path => setForm({ ...form, path })} />`}
       <${Select} aria-label=${t('Entry point')} value=${form.frontend_id} onChange=${frontend_id => setForm({ ...form, frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} />
-      <button class="button" type="submit">${t('Add address')}</button></form>`}</section>`;
+      <${Submit} kind="">${t('Add address')}<//><//>`}</section>`;
 }
 
 function Servers({ backend }) {
@@ -153,19 +159,14 @@ function Servers({ backend }) {
 
 function Detail({ backend, availability }) {
   const [tab, setTab] = useState('state');
-  const [form, setForm] = useState(() => editable(backend));
-  const [touched, setTouched] = useState(false);
-  useEffect(() => { if (!touched) setForm(editable(backend)); }, [backend]);
-  const change = patch => { setTouched(true); setForm(value => ({ ...value, ...patch })); };
-  const save = async values => {
-    const result = await attempt(() => api(`/backends/${backend.id}`, 'PUT', payload(values)), t('Saved. Apply the changes to put them to work.'));
-    if (result) { setTouched(false); setForm(editable(result)); await refresh(); }
+  const { edits, form, touched, change, reset, settle } = useEdits(editable(backend));
+  const save = async patch => {
+    if (await attempt(() => saveBackend(backend.id, patch), t('Saved. Apply the changes to put them to work.'))) { await refresh(); settle(patch); }
   };
   // Saves this alone; what is being edited in the forms stays there.
-  const quick = async patch => {
-    if (!await attempt(() => api(`/backends/${backend.id}`, 'PUT', payload({ ...editable(backend), ...patch })), t('Saved. Apply the changes to put them to work.'))) return;
-    setForm(value => ({ ...value, ...patch }));
-    await refresh();
+  const closeOrOpen = async () => {
+    const patch = { maintenance: !backend.maintenance };
+    if (await attempt(() => saveBackend(backend.id, patch), t('Saved. Apply the changes to put them to work.'))) { await refresh(); settle({ maintenance: edits.maintenance }); }
   };
   const clone = async () => { const copy = await attempt(() => api(`/backends/${backend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/services/${copy.id}`; } };
   const remove = async () => {
@@ -181,25 +182,25 @@ function Detail({ backend, availability }) {
   const web = backend.mode === 'http';
   const guards = [web && backend.sso && t('by sign-in'), web && backend.auth_users.length && t('by password'), backend.allow_networks && t('by network'), web && backend.rate_limit && t('by request rate')].filter(Boolean);
   const words = trouble?.kind === 'slow' ? t('Answers in {now}, usually in {before}', { now: milliseconds(trouble.ms), before: milliseconds(trouble.usual) })
-    : trouble ? t('Visitors get {answer}', { answer: trouble.status > 0 ? t('error {code}', { code: trouble.status }) : t('no answer') }) : '';
+    : trouble ? trouble.status > 0 ? t('Visitors get error {code}', { code: trouble.status }) : t('Visitors get no answer') : '';
   const first = addressesOf(backend).find(item => item.rule);
   return html`<article class="station" style=${lineStyle(backend)}><header class="station-sign"><div><h1>${titleOf(backend)}</h1>
       <p>${first ? ruleLabel(first.rule) : t('no address')}</p></div>
       <div class="station-state"><b class=${stateTone(state)}>${stateName(state)}</b><span>${words || (guards.length ? t('Protected {how}', { how: guards.join(', ') }) : t('Open to everyone'))}</span></div></header>
     <div class="station-bar">
     <${Segmented} label=${t('Section')} value=${tab} onChange=${setTab} options=${[['state', t('State')], ['settings', t('Settings')], ['protection', t('Access')]]} />
-      <div class="actions">${backend.mode === 'http' && html`<${Action} onClick=${() => quick({ maintenance: !backend.maintenance })}>${backend.maintenance ? t('Open for visitors') : t('Close for maintenance')}<//>`}
+      <div class="actions">${backend.mode === 'http' && html`<${Action} onClick=${closeOrOpen}>${backend.maintenance ? t('Open for visitors') : t('Close for maintenance')}<//>`}
         <${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div></div>
     ${tab === 'state' ? html`<div class="columns even"><div class="plate track"><${Addresses} backend=${backend} /><${Servers} backend=${backend} /></div>
       <div class="stack">${stats && html`<dl class="facts plate"><div><dt>${t('Now')}</dt><dd>${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}</dd></div><div><dt>${t('To visitors')}</dt><dd>${speed(stats.out)}</dd></div><div><dt>${backend.mode === 'http' ? t('Response') : t('Average session')}</dt><dd>${milliseconds(stats.latency)}</dd></div><div><dt>${t('Connections')}</dt><dd>${number(stats.sessions)}</dd></div></dl>`}
         <${History} proxy=${backend.name} />
         ${availability && html`<section class="plate"><h2>${t('Availability, 30 days')}</h2><${AvailabilityBars} days=${availability} /></section>`}
         ${backend.mode === 'http' && html`<p><a href="#/requests?backend=${encodeURIComponent(backend.name)}">${t('Requests to this service')}</a></p>`}</div></div>`
-    : html`<form class="plate" onSubmit=${async event => { event.preventDefault(); await save(form); }}>
+    : html`<${Form} class="plate" onSubmit=${() => save(edits)}>
       ${tab === 'settings' ? html`<${BackendForm} value=${form} change=${change} />` : html`<${ProtectionFields} value=${form} change=${change} http=${backend.mode === 'http'} />
         ${backend.mode === 'http' && html`<div class="stack apart"><${Switch} checked=${form.maintenance} onChange=${maintenance => change({ maintenance })} label=${t('Closed for maintenance')} />
           <${Field} wide label=${t('What visitors read meanwhile')}><${Area} rows="2" maxlength="300" value=${form.maintenance_message} onInput=${maintenance_message => change({ maintenance_message })} placeholder="Maintenance in progress. Please come back in a few minutes." /><//></div>`}`}
-      <footer class="form-foot">${touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(backend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${t('Save')}</button></footer></form>`}</article>`;
+      <footer class="form-foot">${touched && html`<${Button} onClick=${reset}>${t('Reset')}<//>`}<${Submit} disabled=${!touched}>${t('Save')}<//></footer><//>`}</article>`;
 }
 
 function Publish() {
@@ -248,12 +249,15 @@ function Publish() {
   const domain = commonDomain();
   const pick = found => {
     const slug = (found.title || found.server || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').split('-').slice(0, 2).join('-');
-    change({ target: `${found.scheme}://${found.address}:${found.port}`, name: slug, title: (found.title || '').slice(0, 80), hostname: slug && domain ? `${slug}.${domain}` : form.hostname });
+    const target = `${found.scheme}://${found.address}:${found.port}`;
+    // It is known to answer. An answer that is still on its way for another address no longer counts.
+    asked.current = { target, answer: Promise.resolve(target) };
+    change({ target, name: slug, title: (found.title || '').slice(0, 80), hostname: slug && domain ? `${slug}.${domain}` : form.hostname });
     setProbe({ scheme: found.scheme, status: found.status });
     document.getElementById('publish-host')?.focus();
   };
   return html`<header class="page-head"><h1>${t('Publish a service')}</h1><p>${t('Give an application on your network a public address.')}</p></header><div class="columns even publish">
-    <form class="stack plate" onSubmit=${async event => { event.preventDefault(); await publish(); }}>
+    <${Form} class="stack plate" onSubmit=${publish}>
       <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${probe.ms == null ? t('Answers over {scheme} with code {status}', { scheme: probe.scheme.toUpperCase(), status: probe.status }) : t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
         error=${probe?.error && t('No answer: {error}. You can still publish it.', { error: probe.error })}>
         <${Text} class="mono" value=${form.target} onInput=${target => { asked.current = {}; change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
@@ -262,7 +266,7 @@ function Publish() {
         <${Field} label=${t('Entry point')}><${Select} value=${form.frontend_id} onChange=${frontend_id => change({ frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} /><//>
         <${Field} label=${t('Service name')} hint=${t('Taken from the address when empty')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder=${form.hostname.split('.')[0]} /><//></div>
       <details><summary>${t('Access')}</summary><${ProtectionFields} value=${form} change=${change} /></details>
-      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Publish')}</button></footer></form>
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Publish')}<//></footer><//>
     <${Discovery} onPick=${pick} /></div>`;
 }
 /** The domain most of the published services share. */
@@ -285,7 +289,7 @@ function OpenPort() {
   };
   const packets = form.protocol !== 'tcp';
   return html`<header class="page-head"><h1>${t('Open a port')}</h1><p>${t('For programs that are not websites: VPN, DNS, games, remote desktops.')}</p></header>
-    <form class="stack plate narrow" onSubmit=${async event => { event.preventDefault(); await create(); }}>
+    <${Form} class="stack plate narrow" onSubmit=${create}>
       <p class="examples">${USUAL.map(item => html`<button type="button" class="link" key=${item[0]} onClick=${() => pick(item)}>${item[0]}</button>`)}<a href="#/services/rdp">${t('Remote desktop (RDP)')}</a></p>
       <div class="field"><span class="field-label">${t('Protocol')}</span><${Segmented} label=${t('Protocol')} value=${form.protocol} onChange=${protocol => change({ protocol })} options=${[['udp', 'UDP'], ['tcp', 'TCP'], ['both', t('Both')]]} /></div>
       <div class="form-grid"><${Field} label=${t('Port for visitors')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} placeholder="51820" required /><//>
@@ -295,7 +299,7 @@ function OpenPort() {
       <${Field} label=${t('Only these networks may enter')} hint=${html`${t('Everyone else is refused. Leave empty to let everyone in.')} <button type="button" class="link" onClick=${() => change({ allow_networks: LOCAL })}>${t('Local networks only')}</button>`}><${Text} class="mono" value=${form.allow_networks} onInput=${allow_networks => change({ allow_networks })} placeholder="192.168.0.0/16 203.0.113.7" /><//>
       ${packets && store.live?.engine === 'haproxy' && html`<${Note} kind=${store.live.udp ? 'info' : 'warn'}>${store.live.udp ? t('HAProxy cannot carry UDP. The manager runs nginx next to it for these ports.') : html`${t('HAProxy cannot carry UDP. Install nginx, and the manager will run it next to HAProxy for these ports.')} <a href="#/settings">${t('Open the settings')}</a>`}<//>`}
       ${packets && html`<p class="field-hint">${t('The program behind sees the address of this server instead of the visitor.')}</p>`}
-      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form>`;
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Create')}<//></footer><//>`;
 }
 
 /** Computers share one port: the name entered in the Remote Desktop program picks one. */
@@ -311,7 +315,7 @@ function RemoteDesktop() {
     if (result) { await refresh(); location.hash = `#/services/${result.id}`; }
   };
   return html`<header class="page-head"><h1>${t('Remote desktop')}</h1><p>${t('Any number of Windows computers behind one port. The name you enter in the Remote Desktop program decides which one opens.')}</p></header>
-    <form class="stack plate narrow" onSubmit=${async event => { event.preventDefault(); await create(); }}>
+    <${Form} class="stack plate narrow" onSubmit=${create}>
       ${computers.length > 0 && html`<p class="muted">${t('Already behind port {port}:', { port: entry.bind_port })} ${computers.map((rule, index) => html`${index ? ', ' : ''}<a class="mono" href="#/services/${rule.backend_id}">${rule.match_value}</a>`)}</p>`}
       <${Field} label=${t('Name for connecting')} hint=${t('It has to lead to this server in DNS')}><${Text} class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="pc.example.com" autofocus required /><//>
       <div class="form-grid"><${Field} label=${t('Address of the computer')} hint=${t('On your network')}><${Text} class="mono" value=${form.address} onInput=${address => change({ address })} placeholder="192.168.1.20" required /><//>
@@ -320,14 +324,14 @@ function RemoteDesktop() {
       ${!entry && html`<${Field} label=${t('Port for visitors')} hint=${t('Another one than 3389 is added to the name when connecting: pc.example.com:3390')}><${Num} min="1" max="65535" value=${form.port} onInput=${port => change({ port })} required /><//>`}
       ${ordinary && html`<${Note}>${t('Port {port} is already in use by {name}. It will start to choose by name.', { port: ordinary.bind_port, name: ordinary.name })} ${before && t('Whoever connects without a name gets to {name} as before.', { name: titleOf(before) })}<//>`}
       <p class="field-hint">${t('The connection is passed on without decrypting: signing in (NLA), the certificate and the password stay between the visitor and the computer.')}</p>
-      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Add')}</button></footer></form>`;
+      <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Add')}<//></footer><//>`;
 }
 
 function CreateManually() {
   const [form, setForm] = useState(newBackend);
   const create = async () => { const result = await attempt(() => api('/backends', 'POST', payload(form)), t('Saved. Apply the changes to put them to work.')); if (result) { await refresh(); location.hash = `#/services/${result.id}`; } };
-  return html`<header class="page-head"><h1>${t('New service')}</h1></header><form class="plate" onSubmit=${async event => { event.preventDefault(); await create(); }}>
-    <${BackendForm} value=${form} change=${patch => setForm(value => ({ ...value, ...patch }))} /><footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><button class="button primary" type="submit">${t('Create')}</button></footer></form>`;
+  return html`<header class="page-head"><h1>${t('New service')}</h1></header><${Form} class="plate" onSubmit=${create}>
+    <${BackendForm} value=${form} change=${patch => setForm(value => ({ ...value, ...patch }))} /><footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Create')}<//></footer><//>`;
 }
 
 export function Services({ target }) {

@@ -28,7 +28,7 @@ function headline() {
 const RANGES = [[3600, '1 h'], [21600, '6 h'], [86400, '24 h'], [604800, '7 d'], [2592000, '30 d']];
 export function History({ proxy = '*', metrics = ['req', 'errors', 'traffic', 'ms'] }) {
   const [seconds, setSeconds] = useState(21600);
-  const [metric, setMetric] = useState('req');
+  const [metric, setMetric] = useState(metrics[0]);
   const { data, error, reload } = useLoad(() => api(`/metrics/history?proxy=${encodeURIComponent(proxy)}&seconds=${seconds}`), [proxy, seconds]);
   useEffect(() => { const timer = setInterval(reload, 60000); return () => clearInterval(timer); }, []);
   const names = { req: t('Requests'), errors: t('Errors'), traffic: t('Traffic'), ms: t('Response time') };
@@ -43,7 +43,7 @@ export function History({ proxy = '*', metrics = ['req', 'errors', 'traffic', 'm
   const format = { req: value => `${number(value)}${t('/min')}`, errors: value => `${number(value)}${t('/min')}`, traffic: speed, ms: milliseconds }[metric];
   return html`<section class="plate"><header class="plate-head"><${Segmented} label=${t('Metric')} value=${metric} onChange=${setMetric} options=${metrics.map(key => [key, names[key]])} />
     <${Segmented} label=${t('Period')} value=${seconds} onChange=${setSeconds} options=${RANGES.map(([value, name]) => [value, t(name)])} /></header>
-    ${error ? html`<p class="muted">${error}</p>` : data ? html`<${LineChart} times=${data.t} series=${series} format=${format} label=${names[metric]} />` : html`<div class="chart-space"></div>`}</section>`;
+    ${data ? html`<${LineChart} times=${data.t} series=${series} format=${format} label=${names[metric]} />` : error ? html`<p class="muted">${error}</p>` : html`<div class="chart-space"></div>`}</section>`;
 }
 
 export function EventList({ events, limit = 8 }) {

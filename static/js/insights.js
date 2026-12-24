@@ -1,5 +1,5 @@
 // Wording for diagnostic findings and journal events.
-import { t, tn, milliseconds, bytes, store, titleOf } from './core.js';
+import { t, tn, engineName, milliseconds, bytes, store, titleOf } from './core.js';
 
 const FINDINGS = {
   not_applied: ['Nothing is applied yet', '{engine} does not know this manager until you apply the first configuration.'],
@@ -10,7 +10,8 @@ const FINDINGS = {
   no_redirect: ['{frontend} does not lead to HTTPS', 'Visitors who type the address without https:// get an error.'],
   service_down: ['{service} is not answering', 'All of its servers fail the check: {check}.'],
   server_down: ['{service} has lost a server', 'Not answering: {servers}.'],
-  service_failing: ['{service} opens with an error', 'The server is reachable, but visitors get {answer}.'],
+  service_failing: ['{service} opens with an error', 'The server is reachable, but visitors get error {code}.'],
+  service_silent: ['{service} opens with an error', 'The server is reachable, but visitors get no answer.'],
   service_slow: ['{service} is slower than usual', 'It answers in {now}, usually in {before}.'],
   portal_without_entry: ['{host} cannot open', 'It needs an entry point with HTTPS.'],
   blocking_inactive: ['Blocking is not active yet', 'Apply the configuration once so that {engine} learns to turn clients away.'],
@@ -28,7 +29,7 @@ export function describeInsight({ code, data }) {
   if (code === 'certificate_expiring') {
     return { title: tn('The certificate for {domain} expires in {n} day|The certificate for {domain} expires in {n} days', data.days, data), text: t('Check that automatic renewal works or replace it.') };
   }
-  if (code === 'service_failing') data = { ...data, answer: data.status > 0 ? t('error {code}', { code: data.status }) : t('no answer') };
+  if (code === 'service_failing') { data = { ...data, code: data.status }; if (!(data.status > 0)) code = 'service_silent'; }
   if (code === 'service_slow') data = { ...data, now: milliseconds(data.ms), before: milliseconds(data.usual) };
   const [title, text] = FINDINGS[code] || [code, ''];
   return { title: t(title, data), text: t(text, data) };
@@ -62,6 +63,8 @@ const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };
 export function describeEvent(event) {
   const values = { ...event.data, subject: event.subject };
   if (event.kind === 'assistant') return t(DONE[values.tool] || values.tool, values);
+  // The server that ran then, not the one of today.
+  if (event.kind === 'proxy_down' || event.kind === 'proxy_up') values.engine = engineName(event.subject);
   if (values.state) values.state = t(STATES[values.state] || values.state);
   if (event.kind === 'client_blocked') values.why = reasonOf(values.reason);
   if (event.kind === 'copy_stored') values.volume = bytes(values.size);

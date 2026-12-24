@@ -63,8 +63,8 @@ const listeners = new Set();
 export const store = {
   ready: false, user: null, configured: true,
   frontends: [], backends: [], passthrough: [], certificates: [], certificateSets: [],
-  changes: null, insights: [], live: null, series: [], requests: [], events: [],
-  connected: false, toasts: [], pendingApply: null,
+  changes: null, insights: [], live: null, requests: [], events: [],
+  connected: true, toasts: [],
 };
 export function update(values) {
   Object.assign(store, values);
@@ -102,6 +102,9 @@ function readableError(detail, status) {
   if (detail?.message) return `${detail.message}${blockers.length ? `: ${[...new Set(blockers)].join(', ')}` : ''}`;
   return t('The server answered with error {status}', { status });
 }
+let clockError = 0;
+/** The time on the server: the clock of this device may be wrong. */
+export const serverNow = () => Date.now() + clockError;
 export async function api(path, method = 'GET', body) {
   const options = { method, headers: {} };
   if (method !== 'GET') options.headers['X-CSRF-Token'] = decodeURIComponent(cookie('rpm_csrf'));
@@ -115,6 +118,9 @@ export async function api(path, method = 'GET', body) {
   } catch {
     throw new Error(t('The manager does not answer. Check that its service is running.'));
   }
+  const date = Date.parse(response.headers.get('Date'));
+  // The header knows whole seconds only, so a small difference means nothing.
+  if (date) clockError = Math.abs(date - Date.now()) < 2000 ? 0 : date - Date.now();
   const data = await response.json().catch(() => null);
   if (response.ok) return data;
   if (response.status === 401 && path !== '/auth/login') {
@@ -139,16 +145,45 @@ export async function attempt(action, success) {
   }
 }
 
-export async function refresh() {
+let writing = Promise.resolve();
+/**
+ * Change a part of something saved, one change after another. It is read anew each time,
+ * because an assistant, the bot or another tab may have changed it since this page got it.
+ */
+export function amend(path, id, make) {
+  const result = writing.then(async () => {
+    const answer = await api(path);
+    const saved = id == null ? answer : find(answer, id);
+    if (!saved) throw new Error(t('It was deleted meanwhile'));
+    return api(id == null ? path : `${path}/${id}`, 'PUT', make(saved));
+  });
+  writing = result.catch(() => {});
+  return result;
+}
+
+const landed = {};
+let asked = 0;
+/** Answers may overtake each other: an older one must not replace a newer one. */
+async function latest(name, load) {
+  asked += 1;
+  const mine = asked;
+  const values = await load();
+  if (mine > (landed[name] || 0)) { landed[name] = mine; update(values); }
+}
+const loadSaved = async () => {
   const [frontends, backends, passthrough, certificates, certificateSets] = await Promise.all([
     api('/frontends'), api('/backends'), api('/passthrough'), api('/certificates'), api('/certificate-sets'),
   ]);
-  update({ frontends, backends, passthrough, certificates, certificateSets });
-  await refreshReview();
-}
-export async function refreshReview() {
+  return { frontends, backends, passthrough, certificates, certificateSets };
+};
+const loadReview = async () => {
   const [changes, insights] = await Promise.all([api('/changes'), api('/insights')]);
-  update({ changes, insights });
+  return { changes, insights };
+};
+export const refreshReview = () => latest('review', loadReview);
+export async function refresh() {
+  await latest('saved', loadSaved);
+  await refreshReview();
 }
 
 // ---- live stream ----
@@ -171,40 +206,75 @@ function smooth(live) {
   }
   return live;
 }
+/** Events after which services, entry points or settings may differ from what this page holds. */
+const CHANGING = new Set(['assistant', 'applied', 'apply_failed', 'rolled_back', 'rollback_failed', 'server_changed']);
+let due = null, everything = false;
+/** Look at the server again soon; several events in a row cost one look. */
+function lookAgain(all) {
+  everything ||= all;
+  due ??= setTimeout(() => {
+    const load = everything ? refresh : refreshReview;
+    due = null; everything = false;
+    load().catch(() => {});
+  }, 200);
+}
+const merge = (list, items, limit) => {
+  const known = new Set(list.map(item => item.id));
+  return [...items.filter(item => !known.has(item.id)), ...list].sort((a, b) => b.id - a.id).slice(0, limit);
+};
+function takeEvents(items) {
+  const known = new Set(store.events.map(item => item.id));
+  const fresh = items.filter(item => !known.has(item.id));
+  if (!fresh.length) return;
+  update({ events: merge(store.events, fresh, 60) });
+  lookAgain(fresh.some(item => CHANGING.has(item.kind)));
+}
+let silence = null;
 let stream = null;
 let streamRequests = false;
 export function connect(requests = streamRequests) {
   if (stream && stream.readyState !== EventSource.CLOSED && requests === streamRequests) return;
   stream?.close();
   streamRequests = requests;
-  stream = new EventSource(`/api/live/stream?requests=${requests}`);
+  const source = stream = new EventSource(`/api/live/stream?requests=${requests}`);
   stream.onopen = () => {
+    clearTimeout(silence); silence = null;
     update({ connected: true });
     // The stream only brings what happens from now on, so fetch what a gap has swallowed.
-    api('/events?limit=60').then(events => update({ events })).catch(() => {});
+    api('/events?limit=60').then(takeEvents).catch(() => {});
+    if (requests && store.requests.length) api('/requests?limit=400').then(items => update({ requests: merge(store.requests, items, 400) })).catch(() => {});
   };
-  stream.onerror = () => update({ connected: false });
-  stream.addEventListener('history', event => update({ series: JSON.parse(event.data) }));
+  // After an answer other than 200 the browser gives up for good.
+  const again = async () => {
+    if (source !== stream) return;
+    try { await api('/auth/me'); } catch { if (source === stream) setTimeout(again, 5000); return; }
+    connect();
+  };
+  stream.onerror = () => {
+    // The server ends every stream after some minutes; that is not worth a word.
+    silence ??= setTimeout(() => update({ connected: false }), 8000);
+    if (source.readyState === EventSource.CLOSED) setTimeout(again, 3000);
+  };
   stream.addEventListener('live', event => {
-    const live = smooth(JSON.parse(event.data));
-    update({ live, series: [...store.series.slice(-299), { ts: live.ts, ...live.total }] });
+    update({ live: smooth(JSON.parse(event.data)) });
   });
   stream.addEventListener('requests', event => {
-    update({ requests: [...JSON.parse(event.data).reverse(), ...store.requests].slice(0, 400) });
+    update({ requests: merge(store.requests, JSON.parse(event.data), 400) });
   });
   stream.addEventListener('journal', event => {
     const item = JSON.parse(event.data);
-    update({ events: [item, ...store.events] });
+    takeEvents([item]);
     if (item.kind === 'server_down') toast(t('{name} stopped answering', { name: item.subject }), 'bad');
     if (item.kind === 'server_up') toast(t('{name} answers again', { name: item.subject }));
     if (item.kind === 'site_down') toast(t('{name} does not open', { name: item.subject }), 'bad');
     if (item.kind === 'site_up') toast(t('{name} opens again', { name: item.subject }));
-    refreshReview().catch(() => {});
   });
 }
 export function disconnect() {
   stream?.close();
   stream = null;
+  clearTimeout(silence); silence = null;
+  update({ connected: true });
 }
 
 // ---- configuration helpers ----
