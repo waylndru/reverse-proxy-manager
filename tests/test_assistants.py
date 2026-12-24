@@ -151,8 +151,11 @@ class PublicAddressTests(AssistantFixture):
         self.token = self.key("apply")
         self.assertEqual(self.ask("10.0.0.7", host="login.example.com"), 404)
         client = TestClient(portal.app, base_url="http://mcp.example.com")
-        for path in ("/", "/api/backends", "/static/js/app.js", "/docs", "/.well-known/oauth-protected-resource"):
-            self.assertEqual(client.get(path, headers={"X-Real-IP": "10.0.0.7"}).status_code, 404, path)
+        for path in ("/", "/api/backends", "/static/js/app.js", "/docs", "/.well-known/oauth-protected-resource", "/login", "/_portal/portal.css"):
+            answer = client.get(path, headers={"X-Real-IP": "10.0.0.7"}, follow_redirects=False)
+            self.assertEqual(answer.status_code, 404, path)
+        for path in ("/login", "/logout"):
+            self.assertEqual(client.post(path, follow_redirects=False).status_code, 404, path)
 
     def test_the_address_belongs_to_the_manager_on_every_web_server(self):
         settings = {"mcp_host": "mcp.example.com"}

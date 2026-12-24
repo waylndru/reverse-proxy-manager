@@ -401,6 +401,22 @@ async def home(request: Request) -> Response:
     return await run_in_threadpool(_home, request)
 
 
+def _only_assistants(request: Request) -> bool:
+    with SessionLocal() as db:
+        portal = load_portal(db)
+    return bool(portal and portal.mcp_host) and request.headers.get("host", "").partition(":")[0].lower() == portal.mcp_host
+
+
+def not_for_assistants(page):
+    """The address of the assistants has no sign-in page and nothing that belongs to one."""
+    async def guarded(request: Request) -> Response:
+        if await run_in_threadpool(_only_assistants, request):
+            return PlainTextResponse("Not found", 404)
+        return await page(request)
+    return guarded
+
+
+@not_for_assistants
 async def login(request: Request) -> Response:
     if request.headers.get("content-type", "").partition(";")[0] != "application/x-www-form-urlencoded":
         return PlainTextResponse("Unsupported", 415)
@@ -417,14 +433,17 @@ async def check(request: Request) -> Response:
     return await run_in_threadpool(_check, request)
 
 
+@not_for_assistants
 async def login_again(_request: Request) -> Response:
     return RedirectResponse("/", 303)
 
 
+@not_for_assistants
 async def logout(request: Request) -> Response:
     return await run_in_threadpool(_logout, request)
 
 
+@not_for_assistants
 async def asset(request: Request) -> Response:
     found = FILES.get(request.path_params["name"])
     if not found:
