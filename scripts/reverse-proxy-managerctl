@@ -17,12 +17,18 @@ fi
 cd /opt/reverse-proxy-manager
 if [[ "${1:-}" == "copy" && "${2:-}" == "restore" && -n "${3:-}" && "${3:0:1}" != "-" ]]; then
     [[ -r "$3" && -f "$3" ]] || { echo "ERROR: cannot read $3" >&2; exit 1; }
+    # Also when the connection is lost while the passphrase is asked for.
+    start_again() {
+        trap '' HUP INT TERM
+        systemctl reset-failed reverse-proxy-manager 2>/dev/null || true  # also after many quick attempts
+        systemctl start reverse-proxy-manager
+    }
+    trap start_again EXIT
+    trap 'exit 129' HUP TERM
     systemctl stop reverse-proxy-manager
     status=0
     /usr/sbin/runuser -u reverse-proxy-manager -- \
         /opt/reverse-proxy-manager/venv/bin/python -m app.cli copy restore < "$3" || status=$?
-    systemctl reset-failed reverse-proxy-manager 2>/dev/null || true  # also after many quick attempts
-    systemctl start reverse-proxy-manager
     exit "$status"
 fi
 exec /usr/sbin/runuser -u reverse-proxy-manager -- \

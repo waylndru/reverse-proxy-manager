@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import OperationalError
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
 from . import acme_server, auth, auth_routes, changes, mcp, models, notify, offsite, portal, restore, ssl_manager
@@ -39,7 +40,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.5.0")
+app = FastAPI(title="Reverse Proxy Manager", version="4.6.0")
 mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -120,6 +121,21 @@ async def authentication_and_security(request: Request, call_next):
     return response
 
 
+def _refused(request: Request) -> JSONResponse | None:
+    """Looks at the session, which may have to wait for the database."""
+    with SessionLocal() as db:
+        session = auth.get_valid_session(db, request.cookies.get(auth.SESSION_COOKIE))
+        if not session:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        if request.method not in SAFE_METHODS and not auth.validate_csrf(
+            session, request.headers.get("x-csrf-token"),
+        ):
+            return JSONResponse({"detail": "CSRF validation failed"}, status_code=403)
+        request.state.user_id = session.user_id
+        request.state.session_id = session.id
+    return None
+
+
 async def _authenticated(request: Request, call_next):
     path = request.url.path
     protected = (
@@ -128,32 +144,8 @@ async def _authenticated(request: Request, call_next):
         or path.startswith("/redoc")
         or path == "/openapi.json"
     )
-    response = None
-    if protected:
-        with SessionLocal() as db:
-            session = auth.get_valid_session(
-                db,
-                request.cookies.get(auth.SESSION_COOKIE),
-            )
-            if not session:
-                response = JSONResponse(
-                    {"detail": "Authentication required"},
-                    status_code=401,
-                )
-            elif request.method not in SAFE_METHODS and not auth.validate_csrf(
-                session,
-                request.headers.get("x-csrf-token"),
-            ):
-                response = JSONResponse(
-                    {"detail": "CSRF validation failed"},
-                    status_code=403,
-                )
-            else:
-                request.state.user_id = session.user_id
-                request.state.session_id = session.id
-    if response is None:
-        response = await call_next(request)
-    return response
+    response = await run_in_threadpool(_refused, request) if protected else None
+    return response or await call_next(request)
 
 
 class Compression(GZipMiddleware):

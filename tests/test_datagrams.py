@@ -211,10 +211,11 @@ class CompanionTests(unittest.TestCase):
         with patch.object(helper, "live_engine", return_value="haproxy"), \
                 patch.object(helper, "port_holders", return_value={("udp", 53): ("resolved", "systemd-resolved.service")}):
             with self.assertRaisesRegex(helper.HelperError, "Port 53/udp is used by systemd-resolved"):
-                helper.refuse_foreign_datagrams(self.TEXT)
+                helper.refuse_foreign_ports(self.TEXT, False)
         with patch.object(helper, "live_engine", return_value="haproxy"), \
-                patch.object(helper, "port_holders", return_value={("udp", 53): ("nginx", helper.COMPANION_UNIT)}):
-            helper.refuse_foreign_datagrams(self.TEXT)
+                patch.object(helper, "port_holders", return_value={}) as holders:
+            helper.refuse_foreign_ports(self.TEXT, False)
+        self.assertIn(helper.COMPANION_UNIT, holders.call_args.args[1])
 
     def test_addresses_are_compared(self):
         output = 'UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("resolved",pid=1,fd=3))\n'

@@ -7,13 +7,16 @@ port, together with the address of the visitor.
 """
 
 import re
+from dataclasses import dataclass, field
 
 from .. import passes, protection, rdp
 from ..certificate_sets import certificate_names, dns_name_matches
-from ..safety import names_match
+from ..safety import bind_addresses_overlap, names_match
 from ..topology import RDP_TIMEOUT, alt_svc, internal_tls_port, target
 from .extras import ALWAYS, Answer, Condition, HeaderChange, milliseconds
-from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, for_host
+from .plan import (
+    ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, entry_headers, for_host, refuse_unchecked,
+)
 
 BLOCKED_HTTP = "# rpm:blocked-http"
 BLOCKED_STREAM = "# rpm:blocked-stream"
@@ -62,12 +65,31 @@ def _expression(parts: tuple) -> str:
     return quote(text, variables=True)
 
 
+def _put(headers: dict[str, str], values: dict[str, str]) -> None:
+    """Header names are the same in capitals and small letters."""
+    for name, value in values.items():
+        headers[next((known for known in headers if known.lower() == name.lower()), name)] = value
+
+
+@dataclass
+class ResponseHeader:
+    name: str
+    hidden: bool = False  # whether the one of the server is held back
+    values: list[str] = field(default_factory=list)
+
+    def lines(self) -> list[str]:
+        return [
+            *([f"proxy_hide_header {self.name};"] if self.hidden else []),
+            *(f"add_header {self.name} {value} always;" for value in self.values if value != '""'),
+        ]
+
+
 class Writer:
     def __init__(self, plan: Plan) -> None:
         self.plan = plan
         self.maps: list[str] = []
         self._variables: dict[object, str] = {}
-        self.pages: dict[Answer, int] = {}
+        self.pages: dict[tuple[Answer, str], int] = {}
         self.alt_svc = ""
 
     def _variable(self, key: object, lines) -> str:
@@ -125,12 +147,12 @@ class Writer:
         variable = self.condition(answer.when)
         return [f"if ({variable}) {{", f"    {action}", "}"] if variable else [action]
 
-    def page_path(self, answer: Answer) -> str:
-        return f"/.rpm-page-{self.pages.setdefault(answer, len(self.pages) + 1)}"
+    def page_path(self, answer: Answer, owner: str = "") -> str:
+        return f"/.rpm-page-{self.pages.setdefault((answer, owner), len(self.pages) + 1)}"
 
     def page(self, answer: Answer, owner: str = "") -> list[str]:
         """The parser takes at most 4 KB per parameter, so long pages are joined from pieces."""
-        lines = [f"location = {self.page_path(answer)} {{", "    internal;"]
+        lines = [f"location = {self.page_path(answer, owner)} {{", "    internal;"]
         if owner:
             lines.append(f"    set $rpm_be {quote(owner)};")
         lines.append(f"    default_type {quote(answer.content_type)};")
@@ -155,14 +177,16 @@ class Writer:
 
     # --- services ------------------------------------------------------------
 
-    def upstream(self, service: Service) -> list[str]:
+    def upstream(self, service: Service, http: bool) -> list[str]:
         backend, servers = service.backend, service.servers
         if not servers:
             return []
         balance = "source" if backend.sticky_sessions and backend.mode == "http" else backend.balance
-        lines = [f"upstream {service.name} {{", f"    zone {service.name} 64k;"]
+        # One name in both sections would be the same piece of memory.
+        zone = service.name if http or backend.mode != "http" else f"rpm_tcp_{backend.id}"
+        lines = [f"upstream {service.name} {{", f"    zone {zone} {max(64, 2 * len(servers))}k;"]
         method = METHODS.get(balance)
-        if method and backend.mode != "http" and balance == "uri":
+        if method and not http and balance == "uri":
             method = None
         if method:
             lines.append(f"    {method};")
@@ -183,7 +207,7 @@ class Writer:
                 f"    server {target(server.address, server.port)}{options}; "
                 f"# rpm:{service.name}/{server.name}"
             )
-        if backend.mode == "http":
+        if http:
             lines += ["    keepalive 16;", "    keepalive_timeout 30s;"]
         return [*lines, "}", ""]
 
@@ -205,32 +229,38 @@ class Writer:
             "proxy_ssl_server_name on;", f"proxy_ssl_name {name};",
         ]
 
-    def _header_changes(self, changes: list[HeaderChange], headers: dict[str, str]) -> list[str]:
-        response = []
+    def _header_changes(
+        self, changes: list[HeaderChange], headers: dict[str, str], response: dict[str, ResponseHeader],
+    ) -> None:
         for change in changes:
             own = change.name.lower().replace("-", "_")
             value = _expression(change.value) if change.action != "del" else '""'
-            before = f"$http_{own}" if change.side == "request" else f"$upstream_http_{own}"
-            if change.side == "request" and change.name in headers:
-                before = headers[change.name].strip('"') or before
-            if change.action == "add" and change.side == "request":
-                value = self._variable(("add", before, value), [
-                    f"map {before} @ {{", f"    '' {value};", f'    default "{before}, {value[1:]};', "}",
-                ])
-            condition = self.condition(change.when)
-            if condition:
-                fallback = '""' if change.action == "add" and change.side == "response" else before
-                value = self._variable((condition, own, value, change.side), [
-                    f"map {condition} @ {{", f"    1 {value};", f"    default {fallback};", "}",
-                ])
+            before = f"$upstream_http_{own}"
             if change.side == "request":
-                headers[change.name] = value
+                known = {name.lower(): current for name, current in headers.items()}
+                before = known.get(change.name.lower(), f"$http_{own}")
+                if change.action == "add" and before != '""':
+                    text = before[1:-1] if before.startswith('"') else before
+                    value = self._variable(("add", before, value), [
+                        f"map {before} @ {{", f"    '' {value};", f'    default "{text}, {value[1:]};', "}",
+                    ])
+            condition = self.condition(change.when)
+
+            def choose(value: str, otherwise: str) -> str:
+                return self._variable((condition, own, value, otherwise), [
+                    f"map {condition} @ {{", f"    1 {value};", f"    default {otherwise};", "}",
+                ]) if condition else value
+
+            if change.side == "request":
+                _put(headers, {change.name: choose(value, before)})
                 continue
-            if change.action != "add":
-                response.append(f"proxy_hide_header {change.name};")
-            if value != '""':
-                response.append(f"add_header {change.name} {value} always;")
-        return response
+            header = response.setdefault(change.name.lower(), ResponseHeader(change.name))
+            if change.action == "add":
+                header.values.append(choose(value, '""'))
+                continue
+            before, *others = header.values if header.hidden else [before, *header.values]
+            header.values = [choose(value, before), *(choose('""', other) for other in others if condition)]
+            header.hidden = True
 
     def service(self, service: Service, site: Site) -> list[str]:
         """The inside of a location that leads to a service."""
@@ -250,7 +280,7 @@ class Writer:
         page = service.page
         if page or not service.servers and not service.native:
             page = page or Answer(ALWAYS, 503)
-            return [*lines, f"try_files /.rpm-none {self.page_path(page)};"]
+            return [*lines, f"try_files /.rpm-none {self.page_path(page, service.name)};"]
         headers = {"Host": "$http_host", "Upgrade": "$http_upgrade", "Connection": "$rpm_connection"}
         if plan.portal and plan.portal.host:
             headers["Cookie"] = "$rpm_cookie"
@@ -258,15 +288,20 @@ class Writer:
             headers |= {"Remote-User": "$rpm_user", **dict.fromkeys(protection.lookalikes("Remote-User"), '""')}
         if backend.auth_credentials:
             headers["Authorization"] = '""'
-        response = self._header_changes(site.extras.headers, headers)
+        # As in HAProxy the entry point has the last word on responses. The order of the lines is only a habit.
+        entry = entry_headers(site, service)
+        response = {
+            change.name.lower(): ResponseHeader(change.name)
+            for change in [*entry, *service.extras.headers] if change.side == "response"
+        }
+        self._header_changes([change for change in entry if change.side == "request"], headers, response)
         if backend.forward_headers or service.extras.forward_for or site.extras.forward_for:
-            headers["X-Forwarded-For"] = "$proxy_add_x_forwarded_for"
+            _put(headers, {"X-Forwarded-For": "$proxy_add_x_forwarded_for"})
         if backend.forward_headers:
-            headers |= {
+            _put(headers, {
                 "X-Real-IP": "$remote_addr", "X-Forwarded-Host": "$http_host", "X-Forwarded-Proto": "$scheme",
                 **dict.fromkeys(protection.lookalikes(*protection.FORWARDED), '""'),
-            }
-        response += self._header_changes(service.extras.headers, headers)
+            })
         if backend.security_headers:
             values = {
                 "X-Content-Type-Options": "nosniff", "X-Frame-Options": "SAMEORIGIN",
@@ -275,13 +310,17 @@ class Writer:
             if site.tls:
                 values = {"Strict-Transport-Security": '"max-age=31536000"', **values}
             for name, value in values.items():
-                response += [f"proxy_hide_header {name};", f"add_header {name} {value} always;"]
+                header = response.setdefault(name.lower(), ResponseHeader(name))
+                header.hidden, header.values = True, [value]
+        self._header_changes(service.extras.headers, headers, response)
+        self._header_changes([change for change in entry if change.side == "response"], headers, response)
+        shown = [line for header in response.values() for line in header.lines()]
         if site.http3:
             # A location with headers of its own does not inherit those of the server.
-            response += ["proxy_hide_header Alt-Svc;", self._alt_svc(site)]
+            shown += ["proxy_hide_header Alt-Svc;", self._alt_svc(site)]
         tls = self._tls_to_server(service)
         lines += [f"proxy_set_header {name} {value};" for name, value in headers.items()]
-        lines += list(dict.fromkeys(response))
+        lines += list(dict.fromkeys(shown))
         if backend.compression:
             types = protection.COMPRESSED_TYPES.replace("text/html ", "")
             lines += ["gzip on;", "gzip_proxied any;", "gzip_vary on;", f"gzip_types {types};"]
@@ -344,7 +383,8 @@ class Writer:
                 catch_all = route.service
                 break
             # Regular expressions are tried one after the other, the first match wins.
-            pattern = "^" + re.escape(route.path) + ("" if route.prefix else "$")
+            # Applications often take several slashes for one, a rule has to as well.
+            pattern = "^" + re.escape(route.path).replace("/", "/+") + ("" if route.prefix else "$")
             lines += [
                 f"location ~* {_pattern(pattern)} {{",
                 *(f"    {line}" for line in self.service(route.service, site)), "}",
@@ -396,7 +436,8 @@ class Writer:
         ]
         known = host and not host.startswith("*.")
         answers = [for_host(answer, host) for answer in site.answers] if known else site.answers
-        answers = [answer for answer in answers if answer]
+        # Without their checks of the name some may have become the same.
+        answers = list(dict.fromkeys(answer for answer in answers if answer))
         for answer in answers:
             lines += self.answer(answer)
         if site.native:
@@ -457,6 +498,15 @@ class Writer:
         names = []
         for route in site.passthrough:
             port = passthrough_port(route.id)
+            for other in [*self.plan.sites, *self.plan.streams]:
+                if (
+                    other.frontend.bind_port == port and other.frontend.mode != "udp"
+                    and bind_addresses_overlap("127.0.0.1", other.frontend.bind_address)
+                ):
+                    raise ValueError(
+                        f"Port 127.0.0.1:{port} is needed by passthrough '{route.name}' itself and "
+                        f"conflicts with frontend '{other.frontend.name}'"
+                    )
             lines += [
                 f"upstream rpm_pt_tls_{route.id} {{", f"    server 127.0.0.1:{port};", "}",
                 "server {", f"    listen 127.0.0.1:{port} proxy_protocol;",
@@ -540,6 +590,7 @@ class Writer:
         frontend, lines = stream.frontend, []
         if not stream.services:
             return []
+        refuse_unchecked(stream)
         if frontend.rdp:
             return self.computers(stream)
         if len(stream.certificates) > 1:
@@ -550,7 +601,10 @@ class Writer:
         source = "$ssl_server_name" if stream.tls else "$ssl_preread_server_name"
         first: dict[str, Service] = {}
         for route in stream.routes:
-            first.setdefault(route.host, route.service)
+            # The map prefers the more exact name, HAProxy the rule that comes first.
+            first.setdefault(route.host, next(
+                item.service for item in stream.routes if names_match(item.host, route.host)
+            ))
         default = target(stream.default) if stream.default else NOWHERE
         lines += [
             *stream_log(frontend, variable), f"map {source} {variable} {{", "    hostnames;", f"    default {default};",
@@ -590,12 +644,20 @@ class Writer:
             *(f"    {line}" for text in (service.native, stream.native) for line in text.splitlines()), "}", "",
         ]
 
+    def streamed(self) -> list[Service]:
+        """TCP and UDP services, and those for websites that a TCP entry leads to."""
+        used = {service.name for stream in self.plan.streams for service in stream.services}
+        return [
+            service for service in self.plan.services.values()
+            if service.backend.mode != "http" or service.name in used
+        ]
+
     def gates(self) -> list[str]:
-        """TCP services that only some networks may reach."""
+        """Services behind TCP entries that only some networks may reach."""
         lines = []
-        for service in self.plan.services.values():
+        for service in self.streamed():
             backend = service.backend
-            if backend.mode != "tcp" or not backend.networks or not service.servers:
+            if backend.mode == "udp" or not backend.networks or not service.servers:
                 continue
             lines += [
                 f"geo $rpm_net_{backend.id} {{", "    default 0;",
@@ -614,10 +676,14 @@ def _indent(lines: list[str]) -> list[str]:
     return [f"    {line}" if line else "" for line in lines]
 
 
-LOG_FORMAT = """log_format rpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$rpm_fe","be":"$rpm_be",'
+# A visitor chooses these. Longer than a datagram, the whole line would be lost.
+LOG_FORMAT = """map $http_user_agent $rpm_log_ua { "~^(?<rpm_cut_ua>.{0,300})" $rpm_cut_ua; }
+map $http_host $rpm_log_host { "~^(?<rpm_cut_host>.{0,260})" $rpm_cut_host; }
+map $request_uri $rpm_log_uri { "~^(?<rpm_cut_uri>.{0,2000})" $rpm_cut_uri; }
+log_format rpm escape=json '{"type":"http","ip":"$remote_addr","fe":"$rpm_fe","be":"$rpm_be",'
     '"to":"$upstream_addr","tls":"$https","status":"$status","bytes":"$bytes_sent","time":"$request_time",'
-    '"wait":"$upstream_header_time","http":"$server_protocol","host":"$http_host","ua":"$http_user_agent","method":"$request_method",'
-    '"path":"$request_uri"}';""".splitlines()
+    '"wait":"$upstream_header_time","http":"$server_protocol","host":"$rpm_log_host","ua":"$rpm_log_ua","method":"$request_method",'
+    '"path":"$rpm_log_uri"}';""".splitlines()
 LOG_TARGET = "syslog:server=127.0.0.1:8403,nohostname,tag=rpm"
 ACCESS_LOG = f"access_log {LOG_TARGET} rpm;"
 
@@ -641,13 +707,13 @@ def generate(plan: Plan) -> str:
     http_services = [service for service in plan.services.values() if service.backend.mode == "http"]
     http = [
         "default_type application/octet-stream;",
-        # Without sites its variables would be unknown.
-        *([*LOG_FORMAT, ACCESS_LOG] if sites else []),
         "server_tokens off;", "merge_slashes off;", "underscores_in_headers on;", "root /var/empty;",
         "client_max_body_size 0;", f"client_header_timeout {client};", f"client_body_timeout {client};",
         f"send_timeout {client};", f"keepalive_timeout {client};", "large_client_header_buffers 8 32k;",
         "server_names_hash_max_size 4096;", "server_names_hash_bucket_size 256;",
         "map_hash_max_size 4096;", "map_hash_bucket_size 256;", "variables_hash_max_size 4096;",
+        # After the sizes for maps. Without sites its variables would be unknown.
+        *([*LOG_FORMAT, ACCESS_LOG] if sites else []),
         "proxy_headers_hash_max_size 1024;", "proxy_headers_hash_bucket_size 128;",
         "proxy_http_version 1.1;", "proxy_buffering off;", "proxy_request_buffering off;", "proxy_buffer_size 32k;",
         "proxy_buffers 8 32k;",
@@ -664,6 +730,8 @@ def generate(plan: Plan) -> str:
         # Applications must never see the pass that opens all the others.
         http += [
             "map $http_cookie $rpm_cookie {", "    default $http_cookie;",
+            # A map replaces one pass only. Honest browsers never send two.
+            f'    "~(?:^|;)\\\\s*{passes.COOKIE}=.*;\\\\s*{passes.COOKIE}=" "";',
             f'    "~^(?<rpm_before>(?:.*;\\\\s*)?){passes.COOKIE}=[^;]*(?:;\\\\s*(?<rpm_after>.*))?$" $rpm_before$rpm_after;', "}",
         ]
     http += writer.maps
@@ -671,7 +739,7 @@ def generate(plan: Plan) -> str:
         f"limit_req_zone $binary_remote_addr zone=rpm_rate_{service.backend.id}:2m rate={service.backend.rate_limit}r/m;"
         for service in http_services if service.backend.rate_limit
     ]
-    http += ["", *(line for service in http_services for line in writer.upstream(service)), *sites]
+    http += ["", *(line for service in http_services for line in writer.upstream(service, True)), *sites]
 
     if any(site.http3 for site in plan.sites):
         # With HTTP/3 the name only arrives as :authority, which leaves $http_host empty.
@@ -680,7 +748,13 @@ def generate(plan: Plan) -> str:
             "map $http_host $rpm_host {", "    '' $rpm_authority;", "    default $http_host;", "}",
         ]
 
-    streams = [service for service in plan.services.values() if service.backend.mode != "http"]
+    streams = writer.streamed()
+    for services in (http_services, streams):
+        names: dict[str, str] = {}
+        for service in services:
+            other = names.setdefault(service.name.lower(), service.name)
+            if other != service.name:
+                raise ValueError(f"nginx cannot tell '{other}' and '{service.name}' apart; rename one of these services")
     dispatchers = [line for site in plan.sites if site.passthrough for line in writer.dispatcher(site)]
     listeners = [
         line for stream in plan.streams
@@ -698,7 +772,7 @@ def generate(plan: Plan) -> str:
             "stream {", *_indent([
                 "map_hash_bucket_size 256;", "ssl_protocols TLSv1.2 TLSv1.3;",
                 BLOCKED_STREAM, "",
-                *(line for service in streams for line in writer.upstream(service)), *writer.gates(),
+                *(line for service in streams for line in writer.upstream(service, False)), *writer.gates(),
                 *dispatchers, *listeners,
             ]), "}", "",
         ]
@@ -718,7 +792,7 @@ def generate_datagrams(plan: Plan) -> str:
         "pid /run/reverse-proxy-udp.pid;", "error_log stderr warn;",
         "events {", f"    worker_connections {connections};", "}",
         "stream {", *_indent([
-            BLOCKED_STREAM, *(line for service in used.values() for line in writer.upstream(service)), *listeners,
+            BLOCKED_STREAM, *(line for service in used.values() for line in writer.upstream(service, False)), *listeners,
         ]), "}", "",
     ])
 

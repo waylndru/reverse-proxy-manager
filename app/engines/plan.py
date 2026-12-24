@@ -13,7 +13,7 @@ from .. import models, protection
 from ..topology import (
     RDP_TIMEOUT, Topology, backend_tls_options, collect, frontend_certificates, get_global_defaults, rdp_ways,
 )
-from .extras import ALWAYS, Answer, Extras, Test, milliseconds, negate, translate
+from .extras import ALWAYS, Answer, Extras, HeaderChange, Test, milliseconds, negate, translate
 
 CADDY_UDP_TIMEOUT = 30  # seconds; fixed in caddy-l4
 ACME_PREFIX = "/.well-known/acme-challenge/"
@@ -149,6 +149,27 @@ class Stream:
         return list({service.name: service for service in found}.values())
 
 
+def entry_headers(site: Site, service: Service) -> list[HeaderChange]:
+    """Directives of the entry point run before the service, which has the last word on who signed in."""
+    own: set[str] = set()
+    if service.backend.sso:
+        own |= {name.lower() for name in ("Remote-User", *protection.lookalikes("Remote-User"))}
+    if service.backend.auth_credentials:
+        own.add("authorization")
+    return [change for change in site.extras.headers if change.side == "response" or change.name.lower() not in own]
+
+
+def refuse_unchecked(stream: Stream) -> None:
+    """A TCP entry passes everything on, so rules about requests would silently not apply."""
+    for service in stream.services:
+        backend = service.backend
+        if backend.mode == "http" and (service.asks or backend.rate_limit or service.page):
+            raise ValueError(
+                f"'{stream.frontend.name}' is a TCP entry point and cannot check the visitors of "
+                f"'{backend.name}'; use an HTTP entry point for this service"
+            )
+
+
 @dataclass
 class Plan:
     values: dict
@@ -219,7 +240,7 @@ def build(db: Session, engine: str) -> Plan:
     from . import supports_http3
 
     quic = supports_http3(engine)
-    topology = collect(db)
+    topology = collect(db, engine)
     values = get_global_defaults(db)
     portal = protection.portal_settings(values)
     plan = Plan(values, portal, {})
@@ -235,6 +256,18 @@ def build(db: Session, engine: str) -> Plan:
             plan.note("different", "sticky", backend.name)
         if backend.mode == "udp" and engine == "caddy" and backend.udp_timeout != CADDY_UDP_TIMEOUT:
             plan.note("different", "udp_timeout", backend.name)
+    plain: dict[int, Service] = {}
+
+    def behind(identifier: int | None, tls: bool) -> Service | None:
+        """The service as this entry sees it: "ssl_fc" in its directives asks for the kind of entry."""
+        service = plan.services.get(identifier)
+        if tls or not service or "ssl_fc" not in (service.backend.extra_config or ""):
+            return service
+        if identifier not in plain:
+            backend = service.backend
+            plain[identifier] = Service(backend, *_extras(plan, backend, engine, tls=False, mode=backend.mode))
+        return plain[identifier]
+
     for key in ("global_extra", "defaults_extra"):
         for line in (values.get(key) or "").splitlines():
             if line.strip():
@@ -247,18 +280,20 @@ def build(db: Session, engine: str) -> Plan:
         certificates, default_id = frontend_certificates(frontend) if tls else ([], None)
         default_certificate = next((item for item in certificates if item.id == default_id), None)
         rules = sorted(frontend.routing_rules, key=lambda rule: (rule.priority, rule.id))
-        default = plan.services.get(frontend.default_backend_id)
+        default = behind(frontend.default_backend_id, tls)
         if frontend.mode == "udp" and engine == "caddy" and frontend.bind_address in {"*", "0.0.0.0", "::"}:
             plan.note("different", "udp_address", frontend.name)
         if frontend.mode in {"tcp", "udp"}:
             extras, native = _extras(plan, frontend, engine, tls=tls, mode="tcp")
             routes = [
-                Route(plan.services[rule.backend_id], host=rule.match_value.lower())
+                Route(behind(rule.backend_id, tls), host=rule.match_value.lower())
                 for rule in rules if rule.backend_id in plan.services
             ]
             for service in [*(route.service for route in routes), default] if frontend.rdp else ():
                 if service:
                     service.extras.timeouts.setdefault("tunnel", milliseconds(RDP_TIMEOUT))
+            if engine == "caddy" and routes and default and not frontend.rdp and not tls:
+                plan.note("different", "speaks_first", frontend.name)
             plan.streams.append(Stream(
                 frontend, certificates, default_certificate, extras, native, routes, default
             ))
@@ -301,9 +336,9 @@ def build(db: Session, engine: str) -> Plan:
             passthrough=passthrough,
             routes=[
                 Route(
-                    plan.services[rule.backend_id],
+                    behind(rule.backend_id, tls),
                     host=(rule.match_value if rule.rule_type in {"host", "sni"} else rule.match_host or "").lower(),
-                    path=rule.match_value if rule.rule_type in {"path", "path_prefix"} else "",
+                    path=protection.plain_path(rule.match_value) if rule.rule_type in {"path", "path_prefix"} else "",
                     prefix=rule.rule_type == "path_prefix",
                 )
                 for rule in rules if rule.backend_id in plan.services

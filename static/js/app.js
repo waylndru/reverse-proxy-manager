@@ -1,7 +1,7 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
-import { useState, useEffect, useRef, Icon, Lamp, Button, Action, Toasts, ConfirmHost, Text, Field, confirmAction } from './ui.js';
-import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, connect, disconnect, language, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
+import { useState, useEffect, useRef, Icon, Lamp, Action, Toasts, ConfirmHost, Text, Field, Form, Submit } from './ui.js';
+import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
@@ -50,15 +50,15 @@ function Login() {
   };
   return html`<main class="login"><svg class="login-lines" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <g fill="none" stroke-width="16" stroke-linejoin="round">${[[0, 370, 60], [5, 390, 220], [6, 410, 560], [9, 430, 720]].map(([line, y, end]) => html`<path style=${{ stroke: `var(--line-${line})` }} d=${`M600 ${y}H${800 - Math.abs(400 - y) * 0.42}L${800 - Math.abs(400 - y) * 0.42 + Math.abs(end - y)} ${end}H1300M600 ${y}H${400 + Math.abs(400 - y) * 0.42}L${400 + Math.abs(400 - y) * 0.42 - Math.abs(end - y)} ${end}H-100`} />`)}</g></svg>
-    <form onSubmit=${event => { event.preventDefault(); submit(); }}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>Reverse Proxy Manager</h1>
+    <${Form} onSubmit=${submit}><img src="/static/icon.svg" width="52" height="52" alt="" /><h1>Reverse Proxy Manager</h1>
     ${!store.configured ? html`<p>${t('Create the owner account on the server first:')}</p><pre>sudo reverse-proxy-managerctl user create</pre>` : step === 'code' ? html`
     <p>${t('Type the code from your phone. A recovery code works too.')}</p>
     <${Field} label=${t('Code from the phone')} error=${error}><${Text} key="code" class="code-input" inputmode="numeric" autocomplete="one-time-code" value=${form.code} onInput=${code => setForm({ ...form, code })} autofocus required /><//>
-    <button class="button primary" type="submit">${t('Sign in')}</button><button type="button" class="link" onClick=${() => { setStep('password'); setError(''); }}>${t('Back')}</button>` : html`
+    <${Submit}>${t('Sign in')}<//><button type="button" class="link" onClick=${() => { setStep('password'); setError(''); }}>${t('Back')}</button>` : html`
     <${Field} label=${t('User name')}><${Text} value=${form.username} onInput=${username => setForm({ ...form, username })} autocomplete="username" autofocus required /><//>
     <${Field} label=${t('Password')} error=${error}><${Text} type="password" value=${form.password} onInput=${password => setForm({ ...form, password })} autocomplete="current-password" required /><//>
-    <button class="button primary" type="submit">${t('Sign in')}</button>`}
-  </form></main>`;
+    <${Submit}>${t('Sign in')}<//>`}
+  <//></main>`;
 }
 
 function PendingBanner() {
@@ -67,14 +67,17 @@ function PendingBanner() {
   const pending = changes?.pending;
   useEffect(() => {
     if (!pending) return undefined;
+    let asked = 0, asking = false;
     const timer = setInterval(() => {
       tick(value => value + 1);
-      if (pending.deadline * 1000 + 3000 < Date.now()) refreshReview().catch(() => {});
+      if (asking || serverNow() < pending.deadline * 1000 + 3000 || Date.now() - asked < 5000) return;
+      asking = true;
+      refreshReview().catch(() => {}).finally(() => { asking = false; asked = Date.now(); });
     }, 1000);
     return () => clearInterval(timer);
   }, [pending?.deadline]);
   if (!pending) return null;
-  const left = Math.max(0, Math.ceil(pending.deadline - Date.now() / 1000));
+  const left = Math.max(0, Math.ceil(pending.deadline - serverNow() / 1000));
   return html`<div class="pending" role="alert"><strong class="countdown">${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}</strong>
     <p>${t('The new configuration is running. Check your sites and keep it, or the previous one comes back.')}</p>
     <${Action} onClick=${async () => { await attempt(() => api('/changes/rollback', 'POST'), t('The previous configuration is back')); await refreshReview(); }}>${t('Undo now')}<//>
@@ -83,6 +86,7 @@ function PendingBanner() {
 
 function ChangeStatus() {
   const { changes, live } = store;
+  if (!store.connected) return html`<span class="change-status bad" role="status"><${Lamp} state="bad" />${t('No connection to the manager')}</span>`;
   if (live && live.ts && !live.ok && !neverApplied()) return html`<a class="change-status bad" href="#/settings"><${Lamp} state="bad" />${t('{engine} is not answering')}</a>`;
   if (!changes) return null;
   if (changes.pending) return html`<a class="change-status warn" href="#/changes"><${Lamp} state="warn" />${t('Waiting for confirmation')}</a>`;
@@ -97,12 +101,14 @@ function Palette({ onClose }) {
   const ref = useRef(null);
   useEffect(() => { ref.current.showModal(); }, []);
   const go = hash => () => { location.hash = hash; };
+  const { theme } = document.documentElement.dataset;
+  const dark = theme ? theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   const items = [
     ...PAGES.map(([id, name]) => ({ kind: t('Page'), name: t(name), run: go(`#/${id}`) })),
     { kind: t('Action'), name: t('Publish a service'), run: go('#/services/new') },
     { kind: t('Action'), name: t('Open a port'), run: go('#/services/port') },
     { kind: t('Action'), name: t('Add a remote desktop'), run: go('#/services/rdp') },
-    { kind: t('Action'), name: document.documentElement.dataset.theme === 'dark' ? t('Day colours') : t('Night colours'), run: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
+    { kind: t('Action'), name: dark ? t('Day colours') : t('Night colours'), run: () => setTheme(dark ? 'light' : 'dark') },
     ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
     ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),
     ...store.frontends.map(frontend => ({ kind: t('Entry point'), name: frontend.name, extra: `:${frontend.bind_port}`, run: go(`#/entries/${frontend.id}`) })),
@@ -190,7 +196,8 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && store.user) { connect(); refresh().catch(() => {}); }
 });
 export async function signOut() {
-  await attempt(() => api('/auth/logout', 'POST'));
+  // A failed request leaves the session open, so it must not look closed.
+  if (!await attempt(() => api('/auth/logout', 'POST'))) return;
   disconnect();
   update({ user: null });
 }

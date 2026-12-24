@@ -35,6 +35,16 @@ for (const [file, source] of sources) {
   }
 }
 
+// What is imported and never used only makes the page heavier. Words inside texts and comments do not count.
+for (const [file, source] of sources) {
+  const code = source.replace(/^(?:import|export) .* from .*$/gm, '').replace(/(^|\s)\/\/ .*$/gm, '').replace(/'(?:[^'\\\n]|\\.)*'/g, "''");
+  for (const [, first, names = ""] of source.matchAll(/^import (?:(\w+)(?:, )?)?(?:\{([^}]*)\})? from/gm)) {
+    for (const name of [first, ...names.split(",")].map(item => item?.trim()).filter(Boolean)) {
+      if (!new RegExp(`\\b${name}\\b`).test(code)) problems.push(`${file}: ${name} is imported and not used`);
+    }
+  }
+}
+
 // A click on the text of a label presses the first button inside it.
 for (const [file, source] of sources) {
   for (const [, attributes, inner] of source.matchAll(/<\$\{Field\}((?:[^>]|=>)*)>((?:(?!<\/\/>)[\s\S]){0,400})/g)) {
@@ -49,10 +59,20 @@ for (const [file, source] of sources) {
     if (!(text in ru)) problems.push(`${file}: no Russian text for "${text}"`);
   }
 }
+const others = [...sources].filter(([file]) => !file.endsWith("ru.js")).map(([, source]) => source).join("\n");
 for (const [english, russian] of Object.entries(ru)) {
+  if (!others.includes(`'${english}'`)) problems.push(`the text "${english}" is translated and not used`);
   if (holes(english) !== holes(russian)) problems.push(`placeholders differ in "${english}"`);
   if (english.includes("|") && russian.split("|").length !== 3) problems.push(`three plural forms needed for "${english}"`);
 }
+
+// The page Assistants names every tool in words of its own.
+const tools = [...fs.readFileSync("app/assistant.py", "utf8").matchAll(/^@tool\([\s\S]*?\ndef (\w+)/gm)].map(match => match[1]);
+const words = sources.get(path.join(root, "pages/assistants.js")).match(/const TOOLS = \{([\s\S]*?)\n\};/)?.[1] || "";
+const described = new Map([...words.matchAll(/(\w+): '([^']*)'/g)].map(match => match.slice(1)));
+if (!tools.length) problems.push("no tools found in app/assistant.py");
+for (const name of tools) if (!(described.get(name) in ru)) problems.push(`static/js/pages/assistants.js: TOOLS has no translated text for ${name}`);
+for (const name of described.keys()) if (!tools.includes(name)) problems.push(`static/js/pages/assistants.js: TOOLS describes ${name}, which does not exist`);
 if (problems.length) {
   console.error(problems.join("\n"));
   process.exit(1);

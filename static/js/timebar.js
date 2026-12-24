@@ -1,7 +1,7 @@
 // Looking back: the last day of the network under the map.
 import { html, useEffect, useMemo, useState, Icon, Button } from './ui.js';
 import { useWidth } from './charts.js';
-import { api, language, t, store, serviceState, titleOf } from './core.js';
+import { api, language, t, store, serviceState } from './core.js';
 
 const BROKEN = 0.95; // a single missed sample is not an outage
 const STEP_MS = 220;

@@ -30,15 +30,6 @@ function segments(values, x, y) {
 }
 const path = points => points.map(([x, y], index) => `${index ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join('');
 
-export function Sparkline({ values, height = 28, state = 'signal' }) {
-  const [ref, width] = useWidth(100);
-  const top = Math.max(...values.map(value => value || 0), 0.001);
-  const x = index => (index / Math.max(1, values.length - 1)) * width;
-  const y = value => height - 2 - (value / top) * (height - 5);
-  return html`<div ref=${ref} class="spark"><svg width=${width} height=${height} aria-hidden="true">
-    ${segments(values, x, y).map(points => html`<path class="chart-line ${state}" d=${path(points)} />`)}</svg></div>`;
-}
-
 /** series: [{ name, values, tone }], times in seconds. */
 export function LineChart({ times, series, format, height = 220, label }) {
   const [ref, width] = useWidth();

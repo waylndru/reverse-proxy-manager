@@ -233,6 +233,11 @@ def manage(name: str, server: str = "") -> None:
     time.sleep(1)
     assert page(address=own)[0] in {0, 403}, f"{name} lets a blocked client in"
     assert not ask_udp(own), f"{name} answers packets of a blocked client"
+    # HAProxy forgets its tables on a reload; the manager has to fill them again.
+    assert call("POST", "/api/changes/apply", {})["ok"]
+    time.sleep(1)
+    assert page(address=own)[0] in {0, 403}, f"{name} lets a blocked client in after a reload"
+    assert not ask_udp(own), f"{name} answers packets of a blocked client after a reload"
     call("DELETE", f"/api/guard/blocks/{own}")
     time.sleep(1)
     assert page(address=own)[0] == 200, f"{name} keeps the client out"

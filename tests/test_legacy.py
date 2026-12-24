@@ -109,6 +109,15 @@ class LegacyNameTests(unittest.TestCase):
             new = {f"data/{legacy.NEW_DATABASE}": b"anything"}
             self.assertIs(legacy.convert_copy(new), new)
 
+    def test_a_planted_link_is_replaced_and_not_followed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            foreign, path = Path(directory) / "foreign", Path(directory) / "haproxy.cfg"
+            foreign.write_text("kept")
+            path.write_text("old")
+            (Path(directory) / ".haproxy.cfg.renamed").symlink_to(foreign)
+            legacy._write(path, "new")
+            self.assertEqual((foreign.read_text(), path.read_text(), path.is_symlink()), ("kept", "new", False))
+
     def test_settings_of_the_service(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "environment"

@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Lamp, Action, Button, Note, Dialog, useLoad } from '../ui.js';
+import { html, useState, useEffect, Lamp, Action, Note, Dialog, useLoad } from '../ui.js';
 import { t, api, attempt, refresh, dateTime, toast } from '../core.js';
 
 const ABOUT = {
@@ -18,6 +18,7 @@ const NOTES = {
   http3: 'The installed build cannot do HTTP/3, visitors keep using HTTP/2',
   udp_timeout: 'Silent UDP clients are forgotten after 30 seconds, this cannot be changed',
   udp_address: 'UDP answers leave from the main address of this server; if clients use another one, enter it in the entry point',
+  speaks_first: 'Programs whose server speaks first (SMTP, MySQL, FTP) do not open on this TCP port; give them a port of their own',
   error: 'This cannot be translated',
 };
 const KINDS = { blocking: 'Stands in the way', different: 'Works differently', ignored: 'Will be left out' };
@@ -45,7 +46,7 @@ function Switching({ server, onClose }) {
     ${data && html`<${NoteList} notes=${data.notes} />${data.conflicts.map(conflict => html`<${Note} kind=${conflict.can_stop ? 'warn' : 'bad'}>${conflictText(conflict)}<//>`)}
       ${data.error && html`<${Note} kind="bad">${data.error}<//>`}
       ${!blocked && !data.notes.length && html`<${Note}>${t('Everything you have set up works on {name} the same way.', { name: server.label })}<//>`}`}
-    <footer class="form-foot"><${Action} onClick=${onClose}>${t('Cancel')}<//><${Button} kind="primary" disabled=${blocked} onClick=${choose}>${t('Show the changes')}<//></footer></div><//>`;
+    <footer class="form-foot"><${Action} onClick=${onClose}>${t('Cancel')}<//><${Action} kind="primary" disabled=${blocked} onClick=${choose}>${t('Show the changes')}<//></footer></div><//>`;
 }
 
 export function Engines() {

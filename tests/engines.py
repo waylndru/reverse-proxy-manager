@@ -364,6 +364,15 @@ def ask(port: int, host: str, path: str = "/", *, tls: bool = True, sni: str | N
     return result
 
 
+def upload(port: int, host: str, tls: bool) -> bool | None:
+    """Whether a large file arrives whole; None where not even one byte gets to a server."""
+    body = os.urandom(3_000_000)
+    if not ask(port, host, "/upload", tls=tls, method="POST", body=b"x").get("sha"):
+        return None  # sent to HTTPS, or a visitor has to sign in first
+    answer = ask(port, host, "/upload", tls=tls, method="POST", body=body)
+    return answer.get("sha") == hashlib.sha256(body).hexdigest()[:12]
+
+
 def talk(port: int, sni: str | None, source: str = "127.0.0.1") -> str:
     try:
         with connect(port, sni, source) as connection:
@@ -500,8 +509,10 @@ def http3(engine: str, port: int, hosts: list[str]) -> dict:
     try:
         import aioquic  # noqa: F401
     except ImportError:
+        print(f"   {engine}: HTTP/3 not compared, the package aioquic is missing")
         return {}
     if not engines.supports_http3(engine):
+        print(f"   {engine}: HTTP/3 not compared, this version does not have it")
         return {}
     result, compared = {}, ("status", "server", "path", "seen")
     for host in hosts:
@@ -555,6 +566,8 @@ def raw(lines: list[str], sni: str = "sso.example.com", source: str = "127.0.0.1
     for part in re.findall(rb'\{"server".*?"padding"', data):
         value = json.loads(part.rpartition(b",")[0] + b"}")
         names = {key: item for key, item in value["headers"].items() if key.replace("_", "-") in {"remote-user", "x-real-ip"} and item != "127.0.0.1"}
+        if passes.COOKIE in value["headers"].get("cookie", ""):
+            names["cookie"] = passes.COOKIE  # whoever has it could sign in as the visitor
         reached.append(f"{value['server']} {value['path']} {names or ''}".strip())
     return " + ".join(reached) or "kept out"
 
@@ -583,6 +596,16 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
         "manager's own headers": [
             "GET /x HTTP/1.1", host, "X-Rpm-Uri: /public/", "X-Rpm-Host: plain.example.com", "X-Rpm-Service: 1", "X-Rpm-User: anna", "X-Rpm-Method: GET", end,
         ],
+        **{
+            f"passes to another service {number}": ["GET /x HTTP/1.1", f"Host: {name}.example.com", *(f"Cookie: {line}" for line in lines), end]
+            for number, (name, lines) in enumerate((name, lines) for name in ("app", "plain") for lines in (
+                (f"{pass_cookie}; {other_cookie}",), (f"{other_cookie}; a=1; {pass_cookie}; b=2",), (pass_cookie, other_cookie),
+                (f"{pass_cookie}; {pass_cookie}; {pass_cookie}",), (f'a="x; {pass_cookie}"',), (f"a=1;{pass_cookie};{other_cookie}",),
+            ))
+        },
+        **{f"rule {path}": [f"GET {path} HTTP/1.1", "Host: app.example.com", end] for path in (
+            "/%61pi/x", "//api/x", "/x/../api/x", "/x/%2e%2e/API/x", "/./api/x", "/api%2fx", "/%2561pi/../api/x", "/%41PI/x", "/%zz/../api/x",
+        )},
         "two passes": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}; {pass_cookie}", end],
         "two passes turned": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}; {other_cookie}", end],
         "two cookie lines": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}", f"Cookie: {pass_cookie}", end],
@@ -606,6 +629,7 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
     result["attack: smuggled by encoding"] = raw(
         ["POST /public/ok HTTP/1.1", host, "Content-Length: 4", "Transfer-Encoding: xchunked", "Transfer-Encoding : chunked"], more="0\r\n\r\n" + hidden)
     result["attack: name of an open service, encrypted for another"] = raw(["GET /x HTTP/1.1", host, end], sni="plain.example.com")
+    ordinary = raw(["GET /x HTTP/1.1", "Host: app.example.com", end]).split(":")[0].rpartition(".")[0]
     # Servers read odd requests differently; what counts is that nobody gets where they must not be.
     closed = {
         raw([f"GET {path} HTTP/1.1", f"Host: {name}.example.com", *more, end], source=OUTSIDE).split(":")[0]
@@ -620,7 +644,8 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
             server, _, rest = one.partition(" ")
             path, _, names = rest.partition(" ")
             signed_in = pass_cookie in "".join(tries.get(name.removeprefix("attack: "), []))
-            if re.search(r"root|6\.6\.6\.6", names) or server.split(":")[0] in closed and path not in open_paths and not signed_in:
+            misled = name.startswith("attack: rule ") and server.startswith(f"{ordinary}.")
+            if misled or re.search(rf"root|6\.6\.6\.6|{passes.COOKIE}", names) or server.split(":")[0] in closed and path not in open_paths and not signed_in:
                 through[name] = reached
     return {"closed services": len(closed), "attacks": len(result), "attacks that got through": through}
 
@@ -654,10 +679,8 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
             if tls:
                 result[f"{port} {host} certificate"] = certificate(port, host)
             result[f"{port} {host} HEAD"] = ask(port, host, tls=tls, method="HEAD")
-        body = os.urandom(3_000_000)
         host = sorted(hosts)[0] if hosts else "x.example.com"
-        answer = ask(port, host, "/upload", tls=tls, method="POST", body=body)
-        result[f"{port} upload arrives"] = answer.get("sha") in {None, hashlib.sha256(body).hexdigest()[:12]}
+        result[f"{port} upload arrives"] = upload(port, host, tls)
         for route in db.query(models.PassthroughRoute).filter_by(frontend_id=frontend.id, enabled=True):
             own = next((name for name in names if name), host)
             result[f"{port} other name on an open connection"] = ask(port, route.domains[0], tls=tls, sni=own)
@@ -823,6 +846,15 @@ def main() -> None:
         process, _text = start(engine, db)
         started = time.monotonic()
         results[engine] = battery(engine, db, not folder, *cookies)
+        if not folder:
+            for name, size in (("x", 1), ("long", 7000)):
+                raw([f"GET /log-{name}?{'q' * size} HTTP/1.1", "Host: app.example.com", "User-Agent: " + "\x80" * size, "Connection: close"])
+            until = time.monotonic() + 10
+            while (missing := {"/log-x", "/log-long"} - {item.get("path") for item in receiver.entries}) and time.monotonic() < until:
+                time.sleep(0.1)
+            if missing:
+                failed = True
+                print(f"\n{engine}: requests that nobody would see in the log: {missing}")
         logged = len(receiver.entries)
         process.terminate()
         process.wait(20)
@@ -833,6 +865,10 @@ def main() -> None:
         if results[engine].get("attacks that got through") or results[engine].get("closed services", 3) != 3:
             failed = True
             print(f"\n{engine}: {json.dumps(results[engine]['attacks that got through'], indent=1)}")
+        # Refused by all three would look like the same answer.
+        for name in [name for name, value in results[engine].items() if name.endswith("upload arrives") and value is False]:
+            failed = True
+            print(f"\n{engine}: {name}: no")
         # Differences between HTTP/3 and HTTP/2 of one server.
         for name in [name for name in results[engine] if name.startswith("h3 ")]:
             failed = True

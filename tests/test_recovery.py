@@ -1,15 +1,20 @@
 """Crashes, power failures, full disks and damaged files."""
 
+import asyncio
 import contextlib
 import io
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app import changes, database, journal, restore, watch
+from app import changes, database, dns, engines, journal, main, restore, runtime, storage, watch
+from app.engines import applied, haproxy
+from app.privileged import PrivilegedOperationError
 from app.routes import certificates
 from tests.test_privileged_certificates import helper
 from tests.test_seams import SeamFixture
@@ -24,6 +29,7 @@ class InterruptedChangeTests(SeamFixture):
             patch.object(changes, "run_helper", return_value=""),
             patch.object(changes.runtime, "sync"),
             patch.object(changes.dns, "follow", return_value=[]),
+            patch.object(changes.dns, "forget", return_value=[]),
             patch("builtins.print"),
         ):
             patcher.start()
@@ -66,6 +72,32 @@ class InterruptedChangeTests(SeamFixture):
         with patch.object(changes, "_roll_back", side_effect=OSError("no space")), self.assertRaises(OSError):
             changes.recover()
         self.assertEqual(restore.interrupted()["newest"], before)
+        self.assertNotIn("haproxy_20260102_000000_000001.cfg", restore.interrupted()["known"])
+
+    def test_the_copy_is_found_when_the_clock_was_set_back(self):
+        self.names = {"haproxy_20270101_000000_000001.cfg"}
+        self.interrupted()
+        self.names.add("haproxy_20260102_000000_000001.cfg")
+        with patch.object(changes, "_roll_back", return_value=(True, "")) as roll_back:
+            changes.recover()
+        self.assertEqual(roll_back.call_args.args[0], "haproxy_20260102_000000_000001.cfg")
+
+    def test_a_mark_of_the_previous_release_is_understood(self):
+        restore.APPLYING_PATH.write_text(json.dumps({"newest": "20260101_000000_000001.cfg", "process": "1 1"}))
+        self.names.add("haproxy_20260102_000000_000001.cfg")
+        with patch.object(changes, "_roll_back", return_value=(True, "")) as roll_back:
+            changes.recover()
+        self.assertEqual(roll_back.call_args.args[0], "haproxy_20260102_000000_000001.cfg")
+
+    def test_two_processes_do_not_install_at_the_same_time(self):
+        self.interrupted()
+        mark = json.dumps(json.loads(restore.APPLYING_PATH.read_text()) | {"process": restore._process(1)})
+        restore.APPLYING_PATH.write_text(mark)
+        with self.assertRaisesRegex(ValueError, "right now"), restore.in_progress():
+            self.fail("entered")
+        self.assertEqual(restore.APPLYING_PATH.read_text(), mark)
+        self.assertEqual(restore._installing, 0)
+        self.assertEqual(changes.put_back(), "")
 
     def test_work_of_another_process_is_left_alone(self):
         self.interrupted()
@@ -126,6 +158,195 @@ class InterruptedChangeTests(SeamFixture):
             self.assertEqual(watch._only_applied(items), items[:1])
 
 
+class InstallationTests(SeamFixture):
+    """A real apply with a stand-in for the root helper."""
+
+    def setUp(self):
+        super().setUp()
+        self.live, self.backups = self.folder / "haproxy.cfg", self.folder / "backups"
+        self.backups.mkdir()
+        self.answers, self.count, self.locked = [], 0, []
+        for patcher in (
+            patch.object(haproxy, "CONFIG", str(self.live)),
+            patch.object(haproxy, "apply_and_reload_config", side_effect=self.install),
+            patch.object(engines, "WANTED", self.folder),
+            patch.object(engines, "CONFIGS", {name: self.folder / name for name in ("nginx", "caddy")}),
+            patch.object(engines, "conflicts", return_value=[]),
+            patch.object(engines, "is_running", return_value=True),
+            patch.object(storage, "BACKUP_DIR", self.backups),
+            patch.object(applied, "STATE_PATH", self.folder / "applied" / "state.json"),
+            patch.object(runtime, "CHOSEN_PATH", self.folder / "servers.json"),
+            patch.object(runtime, "sync"),
+            patch.object(changes, "run_helper", return_value=""),
+            patch.object(changes, "SessionLocal", lambda: contextlib.nullcontext(self.db)),
+            patch.object(dns, "follow", side_effect=self.follow),
+            patch.object(dns, "forget", return_value=[]),
+            patch("builtins.print"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(runtime._chosen.clear)
+        self.rule(self.shop, "shop.example.com")
+        self.apply()
+        self.old = self.live.read_text()
+        self.rule(self.api, "api.example.com")
+        dns.follow.reset_mock(), dns.forget.reset_mock(), changes.run_helper.reset_mock()
+
+    def install(self, config):
+        """Answers (accepted, whether the file is replaced all the same)."""
+        ok, replaced = self.answers.pop(0) if self.answers else (True, True)
+        if replaced:
+            self.count += 1
+            if self.live.exists():
+                (self.backups / f"haproxy_20260101_000000_{self.count:06}.cfg").write_bytes(self.live.read_bytes())
+            self.live.write_text(config)
+        return ok, "done" if ok else "no answer"
+
+    def follow(self, *_arguments):
+        def look():
+            free = changes.FRONTEND_WRITE_LOCK.acquire(blocking=False)
+            if free:
+                changes.FRONTEND_WRITE_LOCK.release()
+            self.locked.append(not free)
+
+        other = threading.Thread(target=look)
+        other.start()
+        other.join()
+        return [{"name": "api.example.com", "result": "created"}]
+
+    def apply(self, **options):
+        return changes.apply(self.db, check_sites=False, **options)
+
+    def names(self):
+        return {row["match_value"] for row in applied.tables()["routing_rules"]}
+
+    def test_a_failure_that_left_the_new_configuration_is_undone(self):
+        self.answers = [(False, True)]
+        with self.assertRaisesRegex(ValueError, "no answer The previous configuration is in place"):
+            self.apply()
+        self.assertEqual(self.live.read_text(), self.old)
+        self.assertEqual(self.names(), {"shop.example.com"})
+        self.assertFalse(restore.APPLYING_PATH.exists())
+        self.assertIsNone(changes.pending())
+
+    def test_the_mark_stays_while_the_helper_is_still_at_work(self):
+        self.answers = [(False, False)]
+        changes.run_helper.side_effect = PrivilegedOperationError("Another operation is running")
+        with patch.object(restore, "SLOW_SECONDS", -1), self.assertRaisesRegex(ValueError, "returns as soon as"):
+            self.apply()
+        self.assertTrue(restore.APPLYING_PATH.exists())
+        self.install("late")  # it was not dead
+        changes.run_helper.side_effect = None
+        changes._Guard().look()
+        self.assertEqual(self.live.read_text(), self.old)
+        self.assertFalse(restore.APPLYING_PATH.exists())
+
+    def test_a_refusal_changes_nothing(self):
+        runtime._chosen["shop/one"] = "maint"
+        self.answers = [(False, False)]
+        with self.assertRaisesRegex(ValueError, "^no answer$"):
+            self.apply()
+        changes.run_helper.assert_not_called()
+        self.assertEqual(runtime.server_state("shop", "one"), "maint")
+        self.assertFalse(restore.APPLYING_PATH.exists())
+        self.apply()
+        self.assertEqual(runtime.server_state("shop", "one"), "ready")
+
+    def test_a_rollback_without_an_answer_is_repeated(self):
+        self.apply(confirm_seconds=60)
+        self.answers = [(False, True)]
+        self.assertFalse(changes.roll_back_pending("time is over")[0])
+        self.assertIsNotNone(changes.pending())
+        self.assertTrue(changes.roll_back_pending("time is over")[0])
+        self.assertIn("shop.example.com", self.live.read_text())
+
+    def test_servers_of_others_return_with_the_previous_configuration(self):
+        self.apply(confirm_seconds=60)
+        backup = changes.pending()["backup"]
+        changes.run_helper.assert_not_called()
+        self.assertTrue(changes.roll_back_pending("time is over")[0])
+        changes.run_helper.assert_called_once_with("engine-give-back", json_input={"backup": backup}, timeout=150)
+
+    def test_the_start_after_a_crash_keeps_the_old_state(self):
+        config, _state = restore.generate_consistent(self.db)
+        with contextlib.suppress(KeyboardInterrupt), restore.in_progress():
+            self.install(config)
+            raise KeyboardInterrupt
+        restore.record_live_state_if_unchanged(self.db)
+        changes.recover()
+        self.assertEqual((self.live.read_text(), self.names()), (self.old, {"shop.example.com"}))
+        self.assertIsNotNone(changes.applied_state(self.old))
+
+    def test_a_name_leaves_the_dns_only_when_nothing_can_bring_it_back(self):
+        self.apply(confirm_seconds=60)
+        self.assertEqual(self.locked[-1], False)
+        dns.follow.assert_called_once()
+        dns.forget.assert_not_called()
+        self.assertTrue(changes.confirm())
+        [(_db, before, after)] = [call.args for call in dns.forget.call_args_list]
+        self.assertEqual([len(tables["routing_rules"]) for tables in (before, after)], [1, 2])
+
+    def test_an_undone_name_leaves_the_dns(self):
+        self.apply(confirm_seconds=60)
+        changes.roll_back_pending("changed my mind")
+        [(_db, before, after)] = [call.args for call in dns.forget.call_args_list]
+        self.assertEqual([len(tables["routing_rules"]) for tables in (before, after)], [2, 1])
+
+    def test_a_slow_dns_takes_nothing_from_the_time_to_decide(self):
+        def slow(*_arguments):
+            changes._wait_for_confirmation(changes.pending()["backup"], 1)
+            return [{"name": "api.example.com", "result": "created"}]
+
+        dns.follow.side_effect = slow
+        self.assertGreater(self.apply(confirm_seconds=60)["pending"]["deadline"], time.time() + 50)
+
+    def test_a_trial_begun_by_the_command_line_meanwhile_is_respected(self):
+        started = iter([None, {"backup": "x", "deadline": 0, "seconds": 0}])
+        with patch.object(changes, "pending", side_effect=lambda: next(started)), self.assertRaisesRegex(ValueError, "waiting"):
+            self.apply()
+        self.assertEqual(self.live.read_text(), self.old)
+        self.assertFalse(restore.APPLYING_PATH.exists())
+
+    def test_a_failed_recovery_does_not_keep_a_trial_from_ending(self):
+        self.apply(confirm_seconds=60)
+        changes._wait_for_confirmation(changes.pending()["backup"], 0)
+        changes.run_helper.side_effect = PrivilegedOperationError("cannot be recovered")
+        guard = changes._Guard()
+        guard.look()
+        self.assertIsNone(changes.pending())
+        self.assertEqual(self.names(), {"shop.example.com"})
+        self.assertFalse(guard.recovered)
+
+    def test_a_file_in_another_encoding_can_be_reviewed(self):
+        self.live.write_bytes(b"global\n# gr\xfc\xdfe\n")
+        found = changes.review(self.db)
+        json.dumps(found, ensure_ascii=False).encode("utf-8")
+        self.assertTrue(found["dirty"])
+        self.assertFalse(found["known"])
+
+    def test_names_of_passthrough_routes_can_be_read(self):
+        state = {"tables": {
+            "frontends": [{"id": 1, "enabled": 1}],
+            "passthrough_routes": [{"enabled": 1, "frontend_id": 1, "domains": '["mail.example.com"]'}],
+        }}
+        applied.STATE_PATH.write_text(json.dumps(state))
+        self.assertEqual(applied.tables()["passthrough_routes"][0]["domains"], ["mail.example.com"])
+        self.assertEqual(dns.published(applied.tables()), {"mail.example.com"})
+
+
+class EventLoopTests(unittest.TestCase):
+    def test_the_session_is_not_looked_up_on_the_event_loop(self):
+        threads = []
+        request = Mock(url=Mock(path="/api/services"), cookies={}, method="GET")
+
+        async def ask():
+            with patch.object(main.auth, "get_valid_session", side_effect=lambda *_: threads.append(threading.get_ident())):
+                return await main._authenticated(request, None)
+
+        self.assertEqual(asyncio.run(ask()).status_code, 401)
+        self.assertNotEqual(threads, [threading.get_ident()])
+
+
 class DamagedFileTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -171,7 +392,7 @@ class InterruptedSwitchTests(unittest.TestCase):
         self.mark = Path(folder.name) / "switching.json"
         self.config = Path(folder.name) / "haproxy.cfg"
         self.config.write_text("global\n")
-        self.active, self.log = set(), []
+        self.active, self.enabled, self.log = set(), {"reverse-proxy-nginx.service"}, []
 
         def run(command, **_options):
             action, units = command[1], command[2:]
@@ -182,7 +403,8 @@ class InterruptedSwitchTests(unittest.TestCase):
         for name, value in {
             "SWITCH_MARK": self.mark, "HAPROXY_CONFIG": self.config, "ENGINE_DIR": Path(folder.name),
             "exclusive_lock": contextlib.nullcontext, "run": run, "run_companion": Mock(),
-            "is_active": lambda unit: unit in self.active,
+            "is_active": lambda unit: unit in self.active, "is_enabled": lambda unit: unit in self.enabled,
+            "TAKEN_OVER": Path(folder.name) / "taken-over.json", "MASK_MARK": Path(folder.name) / "masked",
             "start_with_machine": lambda action, units: self.log.append((action, *units)),
         }.items():
             patcher = patch.object(helper, name, value)
@@ -202,6 +424,7 @@ class InterruptedSwitchTests(unittest.TestCase):
         self.assertIn(("enable", "haproxy.service"), self.log)
 
     def test_the_new_one_works_already(self):
+        self.enabled = {"haproxy.service"}
         self.assertEqual(self.recover({"reverse-proxy-nginx.service"}), {"reverse-proxy-nginx.service"})
         # Never a moment in which nothing would start with the machine.
         self.assertLess(self.log.index(("enable", "reverse-proxy-nginx.service")), self.log.index(("disable", "haproxy.service")))

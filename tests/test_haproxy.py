@@ -9,8 +9,9 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import models, protection, storage
+from app import engines, models, protection, storage
 from app.engines import haproxy
+from tests.test_privileged_certificates import helper
 
 
 class HAProxyConfigTests(unittest.TestCase):
@@ -101,6 +102,28 @@ class HAProxyConfigTests(unittest.TestCase):
         self.db.commit()
         with self.assertRaisesRegex(ValueError, "disabled backend"):
             haproxy.generate_config(self.db)
+
+    def test_text_with_special_characters_stays_one_word(self):
+        backend = self.db.query(models.Backend).filter_by(name="app").one()
+        backend.health_check, backend.health_check_uri = True, "/a'b#c\\d"
+        password = models.GlobalConfig(key="stats_pass", value="")
+        self.db.query(models.GlobalConfig).filter_by(key="stats_enabled").one().value = "true"
+        self.db.add(password)
+        for value in ("#Secret123", "hunter#2secret", "two words here", "back\\slash99", "sec\"ret'pass", "$HOME#${x}"):
+            password.value = value
+            self.db.commit()
+            words = [helper.tokenize(line) for line in haproxy.generate_config(self.db).splitlines()]
+            self.assertIn(["stats", "auth", f"admin:{value}"], words)
+            self.assertIn(["option", "httpchk", "GET", "/a'b"], words)
+        password.value = "ordinary$pass"
+        self.db.commit()
+        self.assertIn("    stats auth admin:ordinary$pass\n", haproxy.generate_config(self.db))
+
+    def test_own_lines_never_become_the_nginx_for_udp(self):
+        for key in ("global_extra", "defaults_extra"):
+            self.db.add(models.GlobalConfig(key=key, value="# note\n#udp note"))
+        self.db.commit()
+        self.assertEqual(haproxy.companion_config(haproxy.generate_config(self.db)), "")
 
     def test_rejects_duplicate_active_bind(self):
         self.db.add(
@@ -220,7 +243,7 @@ class HAProxyConfigTests(unittest.TestCase):
             acme_port=80,
             enabled=True,
         )
-        route.domains = ["mail.example.com", "autodiscover.example.com"]
+        route.domains = ["mail.example.com", "autodiscover.example.com", "*.pass.example.org"]
         self.db.add(route)
         self.db.commit()
 
@@ -233,6 +256,7 @@ class HAProxyConfigTests(unittest.TestCase):
         self.assertNotIn("bind *:443 ssl", outer)
         self.assertIn("mode tcp", outer)
         self.assertIn("req.ssl_sni -i mail.example.com", outer)
+        self.assertIn("req.ssl_sni -m end -i .pass.example.org", outer)
         self.assertIn(f"default_backend rpm_tls_terminate_{https.id}", outer)
         self.assertIn(
             f"bind 127.0.0.1:{18000 + https.id} accept-proxy ssl crt {test_certificate}",
@@ -254,6 +278,15 @@ class HAProxyConfigTests(unittest.TestCase):
         if shutil.which("haproxy") and os.environ.get("HAPROXY_TEST_CERT"):
             valid, output = haproxy.validate_config(config)
             self.assertTrue(valid, output)
+
+        self.assertIn(f"listen 127.0.0.1:{19000 + route.id} proxy_protocol;", engines.generate(self.db, "nginx"))
+        self.db.add(models.Frontend(
+            name="taken", bind_address="*", bind_port=19000 + route.id, mode="tcp", default_backend_id=backend.id, enabled=True,
+        ))
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, f"{19000 + route.id} is needed by passthrough 'mail'"):
+            engines.generate(self.db, "nginx")
+        haproxy.generate_config(self.db)
 
     def test_rejects_overlapping_passthrough_domains(self):
         certificate = models.Certificate(

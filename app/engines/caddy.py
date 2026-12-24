@@ -14,12 +14,29 @@ from ..certificate_sets import certificate_names
 from ..safety import every_depth
 from ..topology import target
 from .extras import ALWAYS, Answer, Condition, HeaderChange
-from .plan import ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream
+from .plan import (
+    ACME_ADDRESS, ACME_PREFIX, Plan, Service, Site, Stream, entry_headers, refuse_unchecked,
+)
 
 BINARY = "/usr/local/lib/reverse-proxy-manager/caddy"
 CERTIFICATES = "/etc/reverse-proxy-manager/caddy/certs"
 ADMIN = "unix//run/reverse-proxy-caddy/admin.sock"
 ACCESS_LOG = {"output": "net", "address": "udp/127.0.0.1:8403", "soft_start": True}
+# One entry is one datagram, and what does not fit is lost. Visitors choose these texts.
+LOG_ENCODER = {
+    "format": "filter", "wrap": {"format": "json"},
+    "fields": {
+        "request>headers": {"filter": "delete"}, "resp_headers": {"filter": "delete"},
+        **{
+            name: {"filter": "regexp", "regexp": f"(?s)^(.{{{size}}}).*$", "value": "${1}"}
+            for name, size in (
+                ("request>uri", 600), ("request>host", 300), ("request>method", 32),
+                ("request>tls>server_name", 300), ("ua", 300),
+            )
+        },
+    },
+}
+LOG_AGENT = {"handler": "log_append", "key": "ua", "value": "{http.request.header.User-Agent}"}
 SERVICE = "rpm_service"
 SERVERS = "rpm_servers"
 VARIABLES = {
@@ -116,6 +133,14 @@ def header_route(change: HeaderChange) -> dict:
     if change.side == "response":
         operation["deferred"] = True
     return _route([{"handler": "headers", change.side: operation}], matchers(change.when))
+
+
+def header_routes(changes: list[HeaderChange]) -> list[dict]:
+    """A response passes the handlers backwards, so the last change of a name has to stand first."""
+    answers = [change for change in changes if change.side == "response"]
+    if len({change.name.lower() for change in answers}) == len(answers):
+        return [header_route(change) for change in changes]
+    return [header_route(answers.pop() if change.side == "response" else change) for change in changes]
 
 
 def certificate_name(certificate) -> str:
@@ -279,17 +304,19 @@ class Writer:
             # Applications must never see the pass that opens all the others.
             routes += [
                 _route([{"handler": "headers", "request": {"replace": {"Cookie": [
-                    {"search_regexp": rf"^(.*;\s*)?{passes.COOKIE}=[^;]*(?:;\s*(.*))?$", "replace": "$1$2"},
+                    # Every copy: an application can add one of its own.
+                    {"search_regexp": rf";\s*{passes.COOKIE}=[^;]*", "replace": ""},
+                    {"search_regexp": rf"^\s*{passes.COOKIE}=[^;]*(?:;\s*|$)", "replace": ""},
                 ]}}}], [{"header": {"Cookie": [f"*{passes.COOKIE}=*"]}}]),
                 _route([{"handler": "headers", "request": {"delete": ["Cookie"]}}],
                        [{"vars": {"{http.request.header.Cookie}": [""]}}]),
             ]
-        routes += [header_route(change) for change in site.extras.headers]
+        routes += header_routes(entry_headers(site, service))
         if backend.forward_headers:
             routes.append(_route([{"handler": "headers", "request": {"set": {
                 "X-Real-IP": ["{http.request.remote.host}"],
             }, "delete": protection.lookalikes(*protection.FORWARDED)}}]))
-        routes += [header_route(change) for change in service.extras.headers]
+        routes += header_routes(service.extras.headers)
         if backend.security_headers:
             values = {
                 "X-Content-Type-Options": ["nosniff"], "X-Frame-Options": ["SAMEORIGIN"],
@@ -357,7 +384,8 @@ class Writer:
 
     def site(self, site: Site) -> dict:
         frontend = site.frontend
-        routes = [_route([answer_handler(answer)], matchers(answer.when), True) for answer in site.answers]
+        routes = [_route([LOG_AGENT])]
+        routes += [_route([answer_handler(answer)], matchers(answer.when), True) for answer in site.answers]
         if site.native:
             routes += adapt(site.native)
 
@@ -421,6 +449,7 @@ class Writer:
 
         The way back carries no PROXY line, because layer4 would then miss the end of the
         connection. The dispatcher looks after the allowed networks instead."""
+        refuse_unchecked(stream)
         frontend = stream.frontend
         routes = [_route([{"handler": "close"}], matchers(answer.when)) for answer in stream.extras.answers]
         if stream.native:
@@ -438,6 +467,7 @@ class Writer:
         frontend = stream.frontend
         if not stream.services:
             return None
+        refuse_unchecked(stream)
 
         def handlers(service: Service) -> list[dict]:
             result: list[dict] = []
@@ -491,7 +521,7 @@ def generate(plan: Plan) -> str:
         "logging": {"logs": {
             "default": {"level": "WARN", "exclude": ["http.log.access", "layer4", "caddy.listeners.layer4"]},
             "rpm": {
-                "writer": ACCESS_LOG, "encoder": {"format": "json"}, "include": ["http.log.access"],
+                "writer": ACCESS_LOG, "encoder": LOG_ENCODER, "include": ["http.log.access"],
             },
             # Connections are only described at this level.
             "rpm_tcp": {

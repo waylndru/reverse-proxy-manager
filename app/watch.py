@@ -5,6 +5,7 @@ with an error. Each site is therefore opened through the web server once a minut
 the answers given to real visitors count as well.
 """
 
+import json
 import math
 import statistics
 import threading
@@ -73,18 +74,31 @@ def learn_names(db: Session) -> None:
     db.commit()
 
 
-def _behind_a_gate(db: Session, item: dict, result: dict) -> dict:
+def _behind_a_gate(item: dict, result: dict) -> dict:
     """The web server answers for a protected service itself, so ask the service."""
-    backend = db.get(models.Backend, item["backend_id"]) if item.get("backend_id") else None
-    if not backend or not (backend.sso or backend.auth_credentials or backend.networks):
+    if result["status"] not in {302, 401, 403} or not item.get("backend_id"):
         return result
-    if result["status"] not in {302, 401, 403}:
+    backend = applied.backend(item["backend_id"])
+    if not backend or not (backend.get("sso") or _listed(backend.get("auth_users")) or backend.get("allow_networks")):
         return result
-    server = next((server for server in backend.servers if server.enabled), None)
-    if not server:
-        return result
-    tls = bool(server.ssl or backend.ssl_to_backend)
-    return sitecheck.probe(server.address, server.port, tls=tls, host=item["host"])
+    seen = collector.snapshot["proxies"].get(backend["name"], {}).get("servers", {})
+    servers = [
+        (seen.get(row["name"], {}).get("up") is False, row) for row in applied.tables().get("servers", [])
+        if row["backend_id"] == backend["id"] and row["enabled"]
+        and not str(seen.get(row["name"], {}).get("status", "")).startswith(("MAINT", "DRAIN"))
+    ]
+    # One working server is enough for visitors; those known to be down are asked last.
+    for _down, server in sorted(servers, key=lambda pair: pair[0]):
+        tls = bool(server["ssl"] or backend["ssl_to_backend"])
+        result = sitecheck.probe(server["address"].strip("[]"), server["port"], tls=tls, host=item["host"])
+        if sitecheck.is_working(result):
+            break
+    return result
+
+
+def _listed(value: str | list | None) -> list:
+    """Lists are kept as JSON in the saved state."""
+    return json.loads(value or "[]") if not isinstance(value, list) else value
 
 
 def _only_applied(items: list[dict]) -> list[dict]:
@@ -95,7 +109,7 @@ def _only_applied(items: list[dict]) -> list[dict]:
     names = {
         str(rule.get(field) or "").lower() for rule in tables.get("routing_rules", []) for field in ("match_value", "match_host")
     } | {
-        name.lower() for route in tables.get("passthrough_routes", []) for name in route.get("domains") or []
+        name.lower() for route in tables.get("passthrough_routes", []) for name in _listed(route.get("domains"))
     } | {
         str(row.get("value") or "").lower() for row in tables.get("global_config", [])
         if row.get("key") in {"portal_host", "status_host", "mcp_host"}
@@ -109,6 +123,8 @@ class SiteWatch:
         self.sites: dict[str, dict] = {}
         self.trouble: dict[str, dict] = {}
         self._wake = threading.Event()
+        # Sites whose failure is explained by something that is reported by itself.
+        self._explained: set[str] = set()
 
     def start(self) -> None:
         threading.Thread(target=self._loop, name="site-watch", daemon=True).start()
@@ -125,6 +141,7 @@ class SiteWatch:
                 self.check()
                 if time.monotonic() >= certificates_at:
                     with SessionLocal() as db:
+                        runtime.forget_old(db)
                         if not certificates_at:
                             learn_names(db)
                         check_certificates(db)
@@ -136,44 +153,57 @@ class SiteWatch:
             self._wake.clear()
 
     def check(self) -> None:
-        if not collector.snapshot.get("ok"):
+        serving = collector.snapshot.get("ok")
+        if not serving and not (collector.snapshot.get("ts") and applied.tables()):
             return
         with SessionLocal() as db:
             items = _only_applied(sitecheck.targets(db))
             results = sitecheck.check_all(items)
-            closed = {row.name for row in db.query(models.Backend).filter_by(maintenance=True)}
-            now, sites, minute = time.time(), {}, {}
+            # What is only prepared does not silence anything yet.
+            services = applied.tables().get("backends")
+            closed = {row["name"] for row in services if row.get("maintenance")} if services is not None else {
+                row.name for row in db.query(models.Backend).filter_by(maintenance=True)
+            }
+            now, sites, minute, explained = time.time(), {}, {}, set()
             for item in items:
                 key = f"{item['host']}:{item['port']}"
-                result = _behind_a_gate(db, item, results[key])
+                result = _behind_a_gate(item, results[key])
                 working = sitecheck.is_working(result)
                 before = self.sites.get(key)
-                failures = 0 if working else (before["failures"] if before else 0) + 1
+                reported = not serving or self._servers_down(item["backend"])
+                if reported and not working:
+                    explained.add(key)
+                # Once the server is back, the application behind it gets the usual second chance.
+                again = before and (reported or key not in self._explained)
+                failures = 0 if working else (before["failures"] if again else 0) + 1
                 site = {
                     **{field: item[field] for field in ("host", "port", "backend", "tls")},
                     "ok": working, "status": result["status"], "ms": result["ms"],
                     "error": result["error"], "failures": failures,
                     "since": before["since"] if before and before["ok"] == working else now,
-                    "announced": before["announced"] if before else False, "checked": now,
+                    "announced": before["announced"] if before else journal.last_kind(
+                        ("site_down", "site_up"), item["host"], port=item["port"],
+                    ) == "site_down", "checked": now,
                 }
                 paused = item["backend"] in closed
-                if failures >= FAILURES_BEFORE_EVENT and not site["announced"] and not paused:
+                if failures >= FAILURES_BEFORE_EVENT and not site["announced"] and not paused and not reported:
                     site["announced"] = True
-                    if not self._servers_down(item["backend"]):
-                        journal.add_event(
-                            "site_down", "critical", item["host"],
-                            service=item["backend"], status=result["status"], error=result["error"] or "",
-                        )
+                    journal.add_event(
+                        "site_down", "critical", item["host"], service=item["backend"],
+                        port=item["port"], status=result["status"], error=result["error"] or "",
+                    )
                 elif working and site["announced"]:
                     site["announced"] = False
-                    journal.add_event("site_up", "good", item["host"], service=item["backend"])
+                    journal.add_event("site_up", "good", item["host"], service=item["backend"], port=item["port"])
                 sites[key] = site
-                if not paused:
-                    minute[f"site:{item['host']}"] = {
+                name = f"site:{item['host']}"
+                # A host on two ports is as available as the worse of them.
+                if not paused and (name not in minute or working < minute[name]["up"]):
+                    minute[name] = {
                         "req": 1, "e4": 0, "e5": 0, "bin": 0, "bout": 0, "conn": 0,
                         "ms": result["ms"] or 0, "up": float(working),
                     }
-            self.sites = sites
+            self.sites, self._explained = sites, explained
             if minute:
                 journal.store_minute(int(now) // 60 * 60, minute)
             self.trouble = self._find_trouble(closed)

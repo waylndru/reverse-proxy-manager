@@ -11,8 +11,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.routes import config as config_routes
-from app import models, restore, ssl_manager, storage
-from app.engines import haproxy
+from app import changes, engines, journal, models, restore, ssl_manager, storage
+from app.engines import applied, haproxy
 
 
 CERT_BODY = "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n"
@@ -38,6 +38,20 @@ class RestorePointTests(unittest.TestCase):
             patch.object(ssl_manager, "CERT_DIR", self.cert_dir),
             patch.object(haproxy, "cleanup_crt_lists", return_value=0),
             patch.object(haproxy, "validate_config", return_value=(True, "ok")),
+            patch.object(haproxy, "CONFIG", str(self.root / "live.cfg")),
+            patch.object(engines, "WANTED", self.root),
+            patch.object(engines, "CONFIGS", {name: self.root / f"live.{name}" for name in ("nginx", "caddy")}),
+            patch.object(engines, "conflicts", return_value=[]),
+            patch.object(applied, "STATE_PATH", self.root / "applied" / "state.json"),
+            patch.object(restore, "APPLYING_PATH", self.root / "applying.json"),
+            patch.object(changes, "PENDING_PATH", self.root / "pending.json"),
+            patch.object(journal, "DB_PATH", self.root / "metrics.db"),
+            patch.object(changes, "run_helper", return_value=""),
+            patch.object(changes.dns, "follow", return_value=[]),
+            patch.object(changes.dns, "forget", return_value=[]),
+            patch.object(changes.runtime, "sync"),
+            patch.object(changes.runtime, "forget_chosen"),
+            patch("builtins.print"),
         ]
         for patcher in self.patchers:
             patcher.start()
@@ -299,6 +313,121 @@ class RestorePointTests(unittest.TestCase):
         with patch.object(haproxy, "apply_and_reload_config", return_value=(True, "")):
             config_routes.restore_backup(BACKUP_NAME, db=self.db)
         self.assertEqual(Path(old["combined_path"]).read_text(), renewed)
+
+    def test_a_restore_ends_like_every_change(self):
+        self._build_restore_point(self._seed_old_state()[0])
+        with patch.object(haproxy, "apply_and_reload_config", return_value=(True, "")):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+        changes.runtime.sync.assert_called_once_with(force=True)
+        changes.dns.forget.assert_called_once()
+        self.assertEqual([item["kind"] for item in journal.list_events()], ["applied"])
+
+    def test_how_many_copies_to_keep_does_not_return(self):
+        certificate, _paths = self._seed_old_state()
+        limit = models.GlobalConfig(key="config_backup_limit", value="5")
+        self.db.add(limit)
+        self.db.commit()
+        self._build_restore_point(certificate)
+        limit.value = "200"
+        self.db.commit()
+        for day in range(1, 9):
+            (self.backup_dir / f"haproxy_2026020{day}_000000_000000.cfg").write_text("global")
+        with patch.object(haproxy, "apply_and_reload_config", return_value=(True, "")):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+        self.assertEqual(self.db.query(models.GlobalConfig).filter_by(key="config_backup_limit").one().value, "200")
+        self.assertEqual(len(storage.backup_files()), 9)
+
+    def _account(self, reference, zones):
+        return models.DNSProvider(name="Cloudflare", credential_ref=reference, zones_json=json.dumps(zones))
+
+    def test_an_account_and_a_certificate_stay_as_they_are_now(self):
+        certificate, _paths = self._seed_old_state()
+        old = self._account("a" * 32, ["example.com"])
+        self.db.add(old)
+        self.db.flush()
+        certificate.dns_provider_id, number = old.id, old.id
+        self.db.commit()
+        self._build_restore_point(certificate)
+        certificate.dns_provider_id = None
+        self.db.delete(old)
+        self.db.flush()
+        new = self._account("b" * 32, ["example.com", "example.org"])
+        new.id = number + 7
+        self.db.add(new)
+        self.db.flush()
+        expires = datetime(2027, 1, 1)
+        certificate.dns_provider_id, certificate.expires_at = new.id, expires
+        self.db.commit()
+        with (
+            patch.object(haproxy, "apply_and_reload_config", return_value=(True, "")),
+            patch.object(restore, "_installed_certificate_is_current", return_value=True),
+        ):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+        account, certificate = self.db.query(models.DNSProvider).one(), self.db.query(models.Certificate).one()
+        self.assertEqual((account.id, account.credential_ref, account.zones), (number, "b" * 32, ["example.com", "example.org"]))
+        self.assertEqual((certificate.dns_provider_id, certificate.expires_at), (number, expires))
+
+    def test_accounts_that_took_over_a_name(self):
+        def account(number, name, reference):
+            return {"id": number, "name": name, "credential_ref": reference}
+
+        merged = restore.keep_newer(
+            {"dns_providers": [account(1, "home", "a"), account(2, "work", "b")], "certificates": [{"id": 1, "dns_provider_id": 1}]},
+            {"dns_providers": [account(2, "home", "b")]},
+        )
+        self.assertEqual(merged["dns_providers"], [account(2, "home", "b")])
+        self.assertEqual(merged["certificates"], [{"id": 1, "dns_provider_id": 2}])
+
+    def test_a_surprise_during_the_installation_undoes_the_database(self):
+        certificate, paths = self._seed_old_state()
+        self._build_restore_point(certificate)
+        self._mutate_to_new_state_and_delete_cert_files(certificate)
+        with patch.object(restore, "apply_generated", side_effect=OSError(28, "No space left")), self.assertRaises(OSError):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+        self.assertEqual(self.db.query(models.Frontend).one().name, "new-frontend")
+        self.assertFalse(Path(paths["combined_path"]).exists())
+
+    def test_what_was_issued_meanwhile_survives_a_failed_restore(self):
+        certificate, _paths = self._seed_old_state()
+        self._build_restore_point(certificate)
+        fresh = dict(domain="new.example.com", cert_type="upload", cert_path="n", key_path="n", combined_path="n")
+        expires = datetime(2027, 1, 1)
+
+        def refuse(_config):
+            self.db.add(models.Certificate(**fresh))
+            self.db.query(models.Certificate).filter_by(domain="old.example.com").one().expires_at = expires
+            self.db.commit()
+            return False, "reload failed"
+
+        with patch.object(haproxy, "apply_and_reload_config", side_effect=refuse), self.assertRaises(HTTPException):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+        rows = {row.domain: row.expires_at for row in self.db.query(models.Certificate)}
+        self.assertEqual(rows, {"old.example.com": expires, "new.example.com": None})
+
+    def test_nobody_waits_for_the_database_while_the_configuration_is_checked(self):
+        self._build_restore_point(self._seed_old_state()[0])
+
+        def check(_config):
+            self.assertFalse(self.db.in_transaction())
+            return True, ""
+
+        with patch.object(haproxy, "validate_config", side_effect=check), patch.object(
+            haproxy, "apply_and_reload_config", return_value=(True, "")
+        ):
+            config_routes.restore_backup(BACKUP_NAME, db=self.db)
+
+    def test_a_file_in_another_encoding_can_be_put_back(self):
+        (self.backup_dir / BACKUP_NAME).write_bytes(b"global\n# gr\xfc\xdfe\n")
+        with patch.object(haproxy, "apply_and_reload_config", return_value=(True, "")) as apply:
+            config_routes.restore_backup(BACKUP_NAME, allow_config_only=True, db=self.db)
+        apply.call_args.args[0].encode("utf-8")
+
+    def test_applying_by_a_script_checks_the_sites_too(self):
+        with patch.object(changes, "apply", return_value={"ok": False, "broken": ["shop.example.com"], "message": ""}) as apply:
+            with self.assertRaises(HTTPException) as raised:
+                config_routes.apply_and_reload(self.db)
+        self.assertIn("shop.example.com", raised.exception.detail)
+        self.assertNotIn("check_sites", apply.call_args.kwargs)
 
     def test_prune_backups_removes_restore_point_sidecars(self):
         for index in range(6):

@@ -38,11 +38,25 @@ USUAL_FLAGS = 0x0F
 GREETING_SECONDS, ANSWER_SECONDS, PROBE_SECONDS = 15, 20, 2
 PROBE_AGAIN, IDLE_SECONDS = 600, 300
 LARGEST_GREETING = 1 << 16
-CHUNK = 1 << 17
+CHUNK = 1 << 15
+LONGEST_NAME, LONGEST_USER = 253, 64
+SECURITY_BITS = 0x1F  # all that are defined; a client may set others at will
 
 
 class Refused(Exception):
     """The connection cannot go on; the text is shown in the list of requests."""
+
+
+def same_address(bound: str, address: str) -> bool:
+    """Whether an entry on `bound` takes connections to `address`, however the two are spelled."""
+    bound = bound.strip("[]")
+    if bound in {"*", "0.0.0.0", "::", ""} or bound == address:
+        return True
+    try:
+        one, other = (ipaddress.ip_address(item) for item in (bound, address))
+    except ValueError:
+        return False
+    return (getattr(one, "ipv4_mapped", None) or one) == (getattr(other, "ipv4_mapped", None) or other)
 
 
 def default_port(frontend_id: int) -> int:
@@ -69,7 +83,7 @@ def read_request(packet: bytes) -> tuple[int, str]:
     if b"\r\n" in rest and rest[:1] != b"\x01":
         cookie, rest = rest.split(b"\r\n", 1)
         if cookie.startswith(b"Cookie: mstshash="):
-            user = cookie[17:].decode("ascii", "replace")
+            user = cookie[17:17 + LONGEST_USER].decode("ascii", "replace")
     if len(rest) >= 8 and rest[0] == 1:
         return struct.unpack("<I", rest[4:8])[0], user
     return 0, user
@@ -99,6 +113,8 @@ def server_name(hello: bytes) -> str:
             kind, size = struct.unpack(">HH", hello[at:at + 4])
             if kind == 0:
                 length = int.from_bytes(hello[at + 7:at + 9], "big")
+                if length > LONGEST_NAME + 1:
+                    return ""
                 return hello[at + 9:at + 9 + length].decode("ascii").lower().rstrip(".")
             at += 4 + size
     except (IndexError, struct.error, UnicodeDecodeError):
@@ -289,7 +305,7 @@ class Dispatcher:
         except (OSError, ValueError, KeyError) as exc:
             print(f"the saved configuration cannot be read: {exc}", flush=True)
         for bound, number, entry in self.entries:
-            if number == port and (bound.strip("[]") in {"*", "0.0.0.0", "::", ""} or bound.strip("[]") == address):
+            if number == port and same_address(bound, address):
                 return entry
         raise Refused("no such entry point")
 
@@ -323,10 +339,11 @@ class Dispatcher:
             else:
                 self.background = asking
         # A visitor who comes back most likely wants the same computer.
-        last = entry.ways.get(self.last.get((entry.name, visitor), ""))
+        name = self.last.get((entry.name, visitor))
+        last = entry.default if name == "" else entry.ways.get(name)
         if last:
-            if (last.port, wanted) in self.chosen:
-                return self.chosen[last.port, wanted]
+            if (last.port, wanted & SECURITY_BITS) in self.chosen:
+                return self.chosen[last.port, wanted & SECURITY_BITS]
             for address in last.addresses:
                 if address in self.known and (kind := offer(self.known[address][0], wanted)):
                     return kind, self.known[address][1]
@@ -396,7 +413,7 @@ class Dispatcher:
         self.last[note["fe"], note["ip"]] = way.name
         if not found:
             raise Refused("the computer refused this kind of security")
-        self.chosen[way.port, read_request(first)[0]] = found
+        self.chosen[way.port, read_request(first)[0] & SECURITY_BITS] = found
         if found[0] != kind:
             # The next attempt of this visitor gets the right answer.
             raise Refused("the computer uses another kind of security, try once more")

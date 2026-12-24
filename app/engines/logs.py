@@ -10,6 +10,8 @@ from .health import addresses
 
 NO_SERVER = "<NOSRV>"
 MAX_DIALS = 5000
+# Visitors choose these texts, and thousands of entries are kept.
+LONGEST = {"host": 255, "ua": 300, "method": 32, "path": 300}
 
 
 def server_name(backend: str, address: str) -> str:
@@ -34,6 +36,7 @@ def _milliseconds(value: str) -> int:
 
 
 def _entry(kind: str, ip: str, frontend: str, backend: str, address: str, **values) -> dict:
+    values.update({field: values[field][:size] for field, size in LONGEST.items() if field in values})
     return {
         "type": kind, "ip": ip.removeprefix("::ffff:"), "fe": frontend, "tls": False,
         "be": backend or frontend, "srv": server_name(backend, address) if backend else NO_SERVER,
@@ -45,7 +48,7 @@ def _entry(kind: str, ip: str, frontend: str, backend: str, address: str, **valu
 def _path(uri: str) -> str:
     if "://" in uri:
         uri = "/" + uri.split("://", 1)[1].partition("/")[2]
-    return uri.partition("?")[0][:300]
+    return uri.partition("?")[0]
 
 
 def http_version(protocol: str) -> str:
@@ -98,7 +101,8 @@ class Caddy:
         request = value["request"]
         frontend = value["logger"].removeprefix("http.log.access.")
         status = int(value.get("status") or 0)
-        agent = request.get("headers", {}).get("User-Agent") or [""]
+        # The headers are only there until the first configuration of this version is applied.
+        agent = [value.get("ua") or ""] if "ua" in value else request.get("headers", {}).get("User-Agent") or [""]
         return _entry(
             "http", request["remote_ip"], frontend, value.get("be") or "", value.get("to") or "",
             tls="tls" in request, http=http_version(request.get("proto", "")), status=status or -1, bytes=int(value.get("size") or 0),
@@ -118,7 +122,7 @@ class Caddy:
     def _connection(self, value: dict) -> dict | None:
         upstream = self._dials.pop(value["remote"], "")
         udp = value.get("network") == "udp"
-        port = value.get("local", "").rpartition(":")[2]
+        local, _, port = value.get("local", "").rpartition(":")
         if upstream.endswith(f":{rdp.LISTEN[1]}") or port.isdigit() and int(port) in self._inside(applied.tables()):
             return None  # described by the RDP dispatcher
         if not port and not upstream:
@@ -126,9 +130,11 @@ class Caddy:
         tables = applied.tables()
         frontend, backend = "", ""
         if port:
-            row = next((
+            rows = [
                 row for row in tables.get("frontends", []) if str(row["bind_port"]) == port and row["enabled"] and (row["mode"] == "udp") == udp
-            ), {})
+            ]
+            # Several entries may share a port on different addresses.
+            row = next((row for row in rows if rdp.same_address(row.get("bind_address") or "", local.strip("[]"))), rows[0] if rows else {})
             frontend = row.get("name", port)
             names = {item["id"]: item["name"] for item in tables.get("backends", [])}
             used = [rule["backend_id"] for rule in tables.get("routing_rules", []) if rule["frontend_id"] == row.get("id")]
@@ -138,8 +144,10 @@ class Caddy:
                 if identifier in names and server_name(names[identifier], upstream) != NO_SERVER
             ), "")
         else:
+            host, _, number = upstream.rpartition(":")
             for route in tables.get("passthrough_routes", []):
-                if upstream.rpartition(":") == (route["target_address"], ":", str(route["target_port"])):
+                address = route["target_address"].strip("[]")
+                if str(route["target_port"]) == number and host.strip("[]") in {address, *addresses(address)}:
                     backend = f"rpm_pt_tls_{route['id']}"
                     frontend = next(
                         (row["name"] for row in tables["frontends"] if row["id"] == route["frontend_id"]), ""

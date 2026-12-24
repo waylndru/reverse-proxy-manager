@@ -199,7 +199,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.5.0 bash
+  | sudo RPM_REF=v4.6.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -418,7 +418,17 @@ addresses are unaffected, so nobody can lock the owner out. See
 
 Python, FastAPI and SQLite on the server; Preact with htm in the browser, served
 as plain ES modules without a build step. Nothing is loaded from other sites,
-and data leaves the server only for the notifications and copies you set up.
+and there is no telemetry. The server itself contacts others for:
+
+- certificates from Let's Encrypt;
+- DNS records at Cloudflare if you add an account, and `1.1.1.1` to learn the
+  public address of the server unless you enter it;
+- new versions of the web servers, at haproxy.org, nginx.org, github.com,
+  Launchpad, haproxy.debian.net and the package sources of the system;
+- the notifications, the Telegram bot and the copies you set up.
+
+An AI assistant you give a key to receives what it asks for, see
+[AI assistants](docs/ASSISTANTS.md).
 
 | Path | Contents |
 | --- | --- |
@@ -453,8 +463,8 @@ node tests/check_static_js.mjs
 CI also takes clean Ubuntu and Debian systems, installs an older release with
 the one-line command, updates it, breaks an update on purpose and checks that
 nothing was lost (`tests/install.sh`). There the sites then move from HAProxy to
-nginx, to Caddy and back through the API (`tests/servers.py`), and 239 requests
-of every kind must get the same answers from all three (`tests/engines.py`).
+nginx, to Caddy and back through the API (`tests/servers.py`), and about 240
+requests of every kind must get the same answers from all three (`tests/engines.py`).
 
 ## Ports used
 

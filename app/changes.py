@@ -3,6 +3,7 @@
 import difflib
 import json
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -136,9 +137,8 @@ def compare_states(before: dict, after: dict) -> list[dict]:
 def _mask(text: str) -> str:
     lines = []
     for line in text.splitlines():
-        words = line.split()
-        if words[:2] == ["stats", "auth"] or words[:1] == ["user"] and "password" in words:
-            line = line[: line.index(words[-1])] + "•••"
+        # The password may be quoted and contain blanks. In a diff a sign stands in front.
+        line = re.sub(r"^([-+ ]?\s*(?:stats auth|user \S+ password)\s).*", r"\1•••", line)
         lines.append(line)
     return "\n".join(lines)
 
@@ -191,10 +191,7 @@ def discard(db: Session) -> None:
         {**row, **{key: now[row["id"]][key] for key in ("title", "status_page") if row["id"] in now}}
         for row in tables.get("backends", [])
     ]
-    kept = [row for row in current["global_config"] if row["key"] == "config_backup_limit"]
-    tables["global_config"] = [
-        row for row in tables.get("global_config", []) if row["key"] != "config_backup_limit"
-    ] + [{key: value for key, value in row.items() if key != "id"} for row in kept]
+    tables["global_config"] = restore.keep_backup_limit(tables, current)
     try:
         restore.apply_state(db, {"tables": tables})
         db.commit()
@@ -216,11 +213,48 @@ def pending() -> dict | None:
 
 def confirm() -> bool:
     with FRONTEND_WRITE_LOCK:
-        if pending() is None:
+        waiting = pending()
+        if waiting is None:
             return False
+        before, running = _tables_of(waiting["backup"]), applied.tables()
         PENDING_PATH.unlink(missing_ok=True)
     journal.add_event("confirmed", "good", "configuration")
+    if before:
+        with SessionLocal() as db:
+            dns.forget(db, before, running)
     return True
+
+
+def _tables_of(backup: str) -> dict:
+    """The saved state that belongs to a copy, or nothing if it is unknown."""
+    try:
+        path = restore.state_path_for(storage.BACKUP_DIR / Path(backup).name)
+        return applied.readable(restore.load_state(path)["tables"])
+    except restore.RestoreError:
+        return {}
+
+
+def follow_names(db: Session, before: dict, after: dict, final: bool = True) -> list[dict]:
+    """DNS records for new names, and none for removed ones as soon as nothing can bring them back.
+
+    Cloudflare may be slow, so this belongs outside of the lock that keeping and undoing wait for."""
+    names = dns.follow(db, before, after)
+    return names + (dns.forget(db, before, after) or []) if final else names
+
+
+def prune_backups(limit: int) -> int:
+    """Drops old copies, but never the one that a change on trial or a recovery has to return to."""
+    if restore.interrupted() is not None:
+        return 0
+    waiting = pending()
+    return storage.prune_backups(limit, {Path(waiting["backup"]).name} if waiting else set())
+
+
+def installed() -> None:
+    """After every installation: a reload empties the tables with blocked clients and revoked passes."""
+    runtime.sync(force=True)
+    collector.wake()
+    site_watch.wake()
 
 
 def _wait_for_confirmation(backup: str, seconds: float) -> None:
@@ -233,7 +267,7 @@ def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bo
     """Reinstall the previous live file. Saved edits stay, so they can be fixed."""
     backup = storage.BACKUP_DIR / Path(backup_name).name
     try:
-        config = backup.read_text(encoding="utf-8")
+        config = engines.read_config(backup)
     except OSError as exc:
         message = f"The previous configuration is not available: {exc}"
         if announce:
@@ -243,14 +277,27 @@ def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bo
         state = restore.load_state(restore.state_path_for(backup))
     except restore.RestoreError:
         state = None
-    ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
-    # A reload empties the tables with blocked clients and revoked passes.
-    runtime.sync(force=True)
+    try:
+        ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
+    except ValueError as exc:
+        ok, message = False, str(exc)
+    in_place = engines.live() == engines.of_backup(backup.name) and engines.read_live() == config
+    if not ok and in_place and " is used by " in message:
+        # Nothing was left to undo; the ports may belong to a server that was there before the change.
+        ok = True
+    installed()
     if ok or announce:
         journal.add_event(
             "rolled_back" if ok else "rollback_failed", "warning" if ok else "critical",
             "configuration", reason=reason, message="" if ok else message,
         )
+    if ok:
+        try:
+            # Servers of others may have been stopped for the ports of the configuration that is gone now.
+            run_helper("engine-give-back", json_input={"backup": backup.name}, timeout=150)
+        except PrivilegedOperationError as exc:
+            message += f" {exc}"
+            journal.add_event("rollback_failed", "critical", "configuration", reason=reason, message=str(exc))
     return ok, message
 
 
@@ -261,13 +308,14 @@ def roll_back_pending(reason: str, announce: bool = True) -> tuple[bool, str]:
             return False, "Nothing is waiting for confirmation"
         running = applied.tables()
         ok, message = _roll_back(waiting["backup"], reason, announce)
-        if ok:
-            with SessionLocal() as db:
-                dns.follow(db, running, applied.tables())
         # Otherwise it is tried again, unless there is nothing left to return to.
         if ok or not (storage.BACKUP_DIR / Path(waiting["backup"]).name).exists():
             PENDING_PATH.unlink(missing_ok=True)
-        return ok, message
+        previous = applied.tables()
+    if ok:
+        with SessionLocal() as db:
+            follow_names(db, running, previous)
+    return ok, message
 
 
 def finish_interrupted() -> None:
@@ -282,7 +330,21 @@ def finish_interrupted() -> None:
             raise ValueError(f"An interrupted change could not be undone yet: {exc}") from exc
 
 
-def recover() -> None:
+def put_back() -> str:
+    """After an installation that failed half-way; the guard goes on when this does not succeed."""
+    mark = restore.interrupted()
+    if mark is None or mark["busy"]:
+        return ""
+    try:
+        recover("the new configuration could not be installed completely")
+    except Exception as exc:
+        print(f"recovery: {type(exc).__name__}: {exc}", flush=True)
+    if restore.APPLYING_PATH.exists() or pending() is not None:
+        return " The previous configuration returns as soon as the server allows it."
+    return " The previous configuration is in place."
+
+
+def recover(reason: str = "the manager was stopped while it was applying a configuration") -> None:
     """After a crash or a power failure in the middle of an apply: back to what worked before."""
     with FRONTEND_WRITE_LOCK:
         mark = restore.interrupted()
@@ -292,15 +354,18 @@ def recover() -> None:
         if mark is None:
             return
         with restore.in_progress():  # stays marked if this is cut off or fails as well
-            newest = mark["newest"]
-            if pending() is None and newest is not None:
+            if pending() is None:
                 # The first copy made since then is the configuration that was replaced.
-                made = sorted((name for name in restore._backup_names() if restore.made_at(name) > newest), key=restore.made_at)
+                made = restore.made_since(mark)
                 if made:
-                    ok, _message = _roll_back(made[0], "the manager was stopped while it was applying a configuration")
+                    ok, _message = _roll_back(made[0], reason)
                     if not ok:  # tried again like after a trial, and the owner can keep what there is
                         _wait_for_confirmation(made[0], 1)
         restore.APPLYING_PATH.unlink(missing_ok=True)
+
+
+def _refused(message: str) -> None:
+    journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
 
 
 def _closed_on_purpose(db: Session, items: list[dict]) -> set[str]:
@@ -339,18 +404,20 @@ def apply(
         closed = _closed_on_purpose(db, items)
         before = sitecheck.check_all(items)
         known, server, running = restore._backup_names(), engines.live(), applied.tables()
+        backup, rolled_back = None, False
         with restore.in_progress():
             try:
+                if pending() is not None:  # of the command line, while the sites were being checked
+                    raise ValueError("The previous change is still waiting for confirmation")
                 ok, message = restore.apply_generated(config, state, True, take_over=take_over)
                 if not ok:
-                    journal.add_event("apply_failed", "warning", "configuration", message=message[:500])
+                    _refused(message)
                     raise ValueError(message)
                 runtime.sync(force=True)
-                created = sorted(restore._backup_names() - known)
+                created = sorted(restore._backup_names() - known, key=restore.made_at)
                 backup = created[-1] if created else None
 
                 sites: list[dict] = []
-                rolled_back = False
                 if items:
                     time.sleep(SETTLE_SECONDS)
                     sites = sitecheck.compare(before, sitecheck.check_all(items), closed)
@@ -373,56 +440,80 @@ def apply(
                         journal.add_event("server_changed", "good", engines.LABELS[engines.live()], before=engines.LABELS[server])
                     if confirm_seconds and backup:
                         _wait_for_confirmation(backup, confirm_seconds)
-                    if finalize:
-                        message += finalize(db, config)
+            except restore.Unsettled as exc:
+                _refused(str(exc))
+                raise ValueError(f"{exc}{put_back()}") from exc
             except ValueError:  # refused, or already undone
                 restore.APPLYING_PATH.unlink(missing_ok=True)
                 raise
             except Exception:  # installed, but nobody would look after it any more
-                recover()
+                put_back()
                 raise
-        names = [] if rolled_back else dns.follow(db, running, applied.tables())
+        if finalize and not rolled_back:
+            message += finalize(db, config)
+        on_trial, tables = bool(confirm_seconds and backup), applied.tables()
         collector.wake()
         site_watch.wake()
-        return {
-            "dns": names,
-            "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
-            "sites": sites, "broken": broken, "pending": pending(),
-        }
+    names = [] if rolled_back else follow_names(db, running, tables, final=not on_trial)
+    if names and on_trial:
+        with FRONTEND_WRITE_LOCK:  # what the DNS took is not taken from the time to decide
+            waiting = pending()
+            if waiting and waiting["backup"] == backup:
+                _wait_for_confirmation(backup, confirm_seconds)
+    return {
+        "dns": names,
+        "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
+        "sites": sites, "broken": broken, "pending": pending(),
+    }
+
+
+class _Guard:
+    """Ends trials and finishes what was cut off. A problem with one does not keep the other waiting."""
+
+    def __init__(self) -> None:
+        self.recovered = False
+        self.failures: dict[str, int] = {}
+        self.next_try: dict[str, float] = {}
+
+    def look(self) -> None:
+        for name, action in (("recovery", self._recover), ("rollback", self._end_trial)):
+            if time.monotonic() < self.next_try.get(name, 0):
+                continue
+            try:
+                action()
+                self.failures[name] = 0
+            except Exception as exc:  # keep guarding future changes
+                self.failures[name] = failures = self.failures.get(name, 0) + 1
+                self.next_try[name] = time.monotonic() + min(300, 5 * 2 ** failures)
+                print(f"{name} failed, trying again: {type(exc).__name__}: {exc}", flush=True)
+
+    def _recover(self) -> None:
+        if not self.recovered or restore.APPLYING_PATH.exists():
+            with FRONTEND_WRITE_LOCK:  # whatever is going on here has finished then
+                if not self.recovered or restore.APPLYING_PATH.exists():
+                    recover()
+            self.recovered = True
+
+    def _end_trial(self) -> None:
+        waiting = pending()
+        if waiting is None:
+            return
+        left = waiting["deadline"] - time.time()
+        if waiting["seconds"] and left > waiting["seconds"] + 5:
+            # The clock was set back; nobody should wait a day for it.
+            _wait_for_confirmation(waiting["backup"], waiting["seconds"])
+        elif left <= 0:
+            ok, message = roll_back_pending("not confirmed in time", announce=not self.failures.get("rollback"))
+            if not ok and pending() is not None:
+                raise RuntimeError(message)
 
 
 def _guard() -> None:
-    recovered, failures, next_try = False, 0, 0.0
+    guard = _Guard()
     while True:
         time.sleep(1)
-        if time.monotonic() < next_try:
-            continue
-        try:
-            if not recovered or restore.APPLYING_PATH.exists():
-                with FRONTEND_WRITE_LOCK:  # whatever is going on here has finished then
-                    if not recovered or restore.APPLYING_PATH.exists():
-                        recover()
-                recovered = True
-            waiting = pending()
-            if waiting is None:
-                failures = 0
-                continue
-            left = waiting["deadline"] - time.time()
-            if waiting["seconds"] and left > waiting["seconds"] + 5:
-                # The clock was set back; nobody should wait a day for it.
-                _wait_for_confirmation(waiting["backup"], waiting["seconds"])
-            elif left <= 0:
-                ok, message = roll_back_pending("not confirmed in time", announce=not failures)
-                if not ok and pending() is not None:
-                    raise RuntimeError(message)
-            failures = 0
-        except Exception as exc:  # keep guarding future changes
-            failures += 1
-            next_try = time.monotonic() + min(300, 5 * 2 ** failures)
-            print(f"rollback failed, trying again: {type(exc).__name__}: {exc}", flush=True)
+        guard.look()
 
 
 def start_guard() -> None:
     threading.Thread(target=_guard, name="apply-guard", daemon=True).start()
-
-

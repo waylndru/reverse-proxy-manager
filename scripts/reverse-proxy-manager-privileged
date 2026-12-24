@@ -14,12 +14,14 @@ account.
 
 import fcntl
 import grp
+import http.client
 import ipaddress
 import json
 import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -41,12 +43,17 @@ APP_DIR = Path("/opt/reverse-proxy-manager")
 DATA_DIR = APP_DIR / "data"
 BACKUP_DIR = DATA_DIR / "backups"
 CERT_DIR = DATA_DIR / "certs"
+DATABASE = DATA_DIR / "reverse_proxy_manager.db"
 HAPROXY_CONFIG = Path("/etc/haproxy/haproxy.cfg")
 LOCK_PATH = Path("/run/reverse-proxy-manager.lock")
 ACME_WEBROOT = Path("/var/www/acme")
 LE_LIVE_DIR = Path("/etc/letsencrypt/live")
 LE_RENEWAL_DIR = Path("/etc/letsencrypt/renewal")
 CF_CREDENTIAL_DIR = Path("/etc/letsencrypt/reverse-proxy-manager/cloudflare")
+# The certificates of this manager: a file per Certbot lineage with the storage key inside, empty
+# for one from before storage keys. Only root writes here, unlike in CERT_DIR.
+LINEAGES = Path("/etc/letsencrypt/reverse-proxy-manager/lineages")
+RELOAD_MARK = LINEAGES / ".reload"  # exists while a renewed certificate is not in use yet
 DEPLOY_HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/reverse-proxy-manager")
 HAPROXY = "/usr/sbin/haproxy"
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -63,6 +70,9 @@ LIBRARY = Path("/usr/local/lib/reverse-proxy-manager")
 KEYS = LIBRARY / "keys"
 ENGINE_DIR = Path("/etc/reverse-proxy-manager")
 SWITCH_MARK = ENGINE_DIR / "switching.json"  # exists while one server hands over to another
+TAKEN_OVER = ENGINE_DIR / "taken-over.json"  # servers of others that were stopped for their ports, see give_ports_back
+MASK_MARK = ENGINE_DIR / "masked"  # names the service that is kept from starting during an installation
+INSTALLATION_ID = ENGINE_DIR / "installation-id"
 ENGINES = {
     "haproxy": {"label": "HAProxy", "unit": "haproxy.service", "binary": HAPROXY},
     "nginx": {
@@ -116,12 +126,14 @@ NGINX_DENIED = {
     "ssl_conf_command", "ssl_engine", "ssl_dhparam", "ssl_client_certificate", "ssl_trusted_certificate",
     "ssl_stapling_file", "ssl_session_ticket_key", "ssl_crl", "proxy_ssl_crl", "ssl_ocsp_responder",
 }
+NGINX_LISTS = {"map", "geo", "types", "split_clients"}  # blocks with values instead of directives
 # Directives that name files, also in versions of nginx that do not exist yet.
 NGINX_FILES = re.compile(r"_(key_log|store|store_access|temp_path|cache_path|password_file|conf_command|file|path)$")
 MAX_CONFIG_BYTES = 2_000_000
 MAX_JSON_BYTES = 64_000
 MAX_TABLE_BYTES = 8_000_000  # 100,000 addresses
 LOCK_SECONDS = 10
+INSTALL_SECONDS = 5400  # an installation and the way back; the manager waits a little longer
 DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
 )
@@ -130,7 +142,7 @@ CREDENTIAL_REF_RE = re.compile(r"^[a-f0-9]{32}$")
 STORAGE_KEY_RE = re.compile(r"^[a-f0-9]{32}$")
 LINEAGE_RE = re.compile(r"^(?=.{3,240}$)[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+$")
 CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
-RECORD_MARK = "Reverse Proxy Manager"  # comment of our DNS records, the same as in app/dns.py
+RECORD_MARK = "Reverse Proxy Manager"  # comment of our DNS records, followed by installation_id()
 
 
 class HelperError(RuntimeError):
@@ -183,9 +195,22 @@ def exclusive_lock():
                         "Try again when it has finished."
                     ) from None
                 time.sleep(0.1)
-        yield
+        with finishing():
+            yield
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def finishing():
+    """Stopping the manager or the machine asks everybody to end; half a change is worse than a short wait."""
+    # A handler and not SIG_IGN, which the programs started from here would inherit.
+    before = {number: signal.signal(number, lambda *_: None) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def run(
@@ -195,27 +220,36 @@ def run(
     unprivileged: bool = False,
     account: str = "",
     extra: dict[str, str] | None = None,
+    text_input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """A command that takes too long is a failed command, so that callers undo what they did."""
     identity = {}
     if (unprivileged or account) and os.geteuid() == 0:
         entry = pwd.getpwnam(account or APP_USER)
         uid, gid = entry.pw_uid, entry.pw_gid
         identity = {"user": uid, "group": gid, "extra_groups": []}
-    return subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        env={
-            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "HOME": "/nonexistent",
-            **(extra or {}),
-        },
-        **identity,
-    )
+    try:
+        return subprocess.run(
+            command,
+            input=text_input,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env={
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "HOME": "/nonexistent",
+                **(extra or {}),
+            },
+            **identity,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            command, 124, "", f"{Path(command[0]).name} did not finish within {timeout} seconds"
+        )
 
 
 def require_success(result: subprocess.CompletedProcess[str], operation: str) -> str:
@@ -226,10 +260,11 @@ def require_success(result: subprocess.CompletedProcess[str], operation: str) ->
 
 
 def bounded_stdin(limit: int) -> str:
-    data = sys.stdin.read(limit + 1)
-    if len(data.encode("utf-8")) > limit:
+    data = sys.stdin.buffer.read(limit + 1)
+    if len(data) > limit:
         raise HelperError("Input is too large")
-    return data
+    # A haproxy.cfg written by hand may have comments in another encoding.
+    return data.decode("utf-8", "surrogateescape")
 
 
 def read_json(limit: int = MAX_JSON_BYTES) -> dict:
@@ -250,7 +285,11 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def secure_temp_config(config_text: str) -> Path:
+def config_bytes(config_text: str) -> bytes:
+    return config_text.encode("utf-8", "surrogateescape")
+
+
+def secure_temp_config(content: bytes) -> Path:
     HAPROXY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     uid = 0
     _, gid = app_ids()
@@ -258,12 +297,11 @@ def secure_temp_config(config_text: str) -> Path:
         prefix=".reverse-proxy-manager-",
         suffix=".cfg",
         dir=HAPROXY_CONFIG.parent,
-        text=True,
     )
     path = Path(raw_path)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(config_text)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.chown(path, uid, gid)
@@ -319,7 +357,8 @@ RUNTIME_TABLES = {
     "rpm_revoked": re.compile(r"[A-Za-z0-9_-]{8,40}"),
 }
 OBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
-FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfiles"}
+FILE_ARGUMENTS = {"file", "lf-file", "-f", "config", "errorfile", "errorfiles"}
+FILE_PREFIX = re.compile(r"(?:[a-z-]+@)+")  # "opt@/x" and "file@/x" are the file /x as well
 MAP_RE = re.compile(r"\bmap[a-z_]*\(([^,)]+)")
 
 
@@ -432,8 +471,13 @@ def _check_proxy(words: list[str]) -> None:
     if keyword == "errorfile" and len(words) > 2:
         paths.append(words[2])
     for word in words:
-        paths.extend(MAP_RE.findall(word))
+        # Arguments in brackets have quotes and escapes of their own.
+        for path in MAP_RE.findall(word):
+            if "\\" in path:
+                raise HelperError(f"The name of the map in '{word}' may not contain escapes")
+            paths.append(re.sub(r"[\s'\"]", "", path))
     for path in paths:
+        path = FILE_PREFIX.sub("", path, count=1)
         if app_can_write(path):
             raise HelperError(
                 f"File '{path}' is writable by the web application; "
@@ -443,7 +487,7 @@ def _check_proxy(words: list[str]) -> None:
 
 def check_policy(config_text: str) -> None:
     """Refuse directives that would let the configuration run code as root."""
-    section = None
+    section, fixed = None, set()
     for number, line in enumerate(config_text.split("\n"), start=1):
         try:
             line = line.removesuffix("\r")
@@ -452,7 +496,8 @@ def check_policy(config_text: str) -> None:
             words = tokenize(line)
             if not words:
                 continue
-            if words[0] in {"no", "default"} and len(words) > 1:
+            plain = words[0] not in {"no", "default"} or len(words) == 1
+            if not plain:
                 words = words[1:]
             keyword = words[0]
             if keyword in ALLOWED_SECTIONS:
@@ -461,12 +506,18 @@ def check_policy(config_text: str) -> None:
                 raise HelperError(f"'{keyword}' is not allowed")
             elif section == "global":
                 _check_global(words)
+                if plain:
+                    fixed.add(keyword)
             elif section is None:
                 raise HelperError("Directive outside of a section")
             else:
                 _check_proxy(words)
         except HelperError as exc:
             raise HelperError(f"Configuration policy, line {number}: {exc}") from exc
+    for keyword, (arguments,) in FIXED_GLOBAL.items():
+        # Without them HAProxy would stay root.
+        if keyword not in fixed:
+            raise HelperError(f"Configuration policy: the global section needs '{keyword} {arguments[0]}'")
 
 
 def _remove_backup_files(backup_path: Path) -> None:
@@ -503,7 +554,7 @@ def make_backup() -> Path | None:
     return backup_path
 
 
-def restore_previous(previous: str | None) -> None:
+def restore_previous(previous: bytes | None) -> None:
     if previous is None:
         HAPROXY_CONFIG.unlink(missing_ok=True)
         return
@@ -517,41 +568,48 @@ def apply_config(reload_service: bool) -> None:
         raise HelperError("Configuration is empty")
     check_policy(config_text)
 
+    note = ""
     with exclusive_lock():
         companion = test_companion(config_text) if reload_service else ""
-        refuse_foreign_datagrams(config_text)
-        candidate = secure_temp_config(config_text)
+        refuse_foreign_ports(config_text, reload_service)
+        candidate = secure_temp_config(config_bytes(config_text))
         try:
             validate_config(candidate)
             # Kept in memory: the copy in the backup directory belongs to the
             # service account and is not trusted for a rollback.
-            previous = (
-                HAPROXY_CONFIG.read_text(encoding="utf-8")
-                if HAPROXY_CONFIG.exists()
-                else None
-            )
+            previous = HAPROXY_CONFIG.read_bytes() if HAPROXY_CONFIG.exists() else None
             make_backup()
+            # A server that was stopped starts with the new configuration.
+            action = "reload" if reload_service and is_active("haproxy.service") else "start"
             os.replace(candidate, HAPROXY_CONFIG)
         finally:
             candidate.unlink(missing_ok=True)
-        fsync_directory(HAPROXY_CONFIG.parent)
-        if reload_service:
-            # A server that was stopped starts with the new configuration.
-            action = "reload" if is_active("haproxy.service") else "start"
-            result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
-            if result.returncode != 0:
-                restore_previous(previous)
-                run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
+        try:
+            fsync_directory(HAPROXY_CONFIG.parent)
+            if reload_service:
+                result = run([SYSTEMCTL, action, "haproxy"], timeout=20)
                 require_success(result, "HAProxy reload; previous configuration restored")
-            try:
                 run_companion(companion)
-            except HelperError:
-                restore_previous(previous)
-                run([SYSTEMCTL, "reload", "haproxy"], timeout=20)
-                raise
-            keep_starting("haproxy.service")
+        except (HelperError, OSError):
+            restore_previous(previous)
+            if reload_service:
+                run([SYSTEMCTL, "reload" if action == "reload" else "stop", "haproxy"], timeout=20)
+            raise
+        if reload_service:
+            note = finish_apply("haproxy")
 
-    print("Config applied and HAProxy reloaded" if reload_service else "Config applied successfully")
+    print(("Config applied and HAProxy reloaded" if reload_service else "Config applied successfully") + note)
+
+
+def finish_apply(name: str) -> str:
+    """What is left once the new configuration serves. A failure here is no reason to call that refused."""
+    try:
+        keep_starting(ENGINES[name]["unit"])
+        if name == "caddy":
+            forget_caddy_certificates()
+    except (HelperError, OSError) as exc:
+        return f". Warning: {exc}"
+    return ""
 
 
 def check_config() -> None:
@@ -603,6 +661,8 @@ def nginx_directives(text: str):
                 raise HelperError("Unexpected symbol in the nginx configuration")
             yield tuple(context), words
             if char == "{":
+                if context and context[-1] in NGINX_LISTS:
+                    raise HelperError(f"nginx has no blocks inside '{context[-1]}'")
                 context.append(words[0])
             words = []
             index += 1
@@ -613,6 +673,7 @@ def nginx_directives(text: str):
             index += 1
         else:
             word = []
+            variable = False  # like nginx: every "{" after "${" still belongs to the word
             quote = char if char in "\"'" else ""
             index += bool(quote)
             while index < length:
@@ -620,9 +681,11 @@ def nginx_directives(text: str):
                 if char == "\\" and index + 1 < length:
                     word.append(text[index + 1] if text[index + 1] in "\\\"'" else text[index:index + 2])
                     index += 2
+                    variable = False
                     continue
-                if char == quote if quote else char in " \t\r\n;" or char == "{" and (not word or word[-1] != "$"):
+                if char == quote if quote else char in " \t\r\n;" or char == "{" and not variable:
                     break
+                variable = char == "$" or char == "{" and variable
                 word.append(char)
                 index += 1
             else:
@@ -640,9 +703,11 @@ def check_nginx_policy(text: str) -> None:
     for context, words in nginx_directives(text):
         name, arguments = words[0], words[1:]
         inside = context[-1] if context else ""
-        if inside in {"map", "geo", "types", "split_clients"}:
+        if inside in NGINX_LISTS:
             if name == "include":
                 raise HelperError("nginx may not include other files")
+            if inside != "types" and len(words) > 2:
+                raise HelperError(f"Unexpected entry in the nginx block '{inside}'")
             continue
         if name in NGINX_FIXED:
             if arguments not in NGINX_FIXED[name]:
@@ -740,7 +805,7 @@ def test_engine(name: str, text: str) -> str:
     """Policy and syntax of a configuration as the server would read it."""
     if name == "haproxy":
         check_policy(text)
-        candidate = secure_temp_config(text)
+        candidate = secure_temp_config(config_bytes(text))
         try:
             validate_config(candidate)
         finally:
@@ -837,9 +902,9 @@ def run_companion(text: str) -> None:
     raise HelperError(f"The nginx that carries UDP did not start, the previous configuration is back: {problem}")
 
 
-def refuse_foreign_datagrams(config: str) -> None:
-    """A reload of nginx says nothing when a port is taken, so look before."""
-    wanted = {item for item in needed_sockets("haproxy", config) if item[0] == "udp"}
+def refuse_foreign_ports(config: str, reload_service: bool) -> None:
+    """A reload succeeds even when a port is taken and the old configuration stays in force, so look before."""
+    wanted = {item for item in needed_sockets("haproxy", config) if reload_service or item[0] == "udp"}
     holders = foreign_holders("haproxy", wanted)
     if holders:
         raise HelperError(f"{port_names(holders)} is used by {', '.join(sorted({unit or name for name, unit in holders.values()}))}")
@@ -855,9 +920,13 @@ def udp_runtime() -> None:
         raise HelperError("No nginx runs beside HAProxy")
     with exclusive_lock():
         check_companion(text)
+        before = COMPANION_ACTIVE.read_bytes() if COMPANION_ACTIVE.exists() else None
         write_root_file(COMPANION_ACTIVE, nginx_with_modules(text).encode("utf-8"), *file_access("nginx"))
         if is_active(COMPANION_UNIT):
-            require_success(run([SYSTEMCTL, "reload", COMPANION_UNIT], timeout=40), "Reload")
+            result = run([SYSTEMCTL, "reload", COMPANION_UNIT], timeout=40)
+            if result.returncode and before is not None:  # otherwise nobody would try it again
+                write_root_file(COMPANION_ACTIVE, before, *file_access("nginx"))
+            require_success(result, "Reload")
     print("Applied")
 
 
@@ -914,26 +983,33 @@ def needed_sockets(name: str, text: str) -> set[tuple[str, str, int]]:
     return {item for item in found if item[2]}
 
 
-def port_holders(sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
-    """Who listens there already: {(protocol, port): (process, service)}."""
-    holders = {}
+def port_holders(
+    sockets: set[tuple[str, str, int]], own: set[str] | frozenset[str] = frozenset(),
+) -> dict[tuple[str, int], tuple[str, str]]:
+    """Who listens there already, except the services in ``own``: {(protocol, port): (process, service)}."""
+    found = []
     for protocol, option in (("tcp", "-Hltnp"), ("udp", "-Hlunp")):
         output = require_success(run([SS, option], timeout=10), "Port list")
         for line in output.splitlines():
             address, port = split_address(line.split()[3])
             match = re.search(r'\("([^"]+)",pid=(\d+)', line)
-            if not match or not any(
-                item[0] == protocol and item[2] == port and (not item[1] or not address or item[1] == address)
-                for item in sockets
-            ):
+            if not match or not any(item[0] == protocol and item[2] == port for item in sockets):
                 continue
             try:
                 group = Path(f"/proc/{match[2]}/cgroup").read_text(encoding="ascii")
             except OSError:
                 group = ""
             unit = re.search(r"/([^/\n]+\.service)", group)
-            holders[protocol, port] = (match[1], unit[1] if unit else "")
-    return holders
+            found.append((protocol, address, port, match[1], unit[1] if unit else ""))
+    # Another program may have the same TCP port for IPv6 only. What we listen on already works.
+    works = {(protocol, address, port) for protocol, address, port, _, unit in found if protocol == "tcp" and unit in own}
+    return {
+        (protocol, port): (process, unit) for protocol, address, port, process, unit in found
+        if unit not in own and any(
+            item[0] == protocol and item[2] == port and (not item[1] or not address or item[1] == address)
+            for item in sockets - works
+        )
+    }
 
 
 def port_names(holders: dict[tuple[str, int], tuple[str, str]]) -> str:
@@ -942,7 +1018,7 @@ def port_names(holders: dict[tuple[str, int], tuple[str, str]]) -> str:
 
 def foreign_holders(name: str, sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
     own = {ENGINES[name]["unit"], ENGINES[live_engine()]["unit"], COMPANION_UNIT}
-    return {key: holder for key, holder in port_holders(sockets).items() if holder[1] not in own}
+    return port_holders(sockets, own)
 
 
 def engine_conflicts() -> None:
@@ -968,12 +1044,16 @@ def install_engine_files(name: str, config: str, active: str) -> dict[Path, byte
     else:
         files = {Path(ENGINES[name]["config"]): config, Path(ENGINES[name]["active"]): active}
     before = {path: path.read_bytes() if path.exists() else None for path in files}
-    for path, text in files.items():
-        if name == "haproxy":
-            os.replace(secure_temp_config(text), path)
-        else:
-            write_root_file(path, text.encode("utf-8"), *file_access(name))
-        fsync_directory(path.parent)
+    try:
+        for path, text in files.items():
+            if name == "haproxy":
+                os.replace(secure_temp_config(config_bytes(text)), path)
+            else:
+                write_root_file(path, text.encode("utf-8"), *file_access(name))
+            fsync_directory(path.parent)
+    except OSError:
+        put_back(name, before)
+        raise
     return before
 
 
@@ -982,7 +1062,7 @@ def put_back(name: str, before: dict[Path, bytes | None]) -> None:
         if content is None:
             path.unlink(missing_ok=True)
         elif name == "haproxy":
-            os.replace(secure_temp_config(content.decode("utf-8")), path)
+            os.replace(secure_temp_config(content), path)
         else:
             write_root_file(path, content, *file_access(name))
 
@@ -1029,63 +1109,137 @@ def engine_apply() -> None:
         strangers = sorted({holder[1] or holder[0] for holder in foreign.values()})
         if strangers and (not request.get("take_over") or any(item not in WEB_SERVERS for item in strangers)):
             raise HelperError(f"{port_names(foreign)} is used by {', '.join(strangers)}")
-        make_backup()
+        backup = make_backup()
         before = install_engine_files(name, config, active)
         if previous == name and not strangers:
+            note = ""
             if request.get("reload"):
                 action = "reload" if is_active(unit) else "start"
                 result = run([SYSTEMCTL, action, unit], timeout=40)
                 if result.returncode:
                     put_back(name, before)
-                    run([SYSTEMCTL, "reload", unit], timeout=40)
+                    run([SYSTEMCTL, "reload" if action == "reload" else "stop", unit], timeout=40)
                     require_success(result, f"{ENGINES[name]['label']} {action}; previous configuration restored")
-                keep_starting(unit)
-            if name == "caddy":
-                forget_caddy_certificates()
-            print(f"Config applied to {ENGINES[name]['label']}")
+                note = finish_apply(name)
+            print(f"Config applied to {ENGINES[name]['label']}{note}")
             return
-        was_running = is_active(old_unit)
         stopped = [item for item in {old_unit, *strangers} if item != unit]
-        write_root_file(SWITCH_MARK, json.dumps({
-            "old": previous, "new": name, "strangers": strangers, "was_running": was_running,
-        }).encode("utf-8"), 0o600)
-        if stopped:
-            # The nginx beside HAProxy belongs to it and has to let go of its ports too.
-            beside = [COMPANION_UNIT] if name != "haproxy" else []
-            run([SYSTEMCTL, "stop", *stopped, *beside], timeout=40)
+        mark = {
+            "old": previous, "new": name, "strangers": strangers, "was_running": is_active(old_unit),
+            "enabled": [item for item in sorted({unit, old_unit, *strangers}) if is_enabled(item)],
+            "backup": backup.name if backup else "",
+        }
+        write_root_file(SWITCH_MARK, json.dumps(mark).encode("utf-8"), 0o600)
+        if strangers:
+            write_root_file(TAKEN_OVER, json.dumps(mark).encode("utf-8"), 0o600)
         problem = ""
         try:
+            if stopped:
+                # The nginx beside HAProxy belongs to it and has to let go of its ports too.
+                beside = [COMPANION_UNIT] if name != "haproxy" else []
+                run([SYSTEMCTL, "stop", *stopped, *beside], timeout=40)
             result = run([SYSTEMCTL, "restart", unit], timeout=40)
             if result.returncode or not is_active(unit):
-                problem = start_problem(unit) or "no reason given"
-            elif name == "haproxy":
+                raise HelperError(start_problem(unit) or result.stderr.strip() or "no reason given")
+            if name == "haproxy":
                 run_companion(companion_text(config))
-        except HelperError as exc:
+            hand_over(unit, stopped)
+        except (HelperError, OSError) as exc:
             problem = str(exc)
         if problem:
             run([SYSTEMCTL, "stop", unit], timeout=40)
-            put_back(name, before)
-            give_back(previous, strangers, was_running)
+            try:
+                put_back(name, before)
+            finally:  # with a full disk the previous server is needed even more
+                trouble = give_back(mark)
+            if trouble:  # the mark stays, so that the next start of the manager tries again
+                raise HelperError(f"{ENGINES[name]['label']} did not start: {problem}. {trouble}")
+            TAKEN_OVER.unlink(missing_ok=True)
             SWITCH_MARK.unlink(missing_ok=True)
             raise HelperError(f"{ENGINES[name]['label']} did not start, the previous server is back: {problem}")
-        hand_over(unit, stopped)
     print(f"{ENGINES[name]['label']} is serving now")
 
 
 def hand_over(unit: str, stopped: list[str]) -> None:
     """In this order the machine never starts without any server."""
     start_with_machine("enable", [unit])
-    if stopped:
-        start_with_machine("disable", stopped)
+    # A server that is not even installed cannot be disabled.
+    if leaving := [item for item in stopped if is_enabled(item)]:
+        start_with_machine("disable", leaving)
     SWITCH_MARK.unlink(missing_ok=True)
 
 
-def give_back(previous: str, strangers: list[str], was_running: bool) -> None:
-    back = [*strangers, *([ENGINES[previous]["unit"]] if was_running else [])]
+def read_switch(path: Path) -> dict:
+    """What engine_apply wrote down before the servers changed places."""
+    mark = json.loads(path.read_text(encoding="utf-8"))
+    old, new = engine_name(mark["old"]), engine_name(mark["new"])
+    strangers = [item for item in mark["strangers"] if item in WEB_SERVERS]
+    was_running = bool(mark["was_running"])
+    units = {ENGINES[old]["unit"], ENGINES[new]["unit"], *strangers}
+    # Marks of older versions do not say what started with the machine.
+    enabled = mark.get("enabled", [ENGINES[old]["unit"]] if was_running else [])
+    return {
+        "old": old, "new": new, "strangers": strangers, "was_running": was_running,
+        "enabled": [item for item in enabled if item in units], "backup": str(mark.get("backup", "")),
+    }
+
+
+def give_back(mark: dict) -> str:
+    """The servers that ran before run again; returns what is wrong if one of them does not."""
+    old_unit = ENGINES[mark["old"]]["unit"]
+    back = [*mark["strangers"], *([old_unit] if mark["was_running"] else [])]
     if back:
-        run([SYSTEMCTL, "start", *back], timeout=40)
-    if previous == "haproxy" and was_running and HAPROXY_CONFIG.exists():
-        run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8")))
+        run([SYSTEMCTL, "start", *back], timeout=95)  # systemd itself gives up after 90 seconds
+    down = [item for item in back if not is_active(item)]
+    if down:
+        return f"{', '.join(down)} could not be started again: {start_problem(down[0])}"
+    if mark["old"] == "haproxy" and mark["was_running"] and HAPROXY_CONFIG.exists():
+        try:
+            run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8", errors="surrogateescape")))
+        except (HelperError, OSError) as exc:  # the sites are back, and that matters more
+            print(f"UDP next to HAProxy: {exc}", file=sys.stderr)
+    return starts_as_before(mark)
+
+
+def starts_as_before(mark: dict) -> str:
+    """What starts with the machine, as it was before the servers changed places."""
+    units = sorted({ENGINES[mark["old"]]["unit"], ENGINES[mark["new"]]["unit"], *mark["strangers"]})
+    try:
+        for action, items in (
+            ("enable", [item for item in mark["enabled"] if not is_enabled(item)]),
+            ("disable", [item for item in units if item not in mark["enabled"] and is_enabled(item)]),
+        ):
+            if items:
+                start_with_machine(action, items)
+    except HelperError as exc:
+        return str(exc)
+    return ""
+
+
+def give_ports_back() -> None:
+    """After an undo: servers of others that were stopped for their ports run again.
+
+    ``backup`` is the file the undo went back to. It was made when the ports were taken, so
+    nothing happens for any other change."""
+    backup = read_json().get("backup")
+    returned: list[str] = []
+    with exclusive_lock():
+        try:
+            mark = read_switch(TAKEN_OVER)
+        except (OSError, ValueError, KeyError, TypeError, HelperError):
+            mark = None
+        if mark and backup and mark["backup"] == backup:
+            unit = ENGINES[live_engine()]["unit"]
+            if not mark["was_running"]:  # it cannot share the ports with them
+                run([SYSTEMCTL, "stop", unit, *([COMPANION_UNIT] if unit == "haproxy.service" else [])], timeout=40)
+            trouble = give_back(mark)
+            if trouble:
+                if not mark["was_running"] and not all(map(is_active, mark["strangers"])):
+                    run([SYSTEMCTL, "start", unit], timeout=40)
+                raise HelperError(trouble)
+            TAKEN_OVER.unlink(missing_ok=True)
+            returned = mark["strangers"]
+    print(json.dumps({"returned": returned}))
 
 
 def recover() -> None:
@@ -1094,10 +1248,9 @@ def recover() -> None:
         for folder, pattern in ((HAPROXY_CONFIG.parent, ".reverse-proxy-manager-*.cfg"), (ENGINE_DIR, "*/.candidate-*")):
             for path in folder.glob(pattern):
                 path.unlink(missing_ok=True)
+        unmask_leftover()
         try:
-            mark = json.loads(SWITCH_MARK.read_text(encoding="utf-8"))
-            old, new = engine_name(mark["old"]), engine_name(mark["new"])
-            strangers, was_running = [item for item in mark["strangers"] if item in WEB_SERVERS], bool(mark["was_running"])
+            mark = read_switch(SWITCH_MARK)
         except FileNotFoundError:
             print("Nothing to recover")
             return
@@ -1105,25 +1258,26 @@ def recover() -> None:
             SWITCH_MARK.unlink(missing_ok=True)
             print("Nothing to recover")
             return
+        old, new = mark["old"], mark["new"]
         old_unit, new_unit = ENGINES[old]["unit"], ENGINES[new]["unit"]
         if is_active(new_unit):
-            stopped = [item for item in {old_unit, *strangers} if item != new_unit]
+            stopped = [item for item in {old_unit, *mark["strangers"]} if item != new_unit]
             if stopped:
                 run([SYSTEMCTL, "stop", *stopped], timeout=40)
+            note = ""
             if new == "haproxy":
-                run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8")))
+                try:
+                    run_companion(companion_text(HAPROXY_CONFIG.read_text(encoding="utf-8", errors="surrogateescape")))
+                except (HelperError, OSError) as exc:  # trying this at every start would not help the sites
+                    note = f". Warning: {exc}"
             hand_over(new_unit, stopped)
-            print(f"{ENGINES[new]['label']} is serving now")
+            print(f"{ENGINES[new]['label']} is serving now{note}")
             return
         if new != old:
             run([SYSTEMCTL, "stop", new_unit], timeout=40)
-        give_back(old, strangers, was_running)
-        if was_running and not strangers and not is_active(old_unit):
-            raise HelperError(f"{ENGINES[old]['label']} does not start: {start_problem(old_unit)}")
-        if was_running:
-            start_with_machine("enable", [old_unit])
-        if new != old:
-            start_with_machine("disable", [new_unit])
+        if trouble := give_back(mark):
+            raise HelperError(trouble)
+        TAKEN_OVER.unlink(missing_ok=True)
         SWITCH_MARK.unlink(missing_ok=True)
         print(f"{ENGINES[old]['label']} is back")
 
@@ -1185,6 +1339,13 @@ def package_source(name: str, branch: str) -> str:
     return f"deb [signed-by={key}] {address}\n"
 
 
+def apt_install(*arguments: str) -> subprocess.CompletedProcess[str]:
+    """Only the download has a tight limit: stopping dpkg halfway would leave broken packages."""
+    options = ["install", "-y", "-o", "Dpkg::Options::=--force-confold", *arguments]
+    result = apt(*options, "--download-only")
+    return result if result.returncode else apt(*options, timeout=1800)
+
+
 def apt(*arguments: str, timeout: int = 420) -> subprocess.CompletedProcess[str]:
     return run([
         APT_GET, "-o", "Dpkg::Use-Pty=0", "-o", "DPkg::Lock::Timeout=120", *arguments,
@@ -1197,29 +1358,70 @@ def installed_version(package: str) -> str:
     return version if status == "installed" else ""
 
 
-def move_companion() -> None:
-    """The nginx beside HAProxy continues with the version that was just installed."""
-    active = re.sub(r"\Aload_module [^\n]*\n", "", COMPANION_ACTIVE.read_text(encoding="utf-8"))
-    check_companion(active)
-    write_root_file(COMPANION_ACTIVE, nginx_with_modules(active).encode("utf-8"), *file_access("nginx"))
-    if run([SYSTEMCTL, "restart", COMPANION_UNIT], timeout=40).returncode:
-        raise HelperError(f"The nginx that carries UDP did not start again: {start_problem(COMPANION_UNIT)}")
+def mask(unit: str) -> None:
+    write_root_file(MASK_MARK, unit.encode("ascii"), 0o600)
+    run([SYSTEMCTL, "mask", unit])
+
+
+def unmask_leftover() -> None:
+    """An installation that was cut off must not keep a server from starting for good."""
+    try:
+        unit = MASK_MARK.read_text(encoding="ascii").strip()
+    except OSError:
+        return
+    if unit in WEB_SERVERS:
+        if run([SYSTEMCTL, "unmask", unit]).returncode:
+            print(f"{unit} is still masked", file=sys.stderr)
+            return
+        run([SYSTEMCTL, "disable", unit])
+    MASK_MARK.unlink(missing_ok=True)
+
+
+def without_module(text: str) -> str:
+    return re.sub(r"\Aload_module [^\n]*\n", "", text)
+
+
+def start_with_new_nginx(files: list[Path], units: list[str]) -> None:
+    """The module for TCP and UDP is a separate file in some packages and built in in others."""
+    texts = {path: without_module(path.read_text(encoding="utf-8")) for path in files}
+    # The old program keeps serving until its replacement has proved to work.
+    if ENGINES["nginx"]["unit"] in units:
+        test_engine("nginx", Path(ENGINES["nginx"]["config"]).read_text(encoding="utf-8"))
+    if COMPANION_UNIT in units and COMPANION_ACTIVE in texts:
+        check_companion(texts[COMPANION_ACTIVE])
+    for path, text in texts.items():
+        write_root_file(path, nginx_with_modules(text).encode("utf-8"), *file_access("nginx"))
+    for unit in units:
+        if run([SYSTEMCTL, "restart", unit], timeout=40).returncode or not is_active(unit):
+            raise HelperError(start_problem(unit) or f"{unit} did not start")
 
 
 def install_packages(name: str, channel: str, branch: str) -> None:
     source = SOURCES / f"reverse-proxy-manager-{name}.list"
     before = source.read_bytes() if source.exists() else None
+
+    def previous_source() -> None:
+        if before is None:
+            source.unlink(missing_ok=True)
+        else:
+            write_root_file(source, before)
+
     if channel == "project":
         write_root_file(source, package_source(name, branch).encode())
-    old = installed_version(name)
-    running = live_engine() == name and is_active(ENGINES[name]["unit"])
+    old, old_module = installed_version(name), installed_version("libnginx-mod-stream") if name == "nginx" else ""
+    # Everything that runs this program: the live server, and nginx also beside HAProxy.
+    units = [ENGINES[name]["unit"]] if live_engine() == name else []
+    units = [unit for unit in units + [COMPANION_UNIT] * (name == "nginx") if is_active(unit)]
     # The packages start their own service at once, which would take the ports.
     own_service = f"{name}.service"
-    mask = Path("/etc/systemd/system") / own_service
-    masked = not running and not old and not mask.exists()
+    unmask_leftover()
+    link = Path("/etc/systemd/system") / own_service
+    # Older versions left no mark when they were cut off here.
+    leftover = name == "haproxy" and link.is_symlink() and os.readlink(link) == "/dev/null"
+    masked = not units and (leftover or not old and not link.exists())
     enabled, active = is_enabled(own_service), is_active(own_service)
     if masked:
-        run([SYSTEMCTL, "mask", own_service])
+        mask(own_service)
     try:
         result = apt("update", timeout=180)
         if result.returncode == 0:
@@ -1230,17 +1432,14 @@ def install_packages(name: str, channel: str, branch: str) -> None:
                 packages = ["-t", archive, name]
             if name == "nginx" and channel != "project" and "nginx.org" not in (before or b"").decode():
                 packages.append("libnginx-mod-stream")
-            result = apt("install", "-y", "--no-install-recommends", "-o", "Dpkg::Options::=--force-confold", *packages)
-        if result.returncode:
-            if before is None:
-                source.unlink(missing_ok=True)
-            else:
-                write_root_file(source, before)
-            require_success(result, "Installation")
+            result = apt_install("--no-install-recommends", *packages)
+        require_success(result, "Installation")
+    except Exception:
+        previous_source()
+        raise
     finally:
         if masked:
-            run([SYSTEMCTL, "unmask", own_service])
-            run([SYSTEMCTL, "disable", own_service])
+            unmask_leftover()
         elif old and own_service != ENGINES[live_engine()]["unit"]:
             # A package from another source may switch its service on: after the
             # next start of the machine it would fight for the ports.
@@ -1249,36 +1448,33 @@ def install_packages(name: str, channel: str, branch: str) -> None:
             if not active and is_active(own_service):
                 run([SYSTEMCTL, "stop", own_service], timeout=40)
     new = installed_version(name)
-    if name == "nginx" and new != old and is_active(COMPANION_UNIT):
-        move_companion()
-    if not running or new == old:
+    if new == old:
         print(f"{ENGINES[name]['label']} {new}")
         return
+    problem, files = "", {}
     if name == "nginx":
-        # The old program keeps serving until its replacement has proved to work.
-        text = Path(ENGINES[name]["config"]).read_text(encoding="utf-8")
-        problem = ""
+        # Also of a server that is stopped now, or it would not start again.
+        files = {path: path.read_bytes() for path in (ENGINES["nginx"]["active"], COMPANION_ACTIVE) if path.is_file()}
         try:
-            test_engine(name, text)
-            active = Path(ENGINES[name]["active"])
-            body = active.read_text(encoding="utf-8").removeprefix(f"load_module {NGINX_STREAM};\n")
-            write_root_file(active, nginx_with_modules(body).encode("utf-8"), *file_access(name))
-            result = run([SYSTEMCTL, "restart", ENGINES[name]["unit"]], timeout=40)
-            problem = result.stderr if result.returncode else ""
-        except HelperError as exc:
+            start_with_new_nginx(list(files), units)
+        except (HelperError, OSError) as exc:
             problem = str(exc)
-    else:
-        problem = "" if is_active(ENGINES[name]["unit"]) else start_problem(ENGINES[name]["unit"])
+    elif units and not is_active(units[0]):
+        problem = start_problem(units[0]) or "it does not start"
     if problem:
         # The old version may be in the archive of the branch before.
-        if before is None:
-            source.unlink(missing_ok=True)
-        else:
-            write_root_file(source, before)
+        previous_source()
         apt("update", timeout=180)
-        returned = apt("install", "-y", "--allow-downgrades", "-o", "Dpkg::Options::=--force-confold", f"{name}={old}")
-        run([SYSTEMCTL, "restart", ENGINES[name]["unit"]], timeout=40)
+        packages = [f"{name}={old}"] + ([f"libnginx-mod-stream={old_module}"] if old_module else [])
+        returned = apt_install("--allow-downgrades", *packages)
+        for path, content in files.items():
+            write_root_file(path, content, *file_access("nginx"))
+        for unit in units:
+            run([SYSTEMCTL, "restart", unit], timeout=40)
+        down = [unit for unit in units if not is_active(unit)]
         outcome = f"version {old} is back" if returned.returncode == 0 else "the old version could not be installed again"
+        if down:
+            outcome += f", but {', '.join(down)} does not run"
         raise HelperError(f"{ENGINES[name]['label']} {new} does not work with this configuration, {outcome}: {problem}")
     print(f"{ENGINES[name]['label']} {old or '-'} -> {new}")
 
@@ -1319,13 +1515,14 @@ def install_caddy() -> None:
         try:
             test_engine("caddy", Path(ENGINES["caddy"]["config"]).read_text(encoding="utf-8"))
             result = run([SYSTEMCTL, "restart", ENGINES["caddy"]["unit"]], timeout=40)
-            problem = start_problem(ENGINES["caddy"]["unit"]) if result.returncode else ""
+            problem = (start_problem(ENGINES["caddy"]["unit"]) or result.stderr) if result.returncode else ""
         except HelperError as exc:
             problem = str(exc)
         if problem:
             os.replace(previous, binary)
             run([SYSTEMCTL, "restart", ENGINES["caddy"]["unit"]], timeout=40)
-            raise HelperError(f"Caddy {version} does not work with this configuration, the old version is back: {problem}")
+            outcome = "is back" if is_active(ENGINES["caddy"]["unit"]) else "was put back, but does not run"
+            raise HelperError(f"Caddy {version} does not work with this configuration, the old version {outcome}: {problem}")
     print(f"Caddy {version}")
 
 
@@ -1339,13 +1536,10 @@ def engine_install(now: bool) -> None:
         raise HelperError("Only branches with long support are installed")
     if not now:
         # The service of the manager sees a read-only system, packages need the real one.
-        result = subprocess.run(
-            [
-                SYSTEMD_RUN, "--quiet", "--collect", "--wait", "--pipe", "--unit=reverse-proxy-install",
-                "--property=TimeoutStopSec=600", "/usr/local/sbin/reverse-proxy-manager-privileged", "engine-install-now",
-            ],
-            input=json.dumps(request), capture_output=True, text=True, timeout=900, check=False,
-        )
+        result = run([
+            SYSTEMD_RUN, "--quiet", "--collect", "--wait", "--pipe", "--unit=reverse-proxy-install",
+            "--property=TimeoutStopSec=600", "/usr/local/sbin/reverse-proxy-manager-privileged", "engine-install-now",
+        ], text_input=json.dumps(request), timeout=INSTALL_SECONDS)
         if result.returncode:
             raise HelperError((result.stderr or result.stdout).strip()[-2000:] or "The installation failed")
         print(result.stdout.strip())
@@ -1427,15 +1621,13 @@ def validate_lineage_name(value: object) -> str:
     return value
 
 
-def lineage_name_for(domain: str, storage_key: str | None) -> str:
+def lineage_name_for(domain: str, storage_key: str) -> str:
     """Certbot lineage for a certificate record.
 
     Every record owns its lineage, so issuing a second certificate for the same
     domain neither stops the renewal of the first one nor shares its fate when
     either of them is deleted.
     """
-    if storage_key is None:
-        return domain
     return f"{domain[:200].rstrip('.-')}-{storage_key[:8]}"
 
 
@@ -1501,8 +1693,14 @@ def cloudflare_request(
                 "Cloudflare rejected the token. Create an API Token from the "
                 "'Edit zone DNS' template and restrict it to the required zone(s)."
             ) from exc
-        raise HelperError(f"Cloudflare API request failed with HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        try:  # the reason is in the body
+            result = json.loads(exc.read(100_000))
+        except (OSError, http.client.HTTPException, ValueError):
+            result = None
+        if not isinstance(result, dict) or not result.get("errors"):
+            raise HelperError(f"Cloudflare API request failed with HTTP {exc.code}") from exc
+        result["success"] = False
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise HelperError(f"Cloudflare API is unavailable: {type(exc).__name__}") from exc
     if not isinstance(result, dict) or not result.get("success"):
         messages = result.get("errors", []) if isinstance(result, dict) else []
@@ -1609,11 +1807,80 @@ def cloudflare_delete() -> None:
     print("Cloudflare credentials deleted")
 
 
-def _record(item: dict) -> dict:
+def installation_id() -> str:
+    """Tells the records of this manager from those of another one that uses the same zone."""
+    for attempt in (1, 2):
+        try:
+            value = INSTALLATION_ID.read_text(encoding="ascii").strip()
+            if re.fullmatch(r"[0-9a-f]{16}", value):
+                return value
+        except (FileNotFoundError, UnicodeDecodeError):
+            pass
+        if attempt == 1:
+            write_root_file(INSTALLATION_ID, f"{secrets.token_hex(8)}\n".encode("ascii"))
+    raise HelperError(f"{INSTALLATION_ID} cannot be read")
+
+
+def own_mark() -> str:
+    return f"{RECORD_MARK} {installation_id()}"
+
+
+def database_rows(query: str) -> list[dict]:
+    """Rows from the database of the manager, read by its own account: the file is not trusted."""
+    script = (
+        "import json, sqlite3, sys; db = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True, timeout=5); "
+        "db.row_factory = sqlite3.Row; print(json.dumps([dict(row) for row in db.execute(sys.argv[2])]))"
+    )
+    result = run(["/usr/bin/python3", "-I", "-c", script, str(DATABASE), query], timeout=20, unprivileged=True)
+    if result.returncode:
+        raise HelperError(f"The database cannot be read: {(result.stderr.strip().splitlines() or ['no reason given'])[-1]}")
+    return json.loads(result.stdout)
+
+
+def own_address() -> str:
+    """Where this server is reached: as set in the manager, else as seen from outside."""
+    try:
+        chosen = database_rows("SELECT value FROM app_settings WHERE key = 'dns_address'")
+        if chosen and chosen[0]["value"]:
+            return str(chosen[0]["value"]).strip().lower()
+    except (HelperError, ValueError, KeyError):
+        pass
+    request = urllib.request.Request("https://1.1.1.1/cdn-cgi/trace", headers={"User-Agent": "reverse-proxy-manager"})
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            text = response.read(4000).decode("ascii", "replace")
+    except (OSError, http.client.HTTPException):
+        return ""
+    return next((line[3:].strip() for line in text.splitlines() if line.startswith("ip=")), "")
+
+
+def leads_to(item: dict, address: str) -> bool:
+    content = str(item.get("content", "")).lower().rstrip(".")
+    if not address or item.get("type") != "CNAME":
+        return bool(address) and content == address
+    try:
+        return address in {entry[4][0] for entry in socket.getaddrinfo(content, None)}
+    except (OSError, UnicodeError):
+        return False
+
+
+def made_here(items: list[dict]) -> list[bool]:
+    """Which records this manager made.
+
+    Up to version 4.5.0 every installation used the same mark. Such a record counts as ours only
+    if it leads to this server, because one of another installation leads to that one."""
+    mark = own_mark()
+    address = own_address() if any(item.get("comment") == RECORD_MARK for item in items) else ""
+    return [
+        item.get("comment") == mark or item.get("comment") == RECORD_MARK and leads_to(item, address) for item in items
+    ]
+
+
+def _record(item: dict, ours: bool) -> dict:
     return {
         "id": str(item.get("id", "")), "type": str(item.get("type", "")),
         "name": str(item.get("name", "")).lower().rstrip("."), "content": str(item.get("content", ""))[:500],
-        "proxied": bool(item.get("proxied")), "made_here": item.get("comment") == RECORD_MARK,
+        "proxied": bool(item.get("proxied")), "made_here": ours,
     }
 
 
@@ -1634,12 +1901,12 @@ def cloudflare_records() -> None:
         rows: list[dict] = []
         for page in range(1, 21):
             part = cloudflare_request(token, "GET", f"{base}?per_page=500&page={page}")
-            rows += [_record(item) for item in part.get("result", [])]
+            rows += part.get("result", [])
             if page >= int((part.get("result_info") or {}).get("total_pages") or 1):
                 break
         else:
             raise HelperError(f"Zone '{zone}' has too many records")
-        print(json.dumps({"records": rows}))
+        print(json.dumps({"records": [_record(*pair) for pair in zip(rows, made_here(rows))]}))
     elif action == "create":
         name, kind, content = validate_acme_domain(payload.get("name")), payload.get("type"), payload.get("content")
         if name.removeprefix("*.") != zone and not name.endswith(f".{zone}"):
@@ -1655,14 +1922,14 @@ def cloudflare_records() -> None:
             raise HelperError("Invalid address for the record") from exc
         made = cloudflare_request(token, "POST", base, {
             "type": kind, "name": name, "content": content, "ttl": 1,
-            "proxied": payload.get("proxied") is True, "comment": RECORD_MARK,
+            "proxied": payload.get("proxied") is True, "comment": own_mark(),
         }).get("result") or {}
-        print(json.dumps({"record": _record(made)}))
+        print(json.dumps({"record": _record(made, True)}))
     elif action == "delete":
         number = payload.get("record_id")
         if not isinstance(number, str) or not re.fullmatch(r"[0-9a-f]{32}", number):
             raise HelperError("Invalid record")
-        if not _record(cloudflare_request(token, "GET", f"{base}/{number}").get("result") or {})["made_here"]:
+        if made_here([cloudflare_request(token, "GET", f"{base}/{number}").get("result") or {}]) != [True]:
             raise HelperError("This record was not made by the manager")
         cloudflare_request(token, "DELETE", f"{base}/{number}")
         print(json.dumps({"deleted": True}))
@@ -1753,6 +2020,7 @@ def read_lineage_key(lineage_name: str) -> str | None:
 
 
 def write_lineage_key(lineage_name: str, storage_key: str) -> None:
+    """Only read by older versions, which an update may go back to, and by enrol_lineages."""
     with as_app_user():
         lineage_key_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
         write_owned_file(
@@ -1765,6 +2033,75 @@ def write_lineage_key(lineage_name: str, storage_key: str) -> None:
 def delete_lineage_key(lineage_name: str) -> None:
     with as_app_user():
         lineage_key_path(lineage_name).unlink(missing_ok=True)
+
+
+def registered_key(lineage_name: str) -> str | None:
+    """Storage key of a certificate of this manager, "" without one; None if it belongs to somebody else."""
+    try:
+        value = (LINEAGES / lineage_name).read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    return validate_storage_key(value) if value else ""
+
+
+def register_lineage(lineage_name: str, storage_key: str) -> None:
+    write_root_file(LINEAGES / lineage_name, f"{storage_key}\n".encode("ascii"), 0o600)
+
+
+def forget_lineage(lineage_name: str) -> None:
+    (LINEAGES / lineage_name).unlink(missing_ok=True)
+    delete_lineage_key(lineage_name)
+
+
+def made_by_manager(lineage_name: str, storage_key: str) -> bool:
+    """What Certbot wrote down as root: only certificates of the manager use its folder or its tokens."""
+    try:
+        text = (LE_RENEWAL_DIR / f"{lineage_name}.conf").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if storage_key and lineage_name.endswith(f"-{storage_key[:8]}"):
+        return True
+    return bool(re.search(
+        rf"^[^=#\n]+=\s*(?:{re.escape(str(ACME_WEBROOT))}/?,?|{re.escape(str(CF_CREDENTIAL_DIR))}/[0-9a-f]{{32}}\.ini)\s*$",
+        text, re.MULTILINE,
+    ))
+
+
+def enrol_lineages() -> None:
+    """Enter the certificates from before the register, called by the installer with every update.
+
+    What the manager calls its own is only a claim, as its account can write there. Certbot's own
+    files have to agree, and that account may not call this at all."""
+    if os.environ.get("SUDO_UID") == str(app_ids()[0]):
+        raise HelperError("Only the owner of this machine may do this")
+    claims: dict[str, str] = {}
+    problem = ""
+    try:
+        for row in database_rows("SELECT * FROM certificates WHERE cert_type = 'letsencrypt'"):
+            folder = Path(row.get("combined_path") or row.get("cert_path") or "").parent.name
+            claims[str(row.get("lineage_name") or row["domain"])] = folder if STORAGE_KEY_RE.fullmatch(folder) else ""
+    except (HelperError, ValueError, KeyError) as exc:
+        problem = str(exc) if DATABASE.exists() else ""
+    with as_app_user():
+        for path in lineage_key_dir().glob("*.key") if lineage_key_dir().is_dir() else ():
+            if key := read_lineage_key(path.stem):
+                claims[path.stem] = key
+    added = 0
+    for name, key in sorted(claims.items()):
+        if not LINEAGE_RE.fullmatch(name) or not (LE_RENEWAL_DIR / f"{name}.conf").is_file() or registered_key(name) is not None:
+            continue
+        if made_by_manager(name, key):
+            register_lineage(name, key)
+            added += 1
+        else:
+            print(f"Certificate {name}: not made by the manager according to Certbot, its renewals are no longer copied")
+    print(f"Certificates of the manager: {added} entered")
+    try:
+        refresh_copies()  # a renewal may have come in between
+    except (HelperError, OSError) as exc:
+        problem = problem or str(exc)
+    if problem:
+        raise HelperError(problem)
 
 
 def write_owned_file(path: Path, content: bytes, mode: int) -> None:
@@ -1783,6 +2120,10 @@ def write_owned_file(path: Path, content: bytes, mode: int) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def lineage_destination(lineage_name: str, storage_key: str) -> Path:
+    return cert_destination_for_key(storage_key) if storage_key else cert_destination(lineage_name)
+
+
 def copy_letsencrypt_certificate(lineage_name: str) -> dict:
     lineage_name = validate_lineage_name(lineage_name)
     lineage = LE_LIVE_DIR / lineage_name
@@ -1791,6 +2132,9 @@ def copy_letsencrypt_certificate(lineage_name: str) -> dict:
     if not fullchain_source.is_file() or not key_source.is_file():
         raise HelperError(f"Let's Encrypt certificate files not found for {lineage_name}")
 
+    storage_key = registered_key(lineage_name)
+    if storage_key is None:
+        raise HelperError(f"The certificate {lineage_name} was not made by this manager")
     cert_data = fullchain_source.read_bytes()
     key_data = key_source.read_bytes()
     expiry_result = run([OPENSSL, "x509", "-enddate", "-noout", "-in", str(fullchain_source)])
@@ -1799,12 +2143,7 @@ def copy_letsencrypt_certificate(lineage_name: str) -> dict:
     expires_at = datetime.strptime(raw_expiry, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
 
     with as_app_user():
-        storage_key = read_lineage_key(lineage_name)
-        destination = (
-            cert_destination_for_key(storage_key)
-            if storage_key
-            else cert_destination(lineage_name)
-        )
+        destination = lineage_destination(lineage_name, storage_key)
         destination.mkdir(parents=True, exist_ok=True, mode=0o700)
         cert_path = destination / "fullchain.pem"
         key_path = destination / "privkey.pem"
@@ -1819,6 +2158,49 @@ def copy_letsencrypt_certificate(lineage_name: str) -> dict:
         "combined_path": str(combined_path),
         "expires_at": expires_at.isoformat(),
     }
+
+
+def is_copied(lineage_name: str, storage_key: str) -> bool:
+    cert, key = ((LE_LIVE_DIR / lineage_name / name).read_bytes() for name in ("fullchain.pem", "privkey.pem"))
+    try:
+        with as_app_user():
+            folder = lineage_destination(lineage_name, storage_key)
+            return all(
+                (folder / name).read_bytes() == content
+                for name, content in (("fullchain.pem", cert), ("privkey.pem", key), ("combined.pem", cert + key))
+            )
+    except OSError:
+        return False
+
+
+def refresh_copies() -> list[str]:
+    """Certbot tells about a renewal once. What could not be copied or loaded then is made up for here."""
+    done, problems = [], []
+    for path in sorted(LINEAGES.glob("[a-z0-9]*")):
+        name = path.name
+        try:
+            key = registered_key(name)
+            if key is None or not (LE_LIVE_DIR / name / "fullchain.pem").is_file() or is_copied(name, key):
+                continue
+            RELOAD_MARK.touch(mode=0o600)
+            copy_letsencrypt_certificate(name)
+            done.append(name)
+        except (HelperError, OSError, ValueError) as exc:
+            problems.append(f"{name}: {exc}")
+    if RELOAD_MARK.exists():
+        load_renewed()
+    if problems:
+        raise HelperError("Renewed certificates could not be copied: " + "; ".join(problems))
+    return done
+
+
+def load_renewed() -> None:
+    name = live_engine()
+    if name == "caddy":
+        copy_caddy_certificates(Path(ENGINES[name]["config"]).read_text(encoding="utf-8"))
+    if is_active(ENGINES[name]["unit"]):  # otherwise it reads them when it starts
+        require_success(run([SYSTEMCTL, "reload", ENGINES[name]["unit"]], timeout=40), "Reload after certificate renewal")
+    RELOAD_MARK.unlink(missing_ok=True)
 
 
 def install_deploy_hook() -> None:
@@ -1850,10 +2232,14 @@ def issue_certificate() -> None:
     if not isinstance(email, str) or not EMAIL_RE.fullmatch(email):
         raise HelperError("Invalid email")
 
-    storage_key = payload.get("storage_key")
-    if storage_key is not None:
-        storage_key = validate_storage_key(storage_key)
+    storage_key = validate_storage_key(payload.get("storage_key"))
     lineage_name = validate_lineage_name(lineage_name_for(primary_domain, storage_key))
+    known = registered_key(lineage_name)
+    if known != storage_key and (
+        known is not None or (LE_RENEWAL_DIR / f"{lineage_name}.conf").exists() or (LE_LIVE_DIR / lineage_name).exists()
+    ):
+        # Certbot would answer with the existing certificate and its key.
+        raise HelperError(f"Certbot already has a certificate named {lineage_name}")
 
     install_deploy_hook()
     command = [CERTBOT, "certonly"]
@@ -1880,14 +2266,14 @@ def issue_certificate() -> None:
     ])
     for domain in domains:
         command.extend(["-d", domain])
-    if storage_key is not None:
-        write_lineage_key(lineage_name, storage_key)
+    register_lineage(lineage_name, storage_key)
+    write_lineage_key(lineage_name, storage_key)
     try:
         require_success(run(command, timeout=timeout), "Certbot issuance")
         result = copy_letsencrypt_certificate(lineage_name)
     except Exception:
-        if storage_key is not None:
-            delete_lineage_key(lineage_name)
+        if known is None:
+            forget_lineage(lineage_name)
         raise
     print(json.dumps(result))
 
@@ -1898,8 +2284,11 @@ def renew_certificates() -> None:
         [CERTBOT, "renew", "--non-interactive", "--no-random-sleep-on-renew"],
         timeout=360,
     )
+    copied = refresh_copies()  # also when Certbot failed, perhaps with a certificate of somebody else
     output = require_success(result, "Certbot renewal")
     print(output or "Certificate renewal completed")
+    if copied:
+        print(f"Brought up to date: {', '.join(copied)}")
 
 
 def sync_renewed() -> None:
@@ -1909,27 +2298,31 @@ def sync_renewed() -> None:
     lineage = Path(raw_lineage)
     if lineage.parent != LE_LIVE_DIR or not lineage.is_dir():
         raise HelperError("Invalid Certbot lineage")
+    # Certbot calls this for every certificate on the machine. The key of a mail server is none of our business.
+    if not LINEAGE_RE.fullmatch(lineage.name) or registered_key(lineage.name) is None:
+        return
+    RELOAD_MARK.touch(mode=0o600)
     copy_letsencrypt_certificate(lineage.name)
-    name = live_engine()
-    if name == "caddy":
-        copy_caddy_certificates(Path(ENGINES[name]["config"]).read_text(encoding="utf-8"))
-    result = run([SYSTEMCTL, "reload", ENGINES[name]["unit"]], timeout=40)
-    require_success(result, "Reload after certificate renewal")
+    load_renewed()
 
 
 def delete_lineage() -> None:
     lineage_name = validate_lineage_name(read_json().get("lineage_name"))
     if not (LE_RENEWAL_DIR / f"{lineage_name}.conf").is_file():
         # A record restored from a backup may outlive its Certbot lineage.
-        delete_lineage_key(lineage_name)
+        forget_lineage(lineage_name)
         print("Certbot certificate was already deleted")
+        return
+    if registered_key(lineage_name) is None:
+        # The record in the manager may go, the certificate stays with its owner.
+        print("The certificate was not made by this manager and stays with Certbot")
         return
     result = run(
         [CERTBOT, "delete", "--cert-name", lineage_name, "--non-interactive"],
         timeout=60,
     )
     require_success(result, "Certbot certificate deletion")
-    delete_lineage_key(lineage_name)
+    forget_lineage(lineage_name)
     print("Certbot certificate deleted")
 
 
@@ -1955,6 +2348,8 @@ def main() -> None:
         engine_apply()
     elif command == "recover":
         recover()
+    elif command == "engine-give-back":
+        give_ports_back()
     elif command == "engine-runtime":
         engine_runtime()
     elif command == "udp-runtime":
@@ -1987,6 +2382,8 @@ def main() -> None:
         cloudflare_delete()
     elif command == "install-hook":
         install_deploy_hook()
+    elif command == "enrol-lineages":
+        enrol_lineages()
     elif command == "sync-renewed":
         sync_renewed()
     else:
@@ -1996,6 +2393,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (HelperError, OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (HelperError, OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)

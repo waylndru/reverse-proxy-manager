@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from .. import engines
+from .. import engines, runtime
 
 router = APIRouter()
 
@@ -18,4 +18,7 @@ def control(action: str):
     ok, message = engines.control(action)
     if not ok:
         raise HTTPException(500, message)
+    if action != "stop":
+        # HAProxy starts with empty tables of blocked clients and revoked passes.
+        runtime.sync(force=True)
     return {"ok": True, "message": message}

@@ -13,6 +13,7 @@ DOMAIN_RE = re.compile(
 SERVER_NAME_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
+NO_TIMEOUT = "24d"
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,253}$")
 SECTION_HEADERS = {
     "global", "defaults", "frontend", "backend", "listen", "program",
@@ -55,6 +56,56 @@ def _proxy_name(value: str) -> str:
     value = _single_line(value, "name", 100)
     if not NAME_RE.fullmatch(value):
         raise ValueError("name may contain only letters, numbers, '.', '_' and '-'")
+    return value
+
+
+def is_reserved_name(name: str) -> bool:
+    """Names of the parts the manager writes into the configuration by itself. Services and
+    entries of older releases may have one, so this is asked for new names only."""
+    return name.lower() in {"stats", "acme_challenge"} or name.lower().startswith("rpm_")
+
+
+def _new_name(value: str) -> str:
+    value = _proxy_name(value)
+    if is_reserved_name(value):
+        raise ValueError(f"the name '{value}' is used by the manager itself; choose another one")
+    return value
+
+
+def _address(value: str, field_name: str = "address") -> str:
+    """An IP address or a host name, also in the notations of HAProxy such as ipv4@10.0.0.5 or unix@/run/app.sock."""
+    value = _single_line(value, field_name, 255)
+    if any(char.isspace() for char in value):
+        raise ValueError(f"{field_name} must not contain whitespace")
+    host = re.sub(r"^[a-z0-9+]+@", "", value)
+    if not re.fullmatch(r"/?[A-Za-z0-9_][A-Za-z0-9_.-]*|/[A-Za-z0-9_./-]+", host):
+        bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        if not re.fullmatch(r"[A-Za-z0-9_.:%-]+", bare) or not _is_ip_address(bare):
+            raise ValueError(
+                f"{field_name} must be an IP address or a host name, without http://, a port or a path"
+            )
+    return value
+
+
+def _bind_address(value: str) -> str:
+    value = _single_line(value, "bind_address", 255)
+    if any(char.isspace() for char in value):
+        raise ValueError("bind_address must not contain whitespace")
+    # Several addresses are possible: 10.0.0.1:80,10.0.0.2 gets the port of the entry at the end.
+    *others, last = value.split(",")
+    if re.sub(r"^[a-z0-9+]+@", "", last) not in {"", "*"}:
+        _address(last, "bind_address")
+    if any(not re.fullmatch(r"[A-Za-z0-9_.:*%@/+\[\]-]+", item) for item in others):
+        raise ValueError("bind_address contains characters that no address has")
+    return value
+
+
+def _rule_path(value: str) -> str:
+    """A path that a request can have."""
+    if not value.startswith("/"):
+        raise ValueError(f"'{value}' is not a path: it has to begin with /")
+    if any(char in "?#\"\\" for char in value):
+        raise ValueError(f"'{value}' cannot be a path: leave out everything from ? or # on, and quotes and backslashes")
     return value
 
 
@@ -117,7 +168,7 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class ServerCreate(StrictModel):
+class ServerFields(StrictModel):
     name: str
     address: str
     port: int = Field(ge=1, le=65535)
@@ -129,16 +180,13 @@ class ServerCreate(StrictModel):
 
     _validate_name = field_validator("name")(_proxy_name)
 
-    @field_validator("address")
-    @classmethod
-    def validate_address(cls, value: str) -> str:
-        value = _single_line(value, "address", 255)
-        if any(char.isspace() for char in value):
-            raise ValueError("address must not contain whitespace")
-        return value
+
+class ServerCreate(ServerFields):
+    _validate_address = field_validator("address")(_address)
 
 
-class ServerOut(ServerCreate):
+class ServerOut(ServerFields):
+    # Older releases accepted more, and what they saved has to stay readable.
     id: int
     backend_id: int
 
@@ -290,7 +338,7 @@ class BackendCreate(ProtectionFields):
         value = _single_line(value, "health_check_uri", 255)
         if not value.startswith("/") or any(char.isspace() for char in value):
             raise ValueError("health_check_uri must be a path without whitespace")
-        return value
+        return value.partition("#")[0]  # the rest never reaches a server
 
 
 class BackendOut(BaseModel):
@@ -348,8 +396,7 @@ class RoutingRuleCreate(StrictModel):
         """Values that no request can ever have. Rules from older releases may contain them,
         so this is asked for new rules only."""
         if self.rule_type in {"path", "path_prefix"}:
-            if not self.match_value.startswith("/"):
-                raise ValueError(f"'{self.match_value}' is not a path: it has to begin with /")
+            _rule_path(self.match_value)
         elif not SERVER_NAME_RE.fullmatch(self.match_value.lower().removeprefix("*.")):
             raise ValueError(f"'{self.match_value}' is not a host name such as app.example.com")
 
@@ -402,13 +449,7 @@ class FrontendCreate(StrictModel):
     _validate_extra = field_validator("extra_config")(_extra_config)
     _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
-    @field_validator("bind_address")
-    @classmethod
-    def validate_bind_address(cls, value: str) -> str:
-        value = _single_line(value, "bind_address", 255)
-        if any(char.isspace() for char in value):
-            raise ValueError("bind_address must not contain whitespace")
-        return value
+    _validate_bind_address = field_validator("bind_address")(_bind_address)
 
     @model_validator(mode="after")
     def validate_ssl_configuration(self):
@@ -523,13 +564,7 @@ class FrontendImport(StrictModel):
     _validate_extra = field_validator("extra_config")(_extra_config)
     _validate_own = field_validator("extra_nginx", "extra_caddy")(_own_directives)
 
-    @field_validator("bind_address")
-    @classmethod
-    def validate_bind_address(cls, value: str) -> str:
-        value = _single_line(value, "bind_address", 255)
-        if any(char.isspace() for char in value):
-            raise ValueError("bind_address must not contain whitespace")
-        return value
+    _validate_bind_address = field_validator("bind_address")(_bind_address)
 
 
 def _passthrough_target(value: str, field_name: str = "target_address") -> str:
@@ -849,7 +884,8 @@ class SettingsUpdate(StrictModel):
         value = _single_line(value, "timeout", 20)
         if not re.fullmatch(r"\d+(?:ms|s|m|h|d)", value):
             raise ValueError("timeout must look like 500ms, 5s, 2m or 1h")
-        return value
+        # To HAProxy 0 means no limit, to nginx no time at all. This is the longest both can wait.
+        return value if int(re.match(r"\d+", value)[0]) else NO_TIMEOUT
 
     @field_validator("stats_user")
     @classmethod
@@ -980,13 +1016,18 @@ class ServicePublish(ProtectionFields):
             raise ValueError("hostname must be a host name such as app.example.com")
         return value
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _new_name(value) if value.strip() else ""
+
     @field_validator("path")
     @classmethod
     def validate_path(cls, value: str) -> str:
         value = value.strip() or "/"
         if not value.startswith("/") or any(char.isspace() for char in value) or len(value) > 255:
             raise ValueError("path must start with / and contain no spaces")
-        return value
+        return _rule_path(value)
 
 
 class PortPublish(StrictModel):
@@ -1000,7 +1041,7 @@ class PortPublish(StrictModel):
     udp_timeout: int = Field(default=60, ge=1, le=86_400)
     allow_networks: str = Field(default="", max_length=1200)
 
-    _validate_name = field_validator("name")(_proxy_name)
+    _validate_name = field_validator("name")(_new_name)
 
 
 class ComputerPublish(StrictModel):

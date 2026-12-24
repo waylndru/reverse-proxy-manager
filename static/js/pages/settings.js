@@ -1,5 +1,5 @@
-import { html, useState, useEffect, Lamp, Action, Button, Field, Text, Num, Area, Switch, Select, Segmented, Note, useLoad, confirmAction } from '../ui.js';
-import { t, tn, store, update, api, attempt, refresh, language, dateTime, duration, number, bytes, toast } from '../core.js';
+import { html, useState, useEffect, Lamp, Action, Field, Text, Num, Area, Switch, Segmented, Note, useLoad, confirmAction, Failed, Form, Submit } from '../ui.js';
+import { t, store, update, api, attempt, refresh, language, dateTime, duration, number } from '../core.js';
 import { setTheme, signOut } from '../app.js';
 import { Copies } from './copies.js';
 import { Engines } from './engines.js';
@@ -33,7 +33,7 @@ function Server() {
         <div><dt>${t('Connections')}</dt><dd>${data.connections == null ? '–' : data.max_connections ? `${number(data.connections)} / ${number(data.max_connections)}` : number(data.connections)}</dd></div>${data.idle_percent != null && html`<div><dt>${t('Load')}</dt><dd>${100 - data.idle_percent}%</dd></div>`}</dl>
       <div class="actions">${running === false ? html`<${Action} kind="primary" onClick=${() => control('start')}>${t('Start')}<//>` : html`<${Action} onClick=${() => control('reload')} title=${t('Rereads the configuration without dropping connections')}>${t('Reload')}<//>
         <${Action} onClick=${() => control('restart', { title: t('Restart {engine}?'), text: t('All current connections will be dropped.'), action: t('Restart') })}>${t('Restart')}<//><${Action} kind="danger" onClick=${() => control('stop', { title: t('Stop {engine}?'), text: t('All sites will stop opening until you start it again.'), action: t('Stop') })}>${t('Stop')}<//>`}</div></section>
-    ${form && html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await save(); }}><h2>${t('Limits and timeouts')}</h2>
+    <${Failed} load=${settings} />${form && html`<${Form} class="plate stack" onSubmit=${save}><h2>${t('Limits and timeouts')}</h2>
       <div class="form-grid"><${Field} label=${t('Connection limit')}><${Num} min="1" value=${form.global_maxconn} onInput=${global_maxconn => change({ global_maxconn })} required /><//>
         ${[['timeout_connect', 'Connecting to a server'], ['timeout_client', 'Silence from a visitor'], ['timeout_server', 'Silence from a server'], ['timeout_tunnel', 'Silence in WebSocket and TCP']].map(([key, name]) => html`<${Field} key=${key} label=${t(name)}><${Text} class="mono" value=${form[key]} onInput=${value => change({ [key]: value })} required /><//>`)}
         <${Field} label=${t('Earlier configurations to keep')}><${Num} min="5" max="500" value=${form.config_backup_limit} onInput=${config_backup_limit => change({ config_backup_limit })} required /><//></div>
@@ -41,23 +41,24 @@ function Server() {
       ${statsOn && html`<div class="form-grid"><${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${form.stats_port} onInput=${stats_port => change({ stats_port })} /><//><${Field} label=${t('User name')}><${Text} value=${form.stats_user} onInput=${stats_user => change({ stats_user })} /><//>
         <${Field} label=${t('Password')}><${Text} type="password" autocomplete="new-password" placeholder=${t('Password is set')} value=${form.stats_pass} onInput=${stats_pass => change({ stats_pass })} /><//></div>`}
       <h2>${t('Extra HAProxy directives')}</h2><${Field} wide label="global"><${Area} class="mono" rows="3" value=${form.global_extra} onInput=${global_extra => change({ global_extra })} /><//><${Field} wide label="defaults"><${Area} class="mono" rows="3" value=${form.defaults_extra} onInput=${defaults_extra => change({ defaults_extra })} /><//>`}
-      <footer class="form-foot"><button class="button primary" type="submit">${t('Save')}</button></footer></form>`}`;
+      <footer class="form-foot"><${Submit}>${t('Save')}<//></footer><//>`}`;
 }
 
 function Notifications() {
-  const { data } = useLoad(() => api('/notifications'), []);
+  const load = useLoad(() => api('/notifications'), []);
+  const { data } = load;
   const [form, setForm] = useState(null);
   useEffect(() => { if (data) setForm({ telegram_token: '', telegram_chat: data.telegram_chat, webhook: data.webhook, bot: data.bot, weekly: data.weekly, set: data.telegram_token_set }); }, [data]);
-  if (!form) return null;
+  if (!form) return html`<${Failed} load=${load} />`;
   const save = () => api('/notifications', 'PUT', { telegram_chat: form.telegram_chat, webhook: form.webhook, bot: form.bot, weekly: form.weekly, language, ...(form.telegram_token ? { telegram_token: form.telegram_token } : !form.set ? { telegram_token: '' } : {}) });
-  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); await attempt(save, t('Saved')); }}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when {engine} itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
+  return html`<${Form} class="plate stack" onSubmit=${() => attempt(save, t('Saved'))}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when {engine} itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
     <div class="form-grid"><${Field} label=${t('Telegram bot token')} hint=${t('Create a bot with @BotFather')}><${Text} type="password" autocomplete="off" placeholder=${form.set ? t('Token is set') : '123456:ABC…'} value=${form.telegram_token} onInput=${telegram_token => setForm({ ...form, telegram_token })} /><//>
       <${Field} label=${t('Telegram chat ID')}><${Text} class="mono" value=${form.telegram_chat} onInput=${telegram_chat => setForm({ ...form, telegram_chat })} /><//></div>
     ${form.set && html`<${Switch} checked=${false} onChange=${() => setForm({ ...form, set: false, telegram_token: '' })} label=${t('Forget the saved token')} />`}
     <${Switch} checked=${form.bot} onChange=${bot => setForm({ ...form, bot })} label=${t('Let the bot take commands')} hint=${t('Only from the chat above: state of the services, closing one for maintenance, blocked clients, keeping or undoing a new configuration.')} />
     <${Switch} checked=${form.weekly} onChange=${weekly => setForm({ ...form, weekly })} label=${t('Tell about the past week on Mondays')} />
     <${Field} label=${t('Webhook')} hint=${t('Every event is sent here as JSON')}><${Text} class="mono" value=${form.webhook} onInput=${webhook => setForm({ ...form, webhook })} placeholder="https://" /><//>
-    <footer class="form-foot"><${Action} onClick=${async () => { if (await attempt(save)) await attempt(() => api('/notifications/test', 'POST'), t('Test message sent')); }}>${t('Save and send a test')}<//><button class="button primary" type="submit">${t('Save')}</button></footer></form>`;
+    <footer class="form-foot"><${Action} onClick=${async () => { if (await attempt(save)) await attempt(() => api('/notifications/test', 'POST'), t('Test message sent')); }}>${t('Save and send a test')}<//><${Submit}>${t('Save')}<//></footer><//>`;
 }
 
 function Import() {
@@ -90,11 +91,12 @@ function Account() {
   const [name, setName] = useState(store.user.display_name);
   const [form, setForm] = useState({ current_password: '', new_password: '', revoke_other_sessions: true });
   const changePassword = async () => { const result = await attempt(() => api('/account/password', 'PUT', form), t('Password changed')); if (result) { update({ user: result.user }); setForm({ current_password: '', new_password: '', revoke_other_sessions: true }); sessions.reload(); } };
-  return html`<form class="plate stack" onSubmit=${async event => { event.preventDefault(); const user = await attempt(() => api('/account/profile', 'PUT', { display_name: name }), t('Saved')); if (user) update({ user }); }}><h2>${store.user.username}</h2>
-      <${Field} label=${t('Your name')}><${Text} value=${name} onInput=${setName} required /><//><footer class="form-foot"><${Action} onClick=${signOut}>${t('Sign out')}<//><button class="button primary" type="submit">${t('Save')}</button></footer></form>
-    <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await changePassword(); }}><h2>${t('Password')}</h2><div class="form-grid"><${Field} label=${t('Current password')}><${Text} type="password" autocomplete="current-password" value=${form.current_password} onInput=${current_password => setForm({ ...form, current_password })} required /><//>
+  const rename = async () => { const user = await attempt(() => api('/account/profile', 'PUT', { display_name: name }), t('Saved')); if (user) update({ user }); };
+  return html`<${Form} class="plate stack" onSubmit=${rename}><h2>${store.user.username}</h2>
+      <${Field} label=${t('Your name')}><${Text} value=${name} onInput=${setName} required /><//><footer class="form-foot"><${Action} onClick=${signOut}>${t('Sign out')}<//><${Submit}>${t('Save')}<//></footer><//>
+    <${Form} class="plate stack" onSubmit=${changePassword}><h2>${t('Password')}</h2><div class="form-grid"><${Field} label=${t('Current password')}><${Text} type="password" autocomplete="current-password" value=${form.current_password} onInput=${current_password => setForm({ ...form, current_password })} required /><//>
       <${Field} label=${t('New password')} hint=${t('From 10 characters, with upper and lower case letters, a digit and a symbol')}><${Text} type="password" autocomplete="new-password" minlength="10" value=${form.new_password} onInput=${new_password => setForm({ ...form, new_password })} required /><//></div>
-      <${Switch} checked=${form.revoke_other_sessions} onChange=${revoke_other_sessions => setForm({ ...form, revoke_other_sessions })} label=${t('Sign out on other devices')} /><footer class="form-foot"><button class="button primary" type="submit">${t('Change password')}</button></footer></form>
+      <${Switch} checked=${form.revoke_other_sessions} onChange=${revoke_other_sessions => setForm({ ...form, revoke_other_sessions })} label=${t('Sign out on other devices')} /><footer class="form-foot"><${Submit}>${t('Change password')}<//></footer><//>
     <${SecondFactor} />
     <section class="plate"><h2>${t('Where you are signed in')}</h2><table class="table"><tbody>${(sessions.data || []).map(item => html`<tr key=${item.id}><td><b>${item.ip_address}</b><span class="cell-sub">${item.user_agent}</span></td><td>${item.current ? t('this device') : dateTime(item.last_seen_at)}</td>
       <td class="actions">${!item.current && html`<${Action} onClick=${async () => { await attempt(() => api(`/account/sessions/${item.id}`, 'DELETE')); sessions.reload(); }}>${t('Sign out')}<//>`}</td></tr>`)}</tbody></table></section>`;

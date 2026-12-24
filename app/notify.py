@@ -93,6 +93,10 @@ def _post(url: str, payload: dict) -> None:
         response.read(10_000)
 
 
+def channels_of(settings: dict[str, str]) -> int:
+    return bool(settings.get("notify_telegram_token") and settings.get("notify_telegram_chat")) + bool(settings.get("notify_webhook"))
+
+
 def deliver(event: dict) -> list[str]:
     """Send to every configured channel; returns readable errors without secrets."""
     settings = load_settings()
@@ -102,8 +106,10 @@ def deliver(event: dict) -> list[str]:
         payload = {"chat_id": settings["notify_telegram_chat"], "text": text}
         if event["kind"] == "applied" and settings.get("bot_enabled") == "true":
             words = {"ru": ("Оставить", "Вернуть")}.get(settings.get("notify_language"), ("Keep it", "Undo"))
+            # The buttons stay in the chat, so they say which trial they decide about.
+            trial = event["data"].get("backup") or "-"
             payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": words[0], "callback_data": "keep"}, {"text": words[1], "callback_data": "undo"},
+                {"text": words[0], "callback_data": f"keep {trial}"}, {"text": words[1], "callback_data": f"undo {trial}"},
             ]]}
         channels.append((
             "Telegram", f"{TELEGRAM_API}/bot{settings['notify_telegram_token']}/sendMessage", payload,

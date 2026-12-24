@@ -6,10 +6,11 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from .. import models, schemas, storage
-from ..config_parser import parse_haproxy_config, read_current_config
+from ..config_parser import parse_haproxy_config, read_current_config, rename_service
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..safety import protocols
+from ..topology import statistics_port
 from .frontends import _frontend_bind_conflict
 
 router = APIRouter()
@@ -34,18 +35,36 @@ def parse_config(body: schemas.ConfigParseRequest):
         raise HTTPException(400, f"Parse error: {e}")
 
 
-def _separate_names(parsed: dict) -> None:
-    """HAProxy 3.3 no longer accepts a frontend and a backend with the same name."""
+def _free_name(prefix: str, name: str, taken: set[str]) -> str:
+    return next(
+        candidate for number in range(1, 10_000)
+        if (candidate := f"{prefix}-{name[:88]}{'' if number == 1 else f'-{number}'}") not in taken
+    )
+
+
+def _separate_names(parsed: dict, saved_services: set[str] = frozenset(), saved_entries: set[str] = frozenset()) -> None:
+    """HAProxy 3.3 no longer accepts a frontend and a backend with the same name, and some names
+    belong to the manager. What is saved already keeps its name."""
     taken = {item["name"] for item in [*parsed["frontends"], *parsed["backends"]]}
-    services = {item["name"] for item in parsed["backends"]}
-    for item in parsed["frontends"]:
-        if item["name"] in services:
-            name = next(
-                name for number in range(1, 10_000)
-                if (name := f"front-{item['name'][:88]}{'' if number == 1 else f'-{number}'}") not in taken
-            )
+    for item in parsed["backends"]:
+        old = item["name"]
+        reserved = schemas.is_reserved_name(old)
+        if old not in saved_services and (reserved or old in saved_entries):
+            name = _free_name("service", old, taken | saved_entries)
             taken.add(name)
-            parsed["warnings"].append(f"Frontend '{item['name']}' was renamed to '{name}': a backend has the same name")
+            reason = "the manager itself uses this name" if reserved else "an entry point has the same name"
+            parsed["warnings"].append(f"Backend '{old}' was renamed to '{name}': {reason}")
+            item["name"] = name
+            rename_service(parsed, old, name)
+    services = {item["name"] for item in parsed["backends"]} | saved_services
+    for item in parsed["frontends"]:
+        old = item["name"]
+        reserved = schemas.is_reserved_name(old)
+        if old not in saved_entries and (reserved or old in services):
+            name = _free_name("front", old, taken | saved_services)
+            taken.add(name)
+            reason = "the manager itself uses this name" if reserved else "a backend has the same name"
+            parsed["warnings"].append(f"Frontend '{old}' was renamed to '{name}': {reason}")
             item["name"] = name
 
 
@@ -79,6 +98,15 @@ def _imported_settings(db: Session, parsed: dict) -> dict[str, str]:
     return {key: str(getattr(candidate, key)) for key in imported}
 
 
+def _changed_settings(db: Session, settings: dict[str, str]) -> list[str]:
+    """Settings of the file replace the saved ones, so the previous values are named."""
+    current = {**models.DEFAULT_SETTINGS, **{row.key: row.value for row in db.query(models.GlobalConfig)}}
+    return [
+        f"Setting '{key}' was replaced; it was: {'; '.join((current[key] or '').splitlines()) or 'empty'}"
+        for key, value in settings.items() if (current[key] or "").strip() != value.strip()
+    ]
+
+
 def _attach_certificate(db: Session, frontend: models.Frontend, path: str | None) -> bool:
     """Reuse a certificate the manager already owns; imported paths are not adopted."""
     if not path:
@@ -108,7 +136,10 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
     except Exception as e:
         raise HTTPException(400, f"Parse error: {e}") from e
     warnings = parsed["warnings"]
-    _separate_names(parsed)
+    if body.clear_existing:
+        _separate_names(parsed)
+    else:
+        _separate_names(parsed, *({name for name, in db.query(kind.name)} for kind in (models.Backend, models.Frontend)))
 
     try:
         backends = [_validated_backend(item) for item in parsed["backends"]]
@@ -116,6 +147,10 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
         settings = _imported_settings(db, parsed)
     except (ValidationError, ValueError, KeyError) as exc:
         raise HTTPException(400, f"Imported configuration failed validation: {exc}") from exc
+    warnings.extend(
+        f"Setting '{key}' had no limit (0) and is {settings[key]} now"
+        for key in parsed["defaults"] if settings[key] == schemas.NO_TIMEOUT != parsed["defaults"][key]
+    )
 
     with FRONTEND_WRITE_LOCK:
         if body.clear_existing:
@@ -125,6 +160,8 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
             db.query(models.Server).delete()
             db.query(models.Backend).delete()
             db.flush()
+        else:
+            warnings.extend(_changed_settings(db, settings))
 
         for key, value in settings.items():
             existing = db.query(models.GlobalConfig).filter(models.GlobalConfig.key == key).first()
@@ -167,6 +204,12 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
                 frontend.enabled = False
                 warnings.append(
                     f"Frontend '{data.name}' was imported as disabled: its bind address is in use"
+                )
+            if frontend.enabled and data.bind_port == statistics_port(db):
+                frontend.enabled = False
+                warnings.append(
+                    f"Frontend '{data.name}' was imported as disabled: port {data.bind_port} belongs to the "
+                    "statistics page of HAProxy"
                 )
             for rule, source in zip(rules, item["routing_rules"]):
                 backend_id = backend_ids.get(source["backend_name"])
