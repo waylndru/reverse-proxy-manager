@@ -97,6 +97,25 @@ def shared_lines(portal: Portal | None) -> list[str]:
     return lines
 
 
+def lookalikes(*names: str) -> list[str]:
+    """Many applications read "Remote_User" as "Remote-User", so a visitor must not send that either."""
+    found = []
+    for name in names:
+        first, *rest = name.split("-")
+        spellings = [first]
+        for part in rest:
+            spellings = [f"{start}{mark}{part}" for start in spellings for mark in "-_"]
+        found += [item for item in spellings if item != name]
+    return found
+
+
+FORWARDED = ("X-Real-IP", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto")
+
+
+def _del_lookalikes(*names: str) -> str:
+    return f"    http-request del-header ^({'|'.join(lookalikes(*names)).lower()})$ -m reg"
+
+
 def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
     """Check the signed pass inside HAProxy; the manager is not asked per request."""
     cookie, key = passes.COOKIE, passes.public_key_path()
@@ -133,6 +152,7 @@ def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
         )
     lines += [
         "    http-request del-header Remote-User",
+        _del_lookalikes("Remote-User"),
         f"    http-request set-header Remote-User %[var(txn.rpm_user)] if {signed_in}",
     ]
     return lines
@@ -232,6 +252,7 @@ def rule_lines(backend: models.Backend, portal: Portal | None = None) -> list[st
         )
     if backend.forward_headers:
         lines += [
+            _del_lookalikes(*FORWARDED),
             "    option forwardfor",
             "    http-request set-header X-Real-IP %[src]",
             "    http-request set-header X-Forwarded-Host %[req.hdr(host)]",

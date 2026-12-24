@@ -60,8 +60,9 @@ Good to know:
 - Taking a service away from a person is a configuration change, so it works
   after **Apply**.
 - Applications receive the user name in the `Remote-User` header. The web server
-  removes this header when a visitor sends it. Trust it only if the application
-  cannot be reached past the web server.
+  removes this header, also spelled `Remote_User`, when a visitor sends it. Trust
+  it only if the application cannot be reached past the web server, and tell the
+  application to stop trusting it before you switch the sign-in page off.
 - Phone applications and webhooks cannot use a sign-in page. List their paths
   under **Open without signing in**, and let the application protect them
   itself.

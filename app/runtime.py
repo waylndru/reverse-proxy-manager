@@ -61,7 +61,7 @@ CHOSEN_PATH = storage.DATA_DIR / "servers.json"
 def _load_chosen() -> None:
     try:
         _chosen.update(json.loads(CHOSEN_PATH.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
 
 

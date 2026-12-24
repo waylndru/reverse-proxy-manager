@@ -190,7 +190,7 @@ def _cached() -> dict:
         cache = json.loads(CACHE.read_text(encoding="utf-8"))
         cache["branch"]  # written by an older version, which did not look at branches
         return cache
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return {"checked": 0, "project": {}, "branch": "", "waiting": ""}
 
 

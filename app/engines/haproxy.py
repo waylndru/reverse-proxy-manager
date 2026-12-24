@@ -305,6 +305,8 @@ def generate_config(db: Session) -> str:
                 config_lines.append(f"    tcp-request content accept if {{ req_ssl_hello_type 1 }}")
         else:
             config_lines.append(f"    option httplog")
+            # Otherwise a reload cuts off visitors who keep their connection open and are about to ask again.
+            config_lines.append("    option idle-close-on-response")
             # Both appear in the standard HTTP log line as {host|user agent}.
             config_lines.append("    capture request header Host len 100")
             config_lines.append("    capture request header User-Agent len 160")

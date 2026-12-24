@@ -255,7 +255,7 @@ class Writer:
         if plan.portal and plan.portal.host:
             headers["Cookie"] = "$rpm_cookie"
         if backend.sso:
-            headers["Remote-User"] = "$rpm_user"
+            headers |= {"Remote-User": "$rpm_user", **dict.fromkeys(protection.lookalikes("Remote-User"), '""')}
         if backend.auth_credentials:
             headers["Authorization"] = '""'
         response = self._header_changes(site.extras.headers, headers)
@@ -264,6 +264,7 @@ class Writer:
         if backend.forward_headers:
             headers |= {
                 "X-Real-IP": "$remote_addr", "X-Forwarded-Host": "$http_host", "X-Forwarded-Proto": "$scheme",
+                **dict.fromkeys(protection.lookalikes(*protection.FORWARDED), '""'),
             }
         response += self._header_changes(service.extras.headers, headers)
         if backend.security_headers:

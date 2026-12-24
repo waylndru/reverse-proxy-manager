@@ -176,8 +176,9 @@ class ChangeReviewTests(ServiceFixture):
 
     def apply(self, after_status):
         answers = iter([{"s:80": {"status": 200}}] + [{"s:80": {"status": after_status}}] * 2)
-        names = iter([set(), {"haproxy_1.cfg"}])
+        names = iter([set(), set(), {"haproxy_1.cfg"}])
         with (
+            tempfile.TemporaryDirectory() as folder, patch.object(changes.restore, "APPLYING_PATH", Path(folder) / "applying.json"),
             patch.object(changes.time, "sleep"),
             patch.object(changes, "pending", return_value=None),
             patch.object(changes, "_closed_on_purpose", return_value=set()),
@@ -188,6 +189,7 @@ class ChangeReviewTests(ServiceFixture):
             patch.object(changes.restore, "apply_generated", return_value=(True, "ok")),
             patch.object(changes.journal, "add_event"),
             patch.object(changes.runtime, "sync"),
+            patch.object(changes, "run_helper"),
             patch.object(changes, "_roll_back", return_value=(True, "")) as roll_back,
         ):
             return changes.apply(self.db), roll_back

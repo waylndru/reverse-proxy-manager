@@ -63,6 +63,10 @@ def validate_config(db: Session = Depends(get_db)):
 
 def _refuse_during_trial() -> None:
     """The end of the trial would silently replace whatever is installed meanwhile."""
+    try:
+        changes.finish_interrupted()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if changes.pending() is not None:
         raise HTTPException(409, "The last change still waits for your decision: keep it or undo it first")
 

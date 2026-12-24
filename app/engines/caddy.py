@@ -227,7 +227,7 @@ class Writer:
         """Ask the manager about every request, the way ``forward_auth`` does."""
         host, port = protection.PORTAL_ADDRESS
         remember = [
-            _route([{"handler": "headers", "request": {"delete": ["Remote-User"]}}]),
+            _route([{"handler": "headers", "request": {"delete": ["Remote-User", *protection.lookalikes("Remote-User")]}}]),
             _route(
                 [{"handler": "headers", "request": {"set": {"Remote-User": ["{http.reverse_proxy.header.Remote-User}"]}}}],
                 [{"not": [{"vars": {"{http.reverse_proxy.header.Remote-User}": [""]}}]}],
@@ -288,7 +288,7 @@ class Writer:
         if backend.forward_headers:
             routes.append(_route([{"handler": "headers", "request": {"set": {
                 "X-Real-IP": ["{http.request.remote.host}"],
-            }}}]))
+            }, "delete": protection.lookalikes(*protection.FORWARDED)}}]))
         routes += [header_route(change) for change in service.extras.headers]
         if backend.security_headers:
             values = {

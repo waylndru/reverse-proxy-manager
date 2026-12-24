@@ -1,12 +1,15 @@
+import errno
 import os
+import sqlite3
 import threading
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import OperationalError
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import acme_server, auth, auth_routes, changes, mcp, models, notify, offsite, portal, restore
+from . import acme_server, auth, auth_routes, changes, mcp, models, notify, offsite, portal, restore, ssl_manager
 from .accesslog import access_log
 from .bot import bot
 from .database import SessionLocal, get_db, init_db
@@ -36,7 +39,7 @@ from .routes import (
 )
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.4.2")
+app = FastAPI(title="Reverse Proxy Manager", version="4.4.3")
 mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -90,8 +93,34 @@ def _security_headers(response, path: str) -> None:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
+def _storage_problem(exc: Exception) -> JSONResponse:
+    text = str(getattr(exc, "orig", None) or exc)
+    print(f"storage: {type(exc).__name__}: {text}", flush=True)
+    full = "full" in text or getattr(exc, "errno", None) == errno.ENOSPC
+    reason = "The disk of the server is full. The sites keep working; free some space and try again." if full else (
+        f"The server could not read or write its data: {text}"
+    )
+    return JSONResponse({"detail": reason}, status_code=507 if full else 500)
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(sqlite3.Error)
+@app.exception_handler(OSError)
+async def storage_problem(_request: Request, exc: Exception):
+    return _storage_problem(exc)
+
+
 @app.middleware("http")
 async def authentication_and_security(request: Request, call_next):
+    try:
+        response = await _authenticated(request, call_next)
+    except OperationalError as exc:
+        response = _storage_problem(exc)
+    _security_headers(response, request.url.path)
+    return response
+
+
+async def _authenticated(request: Request, call_next):
     path = request.url.path
     protected = (
         (path.startswith("/api/") and path not in PUBLIC_API_PATHS)
@@ -124,7 +153,6 @@ async def authentication_and_security(request: Request, call_next):
                 request.state.session_id = session.id
     if response is None:
         response = await call_next(request)
-    _security_headers(response, path)
     return response
 
 
@@ -144,6 +172,7 @@ app.add_middleware(Compression, minimum_size=1000, compresslevel=5)
 @app.on_event("startup")
 def startup():
     init_db()
+    ssl_manager.remove_leftovers()
     if os.environ.get("RPM_DISABLE_ACME_SERVER", "").lower() not in {"1", "true", "yes"}:
         threading.Thread(target=acme_server.start_acme_server, daemon=True).start()
     db = next(get_db())

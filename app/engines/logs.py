@@ -154,9 +154,9 @@ def computer(value: dict) -> dict:
     """An RDP session, described by our own dispatcher."""
     entry = _entry(
         "rdp", value["ip"], value["fe"], value["be"], "", tls=bool(value["host"]), host=value["host"],
-        bytes=value["bytes"], ms=value["ms"], term=value["why"], ua=value["user"],
+        bytes=int(value["bytes"]), ms=int(value["ms"]), term=value["why"], ua=value["user"],
     )
-    return {**entry, "srv": value["srv"], "in": value["in"]}
+    return {**entry, "srv": value["srv"], "in": int(value["in"])}
 
 
 _caddy = Caddy()
@@ -168,5 +168,5 @@ def parse(line: str) -> dict | None:
         if value.get("type") == "rdp":
             return computer(value)
         return _caddy.parse(value) if "logger" in value else nginx(value)
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None

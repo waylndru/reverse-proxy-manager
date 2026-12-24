@@ -74,6 +74,7 @@ class AccessLog:
         # Open pages keep old entries, so the numbers must grow over a restart as well.
         self.last_id = int(time.time() * 1000)
         self.last_seen = 0.0
+        self._complained = 0.0
         self._lock = threading.Lock()
         self._listeners: list = []
 
@@ -90,10 +91,19 @@ class AccessLog:
                     receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
                     receiver.bind(LISTEN)
                     while True:
-                        self.feed(receiver.recv(65535).decode("utf-8", "replace"))
+                        self._take(receiver.recv(65535).decode("utf-8", "replace"))
             except OSError as exc:
                 print(f"access log listener: {exc}", flush=True)
                 time.sleep(10)
+
+    def _take(self, line: str) -> None:
+        """Any program of this machine can write here, and the guard depends on this thread."""
+        try:
+            self.feed(line)
+        except Exception as exc:
+            if time.time() - self._complained > 60:
+                self._complained = time.time()
+                print(f"access log: {type(exc).__name__}: {exc}", flush=True)
 
     def feed(self, line: str) -> None:
         self.last_seen = time.time()
