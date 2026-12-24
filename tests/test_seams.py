@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from app import auth, bot, changes, engines, journal, models, notify, privileged, rdp, restore, schemas, ssl_manager, trace, watch
 from app.config_parser import parse_haproxy_config
 from app.engines import extras, health
-from app.routes import backends, certificates, config, frontends, imports, passthrough, services
+from app.routes import backends, certificates, config, engines as engine_routes, frontends, imports, passthrough, services
 from tests.test_privileged_certificates import helper
 from tests.test_services import ServiceFixture
 
@@ -270,6 +270,15 @@ class ServerTests(SeamFixture):
         ))
         self.db.commit()
         return tcp
+
+    def test_a_preview_explains_a_configuration_that_cannot_be_written(self):
+        certificate = self.certificate()
+        self.web.ssl_enabled = self.web.ssl_crt_list = True
+        self.web.bind_port = 443
+        self.web.certificate_links.append(models.FrontendCertificate(certificate_id=certificate.id, sort_order=0, is_default=True))
+        self.rule(self.shop, "a.example.org")
+        for name in ("nginx", "caddy"):
+            self.assertIn("a.example.org", engine_routes.preview_engine(name, self.db)["error"])
 
     def test_blocked_and_refused_clients_come_before_allowed_ones(self):
         self.stream()

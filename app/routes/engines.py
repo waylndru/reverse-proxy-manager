@@ -19,16 +19,17 @@ def get_engines(db: Session = Depends(get_db)):
 @router.get("/api/engines/{name}/preview")
 def preview_engine(name: schemas.EngineName, db: Session = Depends(get_db)):
     """What changes for this configuration on another server, before choosing it."""
-    notes, conflicts, error = engines.notes(db, name), [], ""
-    if not any(note["kind"] == "blocking" for note in notes):
-        try:
+    notes, conflicts, error = [], [], ""
+    try:
+        notes = engines.notes(db, name)
+        if not any(note["kind"] == "blocking" for note in notes):
             config = engines.generate(db, name)
             conflicts = engines.conflicts(name, config)
             if engines.version(name):
                 valid, message = engines.validate(name, config)
                 error = "" if valid else message
-        except ValueError as exc:
-            error = str(exc)
+    except ValueError as exc:
+        error = str(exc)
     return {"notes": notes, "conflicts": conflicts, "error": error}
 
 
