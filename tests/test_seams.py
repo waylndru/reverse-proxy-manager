@@ -191,7 +191,7 @@ class PublishTests(SeamFixture):
 class HistoryTests(SeamFixture):
     def test_nothing_is_restored_during_a_trial(self):
         changes.PENDING_PATH.write_text(json.dumps({"backup": "x", "deadline": 9e12}))
-        self.refused(409, config._apply, self.db, True)
+        self.refused(409, config.apply_and_reload, self.db)
         with patch.object(config.storage, "BACKUP_DIR", self.folder):
             name = "haproxy_20260101_000000.cfg"
             (self.folder / name).write_text("global")

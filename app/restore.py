@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,8 @@ from . import engines, ssl_manager, storage
 APPLIED_DIR = storage.DATA_DIR / "applied"
 APPLYING_PATH = storage.DATA_DIR / "applying.json"
 MAX_STATE_BYTES = 10_000_000
+# A refusal comes sooner. After this long the helper may have been given up on, and still be at work.
+SLOW_SECONDS = 50
 
 # Order used to DELETE rows: children before parents. Inserts run in reverse.
 CONFIG_TABLES: tuple[str, ...] = (
@@ -53,6 +56,10 @@ CONFIG_TABLES: tuple[str, ...] = (
 
 class RestoreError(ValueError):
     pass
+
+
+class Unsettled(RestoreError):
+    """The installation failed, but something may have changed. The mark stays for ``changes.recover``."""
 
 
 def state_path_for(config_path: Path) -> Path:
@@ -177,11 +184,14 @@ def interrupted() -> dict | None:
     try:
         mark = json.loads(APPLYING_PATH.read_text(encoding="utf-8"))
         owner = str(mark["process"])
-        mark = {"newest": str(mark["newest"]), "busy": False}
+        known = mark.get("known")  # missing in marks of 4.5.0
+        mark = {
+            "newest": str(mark["newest"]), "known": set(map(str, known)) if isinstance(known, list) else None, "busy": False,
+        }
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
-        return {"newest": None, "busy": False}
+        return {"newest": None, "known": None, "busy": False}
     pid = owner.partition(" ")[0]
     if pid != str(os.getpid()) and pid.isdigit() and _process(int(pid)) == owner:
         mark["busy"] = True
@@ -199,10 +209,15 @@ def in_progress():
     try:
         if _installing == 1:  # otherwise part of something larger, which looks after the mark
             before = interrupted()  # only while that is being undone
-            newest = before["newest"] if before and before["newest"] is not None else (
-                max(map(made_at, _backup_names()), default="")
-            )
-            _atomic_write(APPLYING_PATH, json.dumps({"newest": newest, "process": _process(os.getpid())}), 0o600)
+            if before and before["busy"]:
+                raise RestoreError("Another change is being applied right now")
+            if before is None or before["newest"] is None:
+                names = _backup_names()
+                before = {"newest": max(map(made_at, names), default=""), "known": names}
+            mark = {"newest": before["newest"], "process": _process(os.getpid())}
+            if before["known"] is not None:
+                mark["known"] = sorted(before["known"])
+            _atomic_write(APPLYING_PATH, json.dumps(mark), 0o600)
         yield
         if _installing == 1:
             APPLYING_PATH.unlink(missing_ok=True)
@@ -210,15 +225,46 @@ def in_progress():
         _installing -= 1
 
 
+def made_since(mark: dict) -> list[str]:
+    """Copies made after the mark, the first one first. Their names say little when the clock was set back."""
+    if mark["known"] is not None:
+        names = _backup_names() - mark["known"]
+    elif mark["newest"] is not None:
+        names = {name for name in _backup_names() if made_at(name) > mark["newest"]}
+    else:
+        names = set()
+    return sorted(names, key=made_at)
+
+
+def _in_place() -> list | None:
+    """Which server runs and what every one of them would read; None if that cannot be said."""
+    live = engines.live()
+    found: list = [live]
+    for name in engines.NAMES:
+        try:
+            found.append(engines.config_path(name).read_bytes())
+        except FileNotFoundError:
+            found.append(None)
+        except OSError as exc:
+            if name == live:
+                return None
+            found.append(type(exc).__name__)
+    return found
+
+
 def apply_generated(
     config: str, state: dict | None, reload_service: bool, *, engine: str = "", take_over: bool = False,
 ) -> tuple[bool, str]:
-    """Apply a configuration and keep backups paired with their own state."""
+    """Apply a configuration and keep backups paired with their own state.
+
+    False means that everything is as it was before; ``Unsettled`` is raised when that is not certain."""
     with in_progress():
-        known = _backup_names()
+        known, before, started = _backup_names(), _in_place(), time.monotonic()
         ok, message = engines.apply(engine or engines.of_state(state), config, reload_service, take_over)
         for name in _backup_names() - known:
             attach_applied_state(storage.BACKUP_DIR / name)
+        if not ok and (before is None or time.monotonic() - started > SLOW_SECONDS or _in_place() != before):
+            raise Unsettled(message)
         if ok and state is not None:
             try:
                 record_applied_state(config, state)
@@ -229,6 +275,8 @@ def apply_generated(
 
 def record_live_state_if_unchanged(db: Session) -> None:
     """Adopt an installation whose live configuration matches the database."""
+    if interrupted() is not None:
+        return  # what is live now is about to be replaced by what was there before
     try:
         live = engines.config_path(engines.live()).read_text(encoding="utf-8")
         state_file = APPLIED_DIR / "state.json"
@@ -299,31 +347,61 @@ def forget_missing_certificates(tables: dict) -> None:
     ]
 
 
-def keep_newer(tables: dict, current: dict) -> dict:
-    """The snapshot plus the DNS accounts and certificates that came later.
+def keep_newer(tables: dict, current: dict, seen: dict | None = None, replaced: set[str] = frozenset()) -> dict:
+    """The snapshot with the DNS accounts and certificates as they are now.
 
-    They exist outside the database as well, and Certbot goes on renewing them.
+    They exist outside the database as well, and Certbot goes on renewing them. Rows that are
+    in ``seen`` too are not news. ``replaced`` names certificate files that return with the snapshot.
     """
     result, moved = dict(tables), {}
     for name, same in (("dns_providers", ("credential_ref", "name")), ("certificates", ("combined_path",))):
-        rows = [dict(row) for row in tables.get(name, [])]
-        taken = {row["id"] for row in rows}
-        free = max([0, *taken, *(row["id"] for row in current.get(name, []))])
-        for row in current.get(name, []):
-            twin = next((item for item in rows if any(row.get(key) and row[key] == item.get(key) for key in same)), None)
-            if twin:
-                moved[name, row["id"]] = twin["id"]
+        rows, now = [dict(row) for row in result.get(name, [])], current.get(name, [])
+        taken, twins = {row["id"] for row in rows}, {}
+        for key in same:
+            for row in now:
+                if row["id"] not in twins and row.get(key):
+                    used = {twin["id"] for twin in twins.values()}
+                    twin = next((item for item in rows if item.get(key) == row[key] and item["id"] not in used), None)
+                    if twin:
+                        twins[row["id"]] = twin
+        free = max([0, *taken, *(row["id"] for row in now)])
+        for row in now:
+            twin, news = twins.get(row["id"]), row not in (seen or {}).get(name, [])
+            if twin is None and not news:
                 continue
-            row = dict(row)
-            if row["id"] in taken:
+            number = twin["id"] if twin else row["id"]
+            if twin is None and number in taken:
                 free += 1
-                moved[name, row["id"]] = free
-                row["id"] = free
+                number = free
+            moved[name, row["id"]] = number
+            row = {**row, "id": number}
             if row.get("dns_provider_id"):
-                row["dns_provider_id"] = moved.get(("dns_providers", row["dns_provider_id"]), row["dns_provider_id"])
-            rows.append(row)
+                row["dns_provider_id"] = moved.get(("dns_providers", row["dns_provider_id"]))
+            if twin is None:
+                rows.append(row)
+            elif news and row.get("combined_path") not in replaced:
+                twin.update(row)
+        if name == "dns_providers":
+            # Accounts that swapped their names since: the one that is gone gives way.
+            used = {number for (_name, _id), number in moved.items()}
+            for row in [row for row in rows if row["id"] not in used]:
+                heir = next((item for item in rows if item is not row and item["name"] == row["name"]), None)
+                if heir:
+                    rows.remove(row)
+                    result["certificates"] = [
+                        {**item, "dns_provider_id": heir["id"]} if item.get("dns_provider_id") == row["id"] else item
+                        for item in result.get("certificates", [])
+                    ]
         result[name] = rows
     return result
+
+
+def keep_backup_limit(tables: dict, current: dict) -> list[dict]:
+    """The settings of a snapshot; how many copies to keep is no part of a configuration."""
+    kept = [row for row in current.get("global_config", []) if row["key"] == "config_backup_limit"]
+    return [
+        row for row in tables.get("global_config", []) if row["key"] != "config_backup_limit"
+    ] + [{key: value for key, value in row.items() if key != "id"} for row in kept]
 
 
 def apply_state(db: Session, state: dict) -> None:
@@ -479,17 +557,28 @@ def apply_restore_point(db: Session, backup_path: Path) -> str:
     try:
         for path, content, mode in writes:
             _atomic_write(path, content, mode)
-        apply_state(db, {**state, "tables": keep_newer(state["tables"], before_state["tables"])})
+        tables = keep_newer(
+            state["tables"], before_state["tables"], replaced={str(path) for path, _content, _mode in writes},
+        )
+        tables["global_config"] = keep_backup_limit(tables, before_state["tables"])
+        apply_state(db, {"tables": tables})
         db.flush()
         db.expire_all()
-        generated = engines.generate(db)
+        generated, engine = engines.generate(db), engines.selected(db)
         restored_state = export_state(db)
-        valid, message = engines.validate(engines.selected(db), generated)
+        # The check takes seconds, and nobody else can write to the database before this ends.
+        db.rollback()
+        valid, message = engines.validate(engine, generated)
         if not valid:
             raise RestoreError(
                 f"Restored state produces an invalid configuration: {message}"
             )
+        restored_state["tables"] = keep_newer(
+            restored_state["tables"], export_state(db)["tables"], seen=before_state["tables"],
+        )
+        apply_state(db, restored_state)
         db.commit()
+        db.expire_all()
     except RestoreError:
         db.rollback()
         _restore_files(before_files)
@@ -499,15 +588,24 @@ def apply_restore_point(db: Session, backup_path: Path) -> str:
         _restore_files(before_files)
         raise RestoreError(f"Could not restore desired state: {exc}") from exc
 
-    ok, message = apply_generated(generated, restored_state, True)
+    problem = None
+    try:
+        ok, message = apply_generated(generated, restored_state, True)
+    except Exception as exc:
+        ok, message, problem = False, str(exc), exc
     if not ok:
         try:
-            apply_state(db, before_state)
+            # Certificates and DNS accounts may have been added or renewed meanwhile.
+            now = export_state(db)["tables"]
+            apply_state(db, {"tables": keep_newer(before_state["tables"], now, seen=restored_state["tables"])})
             db.commit()
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            print(f"restore: the database could not be rolled back: {type(exc).__name__}: {exc}", flush=True)
         _restore_files(before_files)
-        raise RestoreError(
+        if problem and not isinstance(problem, RestoreError):
+            raise problem
+        raise (type(problem) if problem else RestoreError)(
             "The web server did not accept the restored configuration; "
             f"database and certificate files were rolled back: {message}"
         )

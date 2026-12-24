@@ -76,12 +76,14 @@ def _backup_created_at(path: Path) -> datetime:
     return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
 
 
-def prune_backups(limit: int) -> int:
+def prune_backups(limit: int, keep: frozenset[str] | set[str] = frozenset()) -> int:
     if not 5 <= limit <= 500:
         raise ValueError("Config backup limit must be between 5 and 500")
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     deleted = 0
     for path in backup_files()[limit:]:
+        if path.name in keep:
+            continue
         remove_backup_files(path)
         deleted += 1
     # Remove orphaned restore-point sidecars whose config file is gone.
