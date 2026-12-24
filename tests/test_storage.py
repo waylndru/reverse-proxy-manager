@@ -1,5 +1,9 @@
+import contextlib
+import json
 import os
+import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.routes import settings as settings_routes
-from app import models, schemas, storage
+from app import changes, models, offsite, restore, schemas, storage
 from app.engines import haproxy
 
 
@@ -40,6 +44,65 @@ class StorageLifecycleTests(unittest.TestCase):
                 backups[0]["created"],
                 "2026-07-30T12:00:05+00:00",
             )
+
+    def test_the_copy_a_trial_or_a_recovery_needs_is_not_pruned(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            # The clock was ahead when the other five were made.
+            names = ["haproxy_20260101_000000_000000.cfg", *(f"haproxy_2027010{day}_000000_000000.cfg" for day in range(1, 7))]
+            for name in names:
+                (root / name).write_text("global")
+            with (
+                patch.object(storage, "BACKUP_DIR", root), patch.object(changes, "PENDING_PATH", root / "pending.json"),
+                patch.object(restore, "APPLYING_PATH", root / "applying.json"),
+            ):
+                restore.APPLYING_PATH.write_text("{}")
+                self.assertEqual(changes.prune_backups(5), 0)
+                restore.APPLYING_PATH.unlink()
+                changes._wait_for_confirmation(names[0], 60)
+                self.assertEqual(changes.prune_backups(5), 1)
+                self.assertTrue((root / names[0]).exists())
+                changes.PENDING_PATH.unlink()
+                self.assertEqual(changes.prune_backups(5), 1)
+                self.assertFalse((root / names[0]).exists())
+
+    def test_what_a_killed_copy_leaves_is_removed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root, folders = Path(temp_dir), []
+            with contextlib.closing(sqlite3.connect(root / "reverse_proxy_manager.db")) as connection:
+                connection.executescript("CREATE TABLE user_sessions (id); CREATE TABLE portal_sessions (id);")
+            real = tempfile.TemporaryDirectory
+
+            def folder(**options):
+                folders.append(options["dir"])
+                return real(**options)
+
+            with (
+                patch.object(storage, "DATA_DIR", root), patch.object(storage, "TMP_DIR", root / "tmp"),
+                patch.object(offsite.engines, "config_path", return_value=root / "missing"),
+                patch.object(offsite.tempfile, "TemporaryDirectory", side_effect=folder),
+            ):
+                offsite._archive()
+                self.assertEqual(folders, [root / "tmp"])
+                for name, age in (("tmpabc", 7200), ("tmpnow", 0)):
+                    (root / name).mkdir()
+                    database = root / name / "reverse_proxy_manager.db"
+                    database.write_text("x")
+                    os.utime(database, (database.stat().st_mtime - age,) * 2)
+                offsite._remove_leftovers()
+            self.assertFalse((root / "tmpabc").exists())
+            self.assertTrue((root / "tmpnow").exists())
+            self.assertTrue((root / "reverse_proxy_manager.db").exists())
+
+    def test_settings_wait_for_a_change_that_is_being_applied(self):
+        saved = threading.Event()
+        with patch.object(settings_routes, "_update", side_effect=lambda *_values: saved.set()):
+            with settings_routes.FRONTEND_WRITE_LOCK:
+                worker = threading.Thread(target=settings_routes.update_settings, args=(None, None))
+                worker.start()
+                self.assertFalse(saved.wait(0.2))
+            worker.join(5)
+        self.assertTrue(saved.is_set())
 
     def test_crt_list_cleanup_keeps_live_and_backup_references(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -108,7 +171,7 @@ class StorageLifecycleTests(unittest.TestCase):
                     ),
                     db,
                 )
-            prune.assert_called_once_with(12)
+            prune.assert_called_once_with(12, set())
             stored = db.query(models.GlobalConfig).filter(
                 models.GlobalConfig.key == "config_backup_limit"
             ).one()

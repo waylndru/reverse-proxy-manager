@@ -3,7 +3,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import changes, dns, engines, models, restore, storage
+from .. import changes, engines, journal, models, restore, storage
 from ..engines import applied, haproxy
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
@@ -31,7 +31,7 @@ def _generate(db: Session) -> tuple[str, dict]:
 
 def _finalize_storage(db: Session, config: str) -> str:
     try:
-        removed_backups = storage.prune_backups(_config_backup_limit(db))
+        removed_backups = changes.prune_backups(_config_backup_limit(db))
         removed_lists = haproxy.cleanup_crt_lists(config)
     except (OSError, ValueError) as exc:
         return f" Storage cleanup warning: {exc}"
@@ -71,27 +71,36 @@ def _refuse_during_trial() -> None:
         raise HTTPException(409, "The last change still waits for your decision: keep it or undo it first")
 
 
-def _apply(db: Session, reload_service: bool) -> dict:
-    with FRONTEND_WRITE_LOCK:
-        _refuse_during_trial()
-        config, state = _generate(db)
-        running = applied.tables()
-        ok, message = restore.apply_generated(config, state, reload_service)
-        if ok and reload_service:
-            dns.follow(db, running, applied.tables())
-        if not ok:
-            raise HTTPException(400, message)
-        return {"ok": True, "message": message + _finalize_storage(db, config)}
-
-
 @router.post("/api/config/apply")
-def apply_config(db: Session = Depends(get_db)):
-    return _apply(db, reload_service=False)
-
-
 @router.post("/api/config/apply-and-reload")
 def apply_and_reload(db: Session = Depends(get_db)):
-    return _apply(db, reload_service=True)
+    """For scripts: applies like the page Changes does, without a trial."""
+    _refuse_during_trial()
+    try:
+        result = changes.apply(db, finalize=_finalize_storage)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result["ok"]:
+        raise HTTPException(400, f"Sites stopped answering, the previous configuration is back: {', '.join(result['broken'])}")
+    return {"ok": True, "message": result["message"]}
+
+
+def _install(action):
+    """Put a backup to work: like a change, but without a trial."""
+    before = restore._backup_names()
+    try:
+        result = action()
+    except Exception as exc:
+        problem = changes.put_back()
+        if isinstance(exc, restore.RestoreError):
+            raise HTTPException(400, f"{exc}{problem}") from exc
+        raise
+    changes.installed()
+    replaced = sorted(restore._backup_names() - before, key=restore.made_at)
+    journal.add_event(
+        "applied", "good", "configuration", sites=0, backup=replaced[0] if replaced else "", confirm_seconds=0,
+    )
+    return result
 
 
 @router.get("/api/backups")
@@ -132,14 +141,18 @@ def restore_backup(
                         ),
                     },
                 )
-            config = backup_path.read_text(encoding="utf-8")
+            config = engines.read_config(backup_path)
             engine = engines.of_backup(filename)
             valid, msg = engines.validate(engine, config)
             if not valid:
                 raise HTTPException(400, f"Backup config is invalid: {msg}")
-            ok, msg = restore.apply_generated(config, None, True, engine=engine)
-            if not ok:
-                raise HTTPException(500, msg)
+
+            def install() -> None:
+                ok, message = restore.apply_generated(config, None, True, engine=engine)
+                if not ok:
+                    raise HTTPException(500, message)
+
+            _install(install)
             return {
                 "ok": True,
                 "mode": "config_only",
@@ -151,17 +164,9 @@ def restore_backup(
                 ),
             }
 
-        try:
-            running = applied.tables()
-            generated = restore.apply_restore_point(db, backup_path)
-            dns.follow(db, running, applied.tables())
-        except restore.RestoreError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return {
-            "ok": True,
-            "mode": "full",
-            "message": (
-                f"State and configuration restored from {filename}."
-                + _finalize_storage(db, generated)
-            ),
-        }
+        running = applied.tables()
+        generated = _install(lambda: restore.apply_restore_point(db, backup_path))
+        message = f"State and configuration restored from {filename}." + _finalize_storage(db, generated)
+        restored = applied.tables()
+    changes.follow_names(db, running, restored)
+    return {"ok": True, "mode": "full", "message": message}

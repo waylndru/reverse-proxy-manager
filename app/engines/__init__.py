@@ -63,9 +63,14 @@ def config_path(name: str) -> Path:
     return Path(haproxy.CONFIG) if name == "haproxy" else CONFIGS[name]
 
 
+def read_config(path: Path) -> str:
+    """Also of files written by hand, where a comment may be in another encoding."""
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def read_live() -> str:
     try:
-        return config_path(live()).read_text(encoding="utf-8")
+        return read_config(config_path(live()))
     except OSError:
         return ""
 
@@ -142,16 +147,19 @@ def apply(name: str, config: str, reload_service: bool, take_over: bool = False)
     from .. import runtime
 
     if name == "haproxy" and live() == "haproxy" and not take_over:
-        # Like the servers of HAProxy itself, UDP servers are all in use again.
-        runtime.forget_chosen()
         operation = haproxy.apply_and_reload_config if reload_service else haproxy.apply_config
-        return operation(config)
-    if live() != name:
-        reload_service = True
-    active = config if name == "haproxy" else runtime.active_config(name, config, fresh=True)
-    return _run("engine-apply", json_input={
-        "engine": name, "config": config, "active": active, "reload": reload_service, "take_over": take_over,
-    }, timeout=150)
+        ok, message = operation(config)
+    else:
+        if live() != name:
+            reload_service = True
+        active = config if name == "haproxy" else runtime.active_config(name, config, fresh=True)
+        ok, message = _run("engine-apply", json_input={
+            "engine": name, "config": config, "active": active, "reload": reload_service, "take_over": take_over,
+        }, timeout=150)
+    if ok:
+        # Like the servers of HAProxy itself, all others are in use again. After a refusal nothing has changed.
+        runtime.forget_chosen()
+    return ok, message
 
 
 def conflicts(name: str, config: str) -> list[dict]:

@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, storage, topology
+from .. import changes, models, schemas, storage, topology
 from ..engines import haproxy
 from ..database import get_db
+from ..locks import FRONTEND_WRITE_LOCK
 
 router = APIRouter()
 
@@ -20,6 +21,11 @@ def get_settings(db: Session = Depends(get_db)):
 
 @router.put("/api/settings")
 def update_settings(data: schemas.SettingsUpdate, db: Session = Depends(get_db)):
+    with FRONTEND_WRITE_LOCK:
+        return _update(data, db)
+
+
+def _update(data: schemas.SettingsUpdate, db: Session) -> dict:
     before = topology.statistics_port(db)
     if data.stats_enabled and data.stats_port != before:
         taken = db.query(models.Frontend).filter(
@@ -37,7 +43,7 @@ def update_settings(data: schemas.SettingsUpdate, db: Session = Depends(get_db))
         else:
             db.add(models.GlobalConfig(key=key, value=str(value)))
     db.commit()
-    removed_backups = storage.prune_backups(data.config_backup_limit)
+    removed_backups = changes.prune_backups(data.config_backup_limit)
     removed_lists = haproxy.cleanup_crt_lists()
     return {
         "ok": True,

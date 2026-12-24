@@ -14,6 +14,18 @@ _lock = threading.Lock()
 _cache: tuple = (None, {})
 
 
+def readable(tables: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """A saved state keeps the raw columns; the names of a passthrough route are JSON in there."""
+    routes = [dict(row) for row in tables.get("passthrough_routes", [])]
+    for row in routes:
+        try:
+            names = json.loads(row["domains"]) if isinstance(row.get("domains"), str) else row.get("domains")
+        except ValueError:
+            names = None
+        row["domains"] = names if isinstance(names, list) else []
+    return {**tables, "passthrough_routes": routes}
+
+
 def tables() -> dict[str, list[dict]]:
     global _cache
     try:
@@ -24,7 +36,7 @@ def tables() -> dict[str, list[dict]]:
     with _lock:
         if _cache[0] != stamp:
             try:
-                _cache = (stamp, json.loads(STATE_PATH.read_text(encoding="utf-8"))["tables"])
+                _cache = (stamp, readable(json.loads(STATE_PATH.read_text(encoding="utf-8"))["tables"]))
             except (OSError, ValueError, KeyError):
                 return {}
         return _cache[1]

@@ -1,11 +1,13 @@
 """Encrypted nightly copies of the manager on another machine."""
 
+import contextlib
 import hashlib
 import http.client
 import io
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -47,7 +49,9 @@ def _archive() -> bytes:
     data = storage.DATA_DIR
     checksums = {}
     buffer = io.BytesIO()
-    with tempfile.TemporaryDirectory(dir=data) as directory:
+    storage.TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # What a killed process leaves there is removed at the next start.
+    with tempfile.TemporaryDirectory(dir=storage.TMP_DIR) as directory:
         database = Path(directory) / "reverse_proxy_manager.db"
         source, target = sqlite3.connect(data / "reverse_proxy_manager.db"), sqlite3.connect(database)
         with target:
@@ -278,7 +282,16 @@ def _scheduler() -> None:
             print(f"off-server copy: {type(exc).__name__}: {exc}", flush=True)
 
 
+def _remove_leftovers() -> None:
+    """Earlier releases made the copy of the database in a folder where nobody cleans up."""
+    for path in storage.DATA_DIR.glob("tmp?*/reverse_proxy_manager.db"):
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < time.time() - 3600:
+                shutil.rmtree(path.parent)
+
+
 def start() -> None:
+    _remove_leftovers()
     threading.Thread(target=_scheduler, name="offsite", daemon=True).start()
 
 
