@@ -73,7 +73,11 @@ function Import() {
     if (result) { setDone(result); setPreview(null); await refresh(); }
   };
   return html`<section class="plate stack"><h2>${t('Import an existing configuration')}</h2><p>${t('Paste haproxy.cfg or take the one from this server. What has no field here goes to extra directives, nothing is lost silently.')}</p>
-    <div class="actions"><${Action} onClick=${load}>${t('Take from this server')}<//><label class="button">${t('Choose a file')}<input type="file" hidden accept=".cfg,.conf,.txt" onChange=${async event => { setText(await event.target.files[0].text()); setPreview(null); }} /></label></div>
+    <div class="actions"><${Action} onClick=${load}>${t('Take from this server')}<//><label class="button">${t('Choose a file')}<input type="file" hidden accept=".cfg,.conf,.txt" onChange=${async event => {
+        const [file] = event.target.files;
+        event.target.value = ''; // so that the same file can be chosen again
+        if (file) { setText(await file.text()); setPreview(null); }
+      }} /></label></div>
     <${Field} wide label="haproxy.cfg"><${Area} class="mono" rows="12" value=${text} onInput=${value => { setText(value); setPreview(null); }} /><//>
     ${done && html`<${Note}><b>${t('Entry points: {f}, services: {b}', { f: done.imported_frontends, b: done.imported_backends })}</b>${done.warnings.length > 0 && html`<ul>${done.warnings.map(item => html`<li>${item}</li>`)}</ul>`}<//>`}
     ${preview && html`<${Note} kind=${preview.warnings.length ? 'warn' : 'info'}><b>${t('Entry points: {f}, services: {b}', { f: preview.frontends.length, b: preview.backends.length })}</b><p>${[...preview.frontends, ...preview.backends].map(item => item.name).join(', ')}</p>${preview.warnings.length > 0 && html`<ul>${preview.warnings.map(item => html`<li>${item}</li>`)}</ul>`}<//>
@@ -98,8 +102,8 @@ function Account() {
 
 function Look() {
   const [theme, choose] = useState(localStorage.getItem('rpm.theme') || 'auto');
-  return html`<section class="plate stack"><h2>${t('Appearance')}</h2><${Field} label=${t('Theme')}><${Segmented} label=${t('Theme')} value=${theme} onChange=${value => { choose(value); setTheme(value); }} options=${[['auto', t('As in the system')], ['light', t('Day')], ['dark', t('Night')]]} /><//>
-    <${Field} label="Language / Язык"><${Segmented} label="Language" value=${language} onChange=${value => { localStorage.setItem('rpm.language', value); location.reload(); }} options=${[['ru', 'Русский'], ['en', 'English']]} /><//></section>`;
+  return html`<section class="plate stack"><h2>${t('Appearance')}</h2><${Field} group label=${t('Theme')}><${Segmented} label=${t('Theme')} value=${theme} onChange=${value => { choose(value); setTheme(value); }} options=${[['auto', t('As in the system')], ['light', t('Day')], ['dark', t('Night')]]} /><//>
+    <${Field} group label="Language / Язык"><${Segmented} label="Language" value=${language} onChange=${value => { localStorage.setItem('rpm.language', value); location.reload(); }} options=${[['ru', 'Русский'], ['en', 'English']]} /><//></section>`;
 }
 
 export function Settings({ target }) {

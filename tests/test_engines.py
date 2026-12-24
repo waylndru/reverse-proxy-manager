@@ -255,6 +255,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((after["project"]["haproxy"], after["project"]["nginx"]), ("3.2.30", "1.30.9"))
         self.assertEqual((after["branch"], after["waiting"], after["failed"]), ("3.2", "3.4", True))
 
+    def test_packages_are_asked_once_until_they_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "status"
+            state.write_text("a")
+            with (
+                patch.object(packages, "PACKAGE_STATE", (state,)), patch.object(packages, "_candidates", {}),
+                patch.object(packages, "_ask_distribution", side_effect=["1.24.0", "1.26.0"]) as ask,
+            ):
+                self.assertEqual([packages._from_distribution("nginx") for _ in range(3)], ["1.24.0"] * 3)
+                state.unlink()
+                self.assertEqual(packages._from_distribution("nginx"), "1.26.0")
+                self.assertEqual(ask.call_count, 2)
+
     def test_a_busy_server_is_asked_again(self):
         busy = urllib.error.HTTPError("https://example.com", 503, "Busy", None, None)
         answer = Mock(__enter__=lambda self: self, __exit__=lambda *_a: None, read=lambda _limit: b"ok")

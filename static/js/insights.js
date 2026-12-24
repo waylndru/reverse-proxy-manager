@@ -2,6 +2,7 @@
 import { t, tn, milliseconds, bytes, store, titleOf } from './core.js';
 
 const FINDINGS = {
+  not_applied: ['Nothing is applied yet', '{engine} does not know this manager until you apply the first configuration.'],
   proxy_unreachable: ['{engine} is not answering', 'Check the {engine} service in Settings.'],
   live_data_limited: ['Request log is not connected yet', 'Apply the configuration once to see live requests.'],
   rule_unreachable: ['Rule {value} never matches', 'On {frontend}, the rule {by} above it takes these requests first.'],

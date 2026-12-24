@@ -53,7 +53,10 @@ function CertificateChoice({ value, change }) {
     ${value.ssl_crt_list && html`<${Switch} checked=${value.ssl_strict_sni} onChange=${ssl_strict_sni => change({ ssl_strict_sni })} label=${t('Refuse unknown host names')} hint=${t('Otherwise they get the default certificate')} />`}`;
 }
 
-function EntryForm({ value, change }) {
+function EntryForm({ value, change, fresh }) {
+  const [tlsChosen, setTlsChosen] = useState(false);
+  // Port 80 is for plain HTTP, unless somebody decides otherwise.
+  const setPort = bind_port => change({ bind_port, ...(fresh && !tlsChosen && value.mode === 'http' ? { ssl_enabled: bind_port !== 80 } : {}) });
   const udp = value.mode === 'udp';
   const setKind = kind => {
     const mode = kind === 'rdp' ? 'tcp' : kind;
@@ -63,12 +66,12 @@ function EntryForm({ value, change }) {
   const own = store.live?.engine === 'haproxy' ? udp && 'nginx' : store.live?.engine;
   return html`<div class="stack"><div class="form-grid">
       <${Field} label=${t('Name')}><${Text} value=${value.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
-      <${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${value.bind_port} onInput=${bind_port => change({ bind_port })} required /><//>
+      <${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${value.bind_port} onInput=${setPort} required /><//>
       <${Field} label=${t('Listen on address')} hint=${t('* means every address of the server')}><${Text} class="mono" value=${value.bind_address} onInput=${bind_address => change({ bind_address })} required /><//>
       <${Field} label=${t('Kind')}><${Select} value=${value.rdp ? 'rdp' : value.mode} onChange=${setKind} options=${[['http', t('Websites (HTTP)')], ['rdp', t('Remote desktops (RDP)')], ['tcp', t('Any other protocol (TCP)')], ['udp', t('Packets without connections (UDP)')]]} /><//></div>
     ${udp ? html`${store.live?.engine === 'haproxy' && html`<${Note} kind=${store.live.udp ? 'info' : 'warn'}>${store.live.udp ? t('HAProxy cannot carry UDP. The manager runs nginx next to it for these ports.') : html`${t('HAProxy cannot carry UDP. Install nginx, and the manager will run it next to HAProxy for these ports.')} <a href="#/settings">${t('Open the settings')}</a>`}<//>`}`
     : value.rdp ? html`<${Note}>${t('One port for any number of computers. The connection stays encrypted all the way, each computer keeps its own certificate and asks for its own password.')}<//>`
-    : html`<div class="form-grid"><${Switch} checked=${value.ssl_enabled} onChange=${ssl_enabled => change({ ssl_enabled, http_to_https: false })} label=${t('Encrypted (TLS)')} />
+    : html`<div class="form-grid"><${Switch} checked=${value.ssl_enabled} onChange=${ssl_enabled => { setTlsChosen(true); change({ ssl_enabled, http_to_https: false }); }} label=${t('Encrypted (TLS)')} />
       ${value.ssl_enabled ? html`<${CertificateChoice} value=${value} change=${change} />` : value.mode === 'http' && html`<${Switch} checked=${value.http_to_https} onChange=${http_to_https => change({ http_to_https })} label=${t('Send everyone to HTTPS')} />`}
       ${value.mode === 'http' && value.ssl_enabled && html`<${Switch} checked=${value.http3} onChange=${http3 => change({ http3 })} label=${t('HTTP/3 as well')} hint=${store.live && !store.live.http3 ? t('This build of {engine} cannot do it, so the switch waits for one that can') : t('Faster on phones and poor networks. Port {port} over UDP must be open on your router too, otherwise browsers stay with HTTP/2.', { port: value.bind_port })} />`}</div>`}
     ${!value.http_to_https && html`<${Rules} value=${value} change=${change} />`}
@@ -124,7 +127,7 @@ function Editor({ frontend }) {
   const stats = frontend && (store.live?.proxies[`rpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
   return html`<header class="page-head"><div class="gate-title">${frontend && html`<span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>`}<div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p>${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div></div>
       ${frontend && html`<div class="actions"><${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div>`}</header>
-    <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} />
+    <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} fresh=${!frontend} />
       <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
     ${frontend && ((frontend.mode === 'http' && frontend.ssl_enabled) || store.passthrough.some(route => route.frontend_id === frontend.id)) && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
     ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`rpm_terminated_${frontend.id}`] ? `rpm_terminated_${frontend.id}` : frontend.name}`} />`}`;

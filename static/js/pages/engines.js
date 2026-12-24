@@ -55,16 +55,18 @@ export function Engines() {
   const job = data?.job || {};
   useEffect(() => {
     if (!job.running) return undefined;
+    let over = false;
     const timer = setInterval(async () => {
       const next = await api('/engines').catch(() => null);
-      if (!next || next.job.running) return;
+      if (!next || next.job.running || over) return;
+      over = true; // a slow answer must not be followed by a second one
       clearInterval(timer); overview.reload(); await refresh();
       if (next.job.kind === 'install') toast(next.job.ok ? next.job.message : t('The installation failed'), next.job.ok ? 'ok' : 'bad');
     }, 2000);
     return () => clearInterval(timer);
   }, [job.running, job.started]);
   useEffect(() => { if (data?.stale && !job.running) api('/engines/refresh', 'POST').then(overview.reload).catch(() => {}); }, [Boolean(data)]);
-  if (!data) return null;
+  if (!data) return html`<section class="plate stack"><h2>${t('Web server')}</h2><p class="muted">${overview.error || t('Looking which versions there are…')}</p></section>`;
   const install = async (server, channel) => { await attempt(() => api(`/engines/${server.name}/install`, 'POST', { channel })); overview.reload(); };
   return html`<section class="plate stack"><h2>${t('Web server')}</h2><p>${t('Everything here works on any of the three. Install another one and hand your sites over to it whenever you like, and back again.')}</p>
     <ul class="engines">${data.servers.map(server => {

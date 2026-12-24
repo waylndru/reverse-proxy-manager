@@ -1,6 +1,6 @@
 // Shared interface parts.
 import { html, useState, useEffect, useRef } from '/static/vendor/preact-htm.js';
-import { t, store, useStore, dismissToast } from './core.js';
+import { t, store, useStore, dismissToast, toast } from './core.js';
 
 export { html, useState, useEffect, useRef };
 export { useMemo } from '/static/vendor/preact-htm.js';
@@ -37,9 +37,11 @@ export function useId(prefix = 'f') {
   if (!ref.current) { counter += 1; ref.current = `${prefix}${counter}`; }
   return ref.current;
 }
-export function Field({ label, hint, error, wide, children }) {
-  return html`<label class="field ${wide ? 'wide' : ''}"><span class="field-label">${label}</span>${children}
-    ${error ? html`<span class="field-error">${error}</span>` : hint && html`<span class="field-hint">${hint}</span>`}</label>`;
+/** `group` is for buttons: a click on the text of a label would press the first of them. */
+export function Field({ label, hint, error, wide, group, children }) {
+  const Box = group ? 'div' : 'label';
+  return html`<${Box} class="field ${wide ? 'wide' : ''}"><span class="field-label">${label}</span>${children}
+    ${error ? html`<span class="field-error">${error}</span>` : hint && html`<span class="field-hint">${hint}</span>`}<//>`;
 }
 export const Text = ({ value, onInput, ...rest }) => html`<input value=${value ?? ''} onInput=${event => onInput(event.target.value)} autocomplete="off" spellcheck="false" ...${rest} />`;
 export const Num = ({ value, onInput, ...rest }) => html`<input type="number" inputmode="numeric" value=${value} onInput=${event => onInput(event.target.value === '' ? '' : Number(event.target.value))} ...${rest} />`;
@@ -86,10 +88,24 @@ export function Toasts() {
 }
 export const Empty = ({ title, children }) => html`<div class="empty"><h3>${title}</h3>${children}</div>`;
 export const Note = ({ kind = 'info', children }) => html`<div class="note ${kind}">${children}</div>`;
+/** Browsers offer the clipboard over HTTPS only; the old way also works over plain HTTP. */
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* the old way */ }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  // Outside an open dialog nothing can be selected.
+  (document.querySelector('dialog[open]') || document.body).append(area);
+  area.select();
+  const done = document.execCommand('copy');
+  area.remove();
+  return done;
+}
 export function Copy({ text }) {
   const [done, setDone] = useState(false);
   return html`<button type="button" class="icon-button" title=${t('Copy')} aria-label=${t('Copy')} onClick=${async () => {
-    await navigator.clipboard?.writeText(text); setDone(true); setTimeout(() => setDone(false), 1200);
+    if (!await copyText(text)) { toast(t('The browser did not let it be copied. Select the text by hand.'), 'bad'); return; }
+    setDone(true); setTimeout(() => setDone(false), 1200);
   }}>${done ? '✓' : html`<${Icon} name="copy" />`}</button>`;
 }
 /** Load data for a page part; reloads when a dependency changes. */

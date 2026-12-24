@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from . import engines, models, protection, runtime, trace
+from .engines import haproxy
 from .metrics import collector
 from .accesslog import access_log
 from .safety import names_match
@@ -45,7 +46,12 @@ def collect(db: Session) -> list[dict]:
     settings = {row.key: row.value for row in db.query(models.GlobalConfig).all()}
     snapshot = collector.snapshot
 
-    if snapshot["ts"] and not snapshot["ok"]:
+    # On a new installation HAProxy still has the file of its package.
+    untouched = not snapshot["ok"] and engines.live() == "haproxy" and haproxy.MONITOR_SOCKET not in engines.read_live()
+    if untouched:
+        if snapshot["ts"]:
+            add("not_applied", "info", "changes")
+    elif snapshot["ts"] and not snapshot["ok"]:
         add("proxy_unreachable", "critical", "settings")
     elif snapshot.get("source") == "page":
         add("live_data_limited", "info", "changes")
@@ -134,6 +140,7 @@ def collect(db: Session) -> list[dict]:
 
     if (
         engines.selected(db) == "haproxy"
+        and not untouched
         and settings.get("stats_enabled") == "true"
         and settings.get("stats_user") == "admin"
         and settings.get("stats_pass") == "admin"

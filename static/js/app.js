@@ -1,7 +1,7 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
 import { useState, useEffect, useRef, Icon, Lamp, Button, Action, Toasts, ConfirmHost, Text, Field, confirmAction } from './ui.js';
-import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, connect, disconnect, language, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle } from './core.js';
+import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, connect, disconnect, language, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
@@ -83,7 +83,7 @@ function PendingBanner() {
 
 function ChangeStatus() {
   const { changes, live } = store;
-  if (live && live.ts && !live.ok) return html`<a class="change-status bad" href="#/settings"><${Lamp} state="bad" />${t('{engine} is not answering')}</a>`;
+  if (live && live.ts && !live.ok && !neverApplied()) return html`<a class="change-status bad" href="#/settings"><${Lamp} state="bad" />${t('{engine} is not answering')}</a>`;
   if (!changes) return null;
   if (changes.pending) return html`<a class="change-status warn" href="#/changes"><${Lamp} state="warn" />${t('Waiting for confirmation')}</a>`;
   if (!changes.dirty) return html`<a class="change-status" href="#/changes"><${Lamp} state="ok" />${t('Everything is applied')}</a>`;
