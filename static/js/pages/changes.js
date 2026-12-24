@@ -1,5 +1,5 @@
 import { html, useState, useEffect, Lamp, Action, Button, Switch, Select, Field, Note, useLoad, confirmAction } from '../ui.js';
-import { t, tn, engineName, store, api, attempt, refresh, refreshReview, dateTime, milliseconds, bytes, toast, lineStyle } from '../core.js';
+import { t, engineName, store, api, attempt, refresh, refreshReview, dateTime, bytes, toast, lineStyle } from '../core.js';
 import { EventList } from './overview.js';
 import { NoteList, conflictText } from './engines.js';
 
@@ -36,7 +36,7 @@ function narrow({ before, after }) {
 }
 function Item({ item }) {
   return html`<li class="change ${item.action}"><header>${item.kind === 'service' ? html`<span class="line-tag" style=${lineStyle(store.backends.find(backend => backend.name === item.name))}>${item.name}</span>` : html`<b>${item.kind === 'setting' ? t(SETTINGS[item.name] || item.name) : item.name}</b>`}<span class="muted">${t(KINDS[item.kind])}</span><em>${t(ACTIONS[item.action])}</em></header>
-    ${item.fields.map(field => { const name = field.field.startsWith('server ') ? t('Server {name}', { name: field.field.slice(7) }) : t(FIELDS[field.field] || field.field); const cast = value => (item.name === 'engine' ? engineName(value || 'haproxy') : flags.has(field.field) ? show(Boolean(value)) : show(value)); const [before, after] = narrow(field); return html`<div class="change-field"><span>${name}</span><del>${cast(before)}</del><ins>${cast(after)}</ins></div>`; })}</li>`;
+    ${item.fields.map(field => { const name = field.field.startsWith('server ') ? t('Server {name}', { name: field.field.slice(7) }) : t(FIELDS[field.field] || field.field); const cast = value => (item.name === 'engine' ? engineName(value || 'haproxy') : item.kind === 'setting' && /^(true|false)$/.test(value) ? show(value === 'true') : flags.has(field.field) ? show(Boolean(value)) : show(value)); const [before, after] = narrow(field); return html`<div class="change-field"><span>${name}</span><del>${cast(before)}</del><ins>${cast(after)}</ins></div>`; })}</li>`;
 }
 function Diff({ text }) {
   const lines = text.split('\n').slice(2);
@@ -92,7 +92,7 @@ export function Changes() {
         <${Switch} checked=${checkSites} onChange=${setCheckSites} label=${t('Check every site before and after')} hint=${t('If one stops answering, the previous configuration returns by itself')} />
         <${Field} label=${t('Return the previous configuration unless I confirm')} hint=${t('Saves you if the change cuts off your own access')}><${Select} value=${confirmSeconds} onChange=${setConfirmSeconds} options=${[['0', t('no confirmation')], ['60', t('within 1 minute')], ['120', t('within 2 minutes')], ['300', t('within 5 minutes')]]} /><//>
         <${Button} kind="primary big" busy=${busy} disabled=${Boolean(changes.pending || changes.error)} onClick=${apply}>${busy ? t('Applying and checking…') : t('Apply')}<//>
-        ${changes.known && html`<${Button} kind="danger" disabled=${busy} onClick=${discard}>${t('Discard changes')}<//>`}</section></div>`}
+        ${changes.known && html`<${Action} kind="danger" disabled=${busy} onClick=${discard}>${t('Discard changes')}<//>`}</section></div>`}
     <div class="columns even"><section class="plate"><h2>${t('Earlier configurations')}</h2>${backups.data?.length ? html`<ul class="address-list backups">${backups.data.slice(0, 12).map(backup => html`<li key=${backup.filename}><span>${dateTime(backup.created)}</span><span class="muted">${backup.engine && backup.engine !== (store.live?.engine || 'haproxy') ? engineName(backup.engine) : ''} ${backup.has_state ? '' : t('file only')} ${bytes(backup.size)}</span><${Action} disabled=${Boolean(changes.pending)} onClick=${() => restore(backup)}>${t('Restore')}<//></li>`)}</ul>` : html`<p class="muted">${t('A copy is saved every time you apply.')}</p>`}</section>
       <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${store.events} limit=${14} /></section></div>`;
 }

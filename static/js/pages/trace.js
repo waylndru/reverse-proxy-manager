@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Lamp, Text, Field, Empty } from '../ui.js';
+import { html, useState, useEffect, Lamp, Text, Field, Form, Submit } from '../ui.js';
 import { t, api, dateOnly, milliseconds, store, ruleLabel, find, lineStyle, titleOf } from '../core.js';
 
 const TEXT = {
@@ -36,13 +36,13 @@ export function Trace({ query }) {
     try { setResult(await api('/trace', 'POST', { url: address, source })); } catch (problem) { setError(problem.message); setResult(null); } finally { setBusy(false); }
   };
   useEffect(() => { if (query.get('url')) { setUrl(query.get('url')); run(query.get('url')); } }, [query.get('url')]);
-  const examples = store.frontends.filter(item => item.enabled && item.mode === 'http' && item.ssl_enabled).flatMap(item => item.routing_rules.filter(rule => rule.rule_type === 'host').map(rule => `https://${ruleLabel(rule)}${item.bind_port === 443 ? '' : `:${item.bind_port}`}/`)).slice(0, 4)
-    .concat(store.frontends.filter(item => item.enabled && item.rdp).flatMap(item => item.routing_rules.map(rule => `rdp://${rule.match_value}${item.bind_port === 3389 ? '' : `:${item.bind_port}`}`)).slice(0, 2));
+  const examples = store.frontends.filter(item => item.enabled && item.mode === 'http' && item.ssl_enabled).flatMap(item => item.routing_rules.filter(rule => rule.rule_type === 'host' && !rule.match_value.includes('*')).map(rule => `https://${ruleLabel(rule)}${item.bind_port === 443 ? '' : `:${item.bind_port}`}/`)).slice(0, 4)
+    .concat(store.frontends.filter(item => item.enabled && item.rdp).flatMap(item => item.routing_rules.filter(rule => !rule.match_value.includes('*')).map(rule => `rdp://${rule.match_value}${item.bind_port === 3389 ? '' : `:${item.bind_port}`}`)).slice(0, 2));
   const skipped = result?.steps.filter(step => step.state === 'skip').length || 0;
   const live = result?.live;
   return html`<header class="page-head"><h1>${t('Route check')}</h1><p>${t('See which way a request goes and where it stops. Uses the saved configuration, then asks {engine} itself.')}</p></header>
-    <form class="trace-form" onSubmit=${event => { event.preventDefault(); run(); }}><${Field} label=${t('Address')} error=${error}><${Text} class="mono" value=${url} onInput=${setUrl} placeholder="https://app.example.com/path" autofocus required /><//>
-      <${Field} label=${t('Visitor IP, if it matters')}><${Text} class="mono" value=${source} onInput=${setSource} placeholder="203.0.113.7" /><//><button class="button primary" type="submit" disabled=${busy}>${busy ? t('Checking…') : t('Check the route')}</button></form>
+    <${Form} class="trace-form" onSubmit=${run}><${Field} label=${t('Address')} error=${error}><${Text} class="mono" value=${url} onInput=${setUrl} placeholder="https://app.example.com/path" autofocus required /><//>
+      <${Field} label=${t('Visitor IP, if it matters')}><${Text} class="mono" value=${source} onInput=${setSource} placeholder="203.0.113.7" /><//><${Submit} disabled=${busy}>${busy ? t('Checking…') : t('Check the route')}<//><//>
     ${!result && examples.length > 0 && html`<p class="examples">${examples.map(item => html`<button type="button" class="link mono" onClick=${() => { setUrl(item); run(item); }}>${item}</button>`)}</p>`}
     ${result && html`<div class="columns trace-columns"><section class="plate"><h2 class="outcome"><${Lamp} state=${(good.has(result.outcome) || /^[23]/.test(result.outcome)) ? 'ok' : 'bad'} />${t(OUTCOME[result.outcome] || 'The visitor gets answer {code}', { code: result.outcome, name: nameOf(result.backend?.name) })}</h2>
         <ol class="stops route" style=${lineStyle(result.backend && find(store.backends, result.backend.id))}>${result.steps.filter(step => step.state !== 'skip').map((step, index) => html`<li key=${index} class=${step.state}><div>${describe(step, result.request)}

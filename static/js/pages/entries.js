@@ -1,5 +1,5 @@
-import { html, useState, useEffect, Lamp, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Empty, Note, Dialog, confirmAction } from '../ui.js';
-import { t, tn, store, api, attempt, refresh, find, number, speed, byPriority, lineStyle, titleOf } from '../core.js';
+import { html, useState, Icon, Button, Action, Field, Text, Num, Area, Select, Switch, Empty, Note, Dialog, confirmAction, Form, Submit, useEdits } from '../ui.js';
+import { t, tn, store, api, attempt, amend, refresh, find, number, speed, byPriority, lineStyle, titleOf } from '../core.js';
 import { History } from './overview.js';
 import { kindOf } from '../map.js';
 
@@ -89,7 +89,7 @@ function PassthroughDialog({ frontend, route, onClose }) {
     const body = { ...rest, frontend_id: frontend.id, domains: form.domains.split(/[\s,]+/).filter(Boolean), acme_address: form.acme_address || null };
     if (await attempt(() => api(`/passthrough${route ? `/${route.id}` : ''}`, route ? 'PUT' : 'POST', body), t('Saved. Apply the changes to put them to work.'))) { await refresh(); onClose(); }
   };
-  return html`<${Dialog} title=${route ? route.name : t('Pass through without decrypting')} onClose=${onClose}><form class="stack" onSubmit=${event => { event.preventDefault(); save(); }}>
+  return html`<${Dialog} title=${route ? route.name : t('Pass through without decrypting')} onClose=${onClose}><${Form} class="stack" onSubmit=${save}>
     <p>${t('Connections to these names go straight to the server, which keeps its own certificate. {engine} cannot see the requests inside.')}</p>
     <${Field} label=${t('Name')}><${Text} value=${form.name} onInput=${name => change({ name })} required pattern="[A-Za-z0-9_.\\-]+" /><//>
     <${Field} label=${t('Host names')} hint=${t('Separate with spaces')}><${Text} class="mono" value=${form.domains} onInput=${domains => change({ domains })} placeholder="mail.example.com" required /><//>
@@ -99,7 +99,7 @@ function PassthroughDialog({ frontend, route, onClose }) {
     <${Switch} checked=${form.forward_acme} onChange=${forward_acme => change({ forward_acme })} label=${t('Let it issue Let’s Encrypt certificates itself')} hint=${t('Forwards HTTP-01 challenges from port 80')} />
     ${form.forward_acme && html`<${Field} label=${t('Port for challenges')}><${Num} min="1" max="65535" value=${form.acme_port} onInput=${acme_port => change({ acme_port })} /><//>`}
     <${Switch} checked=${form.enabled} onChange=${enabled => change({ enabled })} label=${t('In use')} />
-    <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><button class="button primary" type="submit">${t('Save')}</button></footer></form><//>`;
+    <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><${Submit}>${t('Save')}<//></footer><//><//>`;
 }
 
 function Passthrough({ frontend }) {
@@ -114,21 +114,18 @@ function Passthrough({ frontend }) {
 }
 
 function Editor({ frontend }) {
-  const [form, setForm] = useState(() => (frontend ? editable(frontend) : blank()));
-  const [touched, setTouched] = useState(!frontend);
-  useEffect(() => { if (!touched && frontend) setForm(editable(frontend)); }, [frontend]);
-  const change = patch => { setTouched(true); setForm(value => ({ ...value, ...patch })); };
+  const { edits, form, touched, change, reset, settle } = useEdits(frontend ? editable(frontend) : blank());
   const save = async () => {
-    const result = await attempt(() => api(`/frontends${frontend ? `/${frontend.id}` : ''}`, frontend ? 'PUT' : 'POST', payload(form)), t('Saved. Apply the changes to put them to work.'));
-    if (result) { setTouched(false); setForm(editable(result)); await refresh(); location.hash = `#/entries/${result.id}`; }
+    const result = await attempt(() => (frontend ? amend('/frontends', frontend.id, saved => payload({ ...editable(saved), ...edits })) : api('/frontends', 'POST', payload(form))), t('Saved. Apply the changes to put them to work.'));
+    if (result) { await refresh(); settle(edits); if (!frontend) location.hash = `#/entries/${result.id}`; }
   };
   const remove = async () => { if (await confirmAction({ title: t('Delete {name}?', { name: frontend.name }), text: t('{engine} keeps serving it until you apply the changes.'), action: t('Delete') }) && await attempt(() => api(`/frontends/${frontend.id}`, 'DELETE'), t('Deleted'))) { location.hash = '#/entries'; await refresh(); } };
   const clone = async () => { const copy = await attempt(() => api(`/frontends/${frontend.id}/clone`, 'POST'), t('Copy created, it is switched off')); if (copy) { await refresh(); location.hash = `#/entries/${copy.id}`; } };
   const stats = frontend && (store.live?.proxies[`rpm_terminated_${frontend.id}`] || store.live?.proxies[frontend.name])?.frontend;
   return html`<header class="page-head"><div class="gate-title">${frontend && html`<span class="gate-chip ${frontend.enabled ? '' : 'off'}"><b>${frontend.bind_port}</b>${kindOf(frontend)}</span>`}<div><h1>${frontend ? frontend.name : t('New entry point')}</h1>${stats && html`<p>${number(frontend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}, ${speed(stats.out)}</p>`}</div></div>
       ${frontend && html`<div class="actions"><${Action} onClick=${clone}>${t('Copy')}<//><${Action} kind="danger" onClick=${remove}>${t('Delete')}<//></div>`}</header>
-    <form class="plate" onSubmit=${async event => { event.preventDefault(); await save(); }}><${EntryForm} value=${form} change=${change} fresh=${!frontend} />
-      <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${() => { setTouched(false); setForm(editable(frontend)); }}>${t('Reset')}<//>`}<button class="button primary" type="submit" disabled=${!touched}>${frontend ? t('Save') : t('Create')}</button></footer></form>
+    <${Form} class="plate" onSubmit=${save}><${EntryForm} value=${form} change=${change} fresh=${!frontend} />
+      <footer class="form-foot">${frontend && touched && html`<${Button} onClick=${reset}>${t('Reset')}<//>`}<${Submit} disabled=${frontend && !touched}>${frontend ? t('Save') : t('Create')}<//></footer><//>
     ${frontend && ((frontend.mode === 'http' && frontend.ssl_enabled) || store.passthrough.some(route => route.frontend_id === frontend.id)) && html`<div class="plate"><${Passthrough} frontend=${frontend} /></div>`}
     ${frontend && html`<${History} metrics=${frontend.mode === 'udp' ? ['traffic'] : ['req', 'errors', 'traffic']} proxy=${`in:${store.live?.proxies[`rpm_terminated_${frontend.id}`] ? `rpm_terminated_${frontend.id}` : frontend.name}`} />`}`;
 }

@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Icon, Button, Field, Text, Select, Switch, Segmented, Dialog, Note, Copy, useLoad, confirmAction } from '../ui.js';
+import { html, useState, useEffect, Icon, Button, Field, Text, Select, Switch, Segmented, Dialog, Note, Copy, useLoad, confirmAction, Failed, Form, Submit } from '../ui.js';
 import { t, api, attempt, refresh, dateTime, dateOnly } from '../core.js';
 import { describeEvent } from '../insights.js';
 
@@ -13,6 +13,7 @@ const TOOLS = {
   probe_application: 'try an application in your network', publish_site: 'publish a web site', publish_port: 'open a port', publish_remote_desktop: 'add a remote desktop', add_address: 'add an address',
   remove_address: 'remove an address', change_service: 'change a service', delete_service: 'delete a service', change_entry_point: 'change an entry point', discard_changes: 'discard what is prepared',
   apply_changes: 'apply on trial', keep_changes: 'keep the changes, if you allow it', undo_changes: 'undo the trial', block_client: 'block a visitor', unblock_client: 'let a visitor in', set_server: 'pause a server',
+  list_dns_records: 'DNS records', create_dns_record: 'create a DNS record', delete_dns_record: 'delete a DNS record',
 };
 const quote = text => `"${text}"`;
 
@@ -34,22 +35,23 @@ function KeyDialog({ url, local, onClose }) {
   const [form, setForm] = useState({ name: 'Claude', level: 'draft', days: '365' });
   const [made, setMade] = useState(null);
   const save = async () => { const result = await attempt(() => api('/assistants/keys', 'POST', { ...form, days: Number(form.days) })); if (result) setMade(result); };
-  if (made) return html`<${Dialog} wide title=${t('The key is ready')} onClose=${onClose}><div class="stack"><p>${t('Copy it now: it is shown only once.')}</p>
+  if (made) return html`<${Dialog} wide firm title=${t('The key is ready')} onClose=${onClose}><div class="stack"><p>${t('Copy it now: it is shown only once.')}</p>
     <div class="copy-line"><pre class="secret">${made.token}</pre><${Copy} text=${made.token} /></div><h3>${t('Connect')}</h3><${Connect} url=${url} token=${made.token} local=${local} />
     <footer><button type="button" class="button primary" onClick=${onClose}>${t('Done')}</button></footer></div><//>`;
-  return html`<${Dialog} title=${t('New key')} onClose=${onClose}><form class="stack" onSubmit=${async event => { event.preventDefault(); await save(); }}>
+  return html`<${Dialog} title=${t('New key')} onClose=${onClose}><${Form} class="stack" onSubmit=${save}>
     <${Field} label=${t('Name')} hint=${t('One key per program, so that each can be taken away')}><${Text} value=${form.name} onInput=${name => setForm({ ...form, name })} maxlength="80" required /><//>
     <fieldset class="levels"><legend class="field-label">${t('What it may do')}</legend>${LEVELS().map(([id, name, text]) => html`<label key=${id}><input type="radio" name="level" checked=${form.level === id} onChange=${() => setForm({ ...form, level: id })} /><span><b>${name}</b><small>${text}</small></span></label>`)}</fieldset>
     <${Field} label=${t('Valid')}><${Select} value=${form.days} onChange=${days => setForm({ ...form, days })} options=${[['30', t('for 30 days')], ['365', t('for a year')], ['0', t('until I delete it')]]} /><//>
-    <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><button class="button primary" type="submit">${t('Make a key')}</button></footer></form><//>`;
+    <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><${Submit}>${t('Make a key')}<//></footer><//><//>`;
 }
 
 export function Assistants() {
-  const { data, reload } = useLoad(() => api('/assistants'), []);
+  const load = useLoad(() => api('/assistants'), []);
+  const { data, reload } = load;
   const [form, setForm] = useState(null);
   const [dialog, setDialog] = useState(false);
   useEffect(() => { if (data) setForm({ host: data.host, anywhere: data.anywhere }); }, [data?.host, data?.anywhere]);
-  const head = html`<header class="page-head"><h1>${t('Assistants')}</h1><p>${t('Claude and other AI programs can look after this server with you. They see what you see here, and the last word stays yours.')}</p></header>`;
+  const head = html`<header class="page-head"><h1>${t('Assistants')}</h1><p>${t('Claude and other AI programs can look after this server with you. They see what you see here, and the last word stays yours.')}</p></header><${Failed} load=${load} />`;
   if (!data || !form) return head;
   const local = !data.host;
   const url = local ? `${location.origin}/mcp` : `https://${data.host}/mcp`;
@@ -66,12 +68,12 @@ export function Assistants() {
           <small>${key.last_used_at ? t('last used {date} from {place}', { date: dateTime(key.last_used_at), place: key.from_cloud ? t('the cloud of Claude') : key.last_ip }) : t('not used yet')}${key.last_client && `, ${key.last_client}`}</small><small class="mono">${key.hint}</small></div>
           <button type="button" class="icon-button" aria-label=${t('Delete {name}?', { name: key.name })} onClick=${() => remove(key)}><${Icon} name="trash" /></button></li>`)}</ul>` : html`<p class="muted">${t('Make a key and give it to Claude: nobody gets in without one.')}</p>`}
         ${data.keys.some(key => key.level === 'apply') && html`<${Switch} checked=${data.may_keep} onChange=${letKeep} label=${t('May keep changes without you')} hint=${t('Then a key that applies changes can also press Keep it. If the assistant is wrong, nothing returns by itself.')} />`}</section>
-      <form class="plate stack" onSubmit=${async event => { event.preventDefault(); await save(); }}><h2>${t('Public address')}</h2>
+      <${Form} class="plate stack" onSubmit=${save}><h2>${t('Public address')}</h2>
         <${Field} label=${t('Address for assistants')} hint=${t('Needed for Claude on the web and phone. Only the assistants’ door opens there, never this manager.')}><${Text} value=${form.host} onInput=${host => setForm({ ...form, host })} placeholder="mcp.example.com" /><//>
         <${Switch} checked=${form.anywhere} onChange=${anywhere => setForm({ ...form, anywhere })} label=${t('Let in from any network')} hint=${t('Otherwise only the cloud of Claude and your own network may knock. The key is always needed.')} />
         ${data.host && !data.entry && html`<${Note} kind="warn">${t('There is no entry point with HTTPS on port 443 yet.')}<//>`}
         ${data.host && data.entry && !data.covered && html`<${Note} kind="warn">${t('No certificate covers {host}', { host: data.host })}. <a href="#/certificates">${t('Certificates')}</a><//>`}
-        <footer class="form-foot"><button class="button primary" type="submit" disabled=${form.host.trim() === data.host && form.anywhere === data.anywhere}>${t('Save')}</button></footer></form></div>
+        <footer class="form-foot"><${Submit} disabled=${form.host.trim() === data.host && form.anywhere === data.anywhere}>${t('Save')}<//></footer><//></div>
     <div class="columns even"><section class="plate"><h2>${t('Connect')}</h2><${Connect} key=${url} url=${url} local=${local} /></section>
       <section class="plate"><h2>${t('What it did')}</h2>${data.actions.length ? html`<ul class="rows">${data.actions.map(event => html`<li key=${event.id}><div><b>${describeEvent(event)}</b><span>${event.subject}</span></div><span class="when">${dateTime(event.ts)}</span></li>`)}</ul>` : html`<p class="muted">${t('Everything an assistant prepares or applies appears here.')}</p>`}</section></div>
     <section class="plate"><h2>${t('What it can do')}</h2><div class="abilities">${LEVELS().map(([id, name]) => html`<div key=${id}><h3>${name}</h3><ul>${data.tools.filter(tool => tool.level === id).map(tool => html`<li key=${tool.name} title=${tool.name}>${t(TOOLS[tool.name] || tool.title)}</li>`)}</ul></div>`)}</div>

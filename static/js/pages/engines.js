@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Lamp, Action, Button, Note, Dialog, useLoad } from '../ui.js';
+import { html, useState, useEffect, Lamp, Action, Note, Dialog, useLoad } from '../ui.js';
 import { t, api, attempt, refresh, dateTime, toast } from '../core.js';
 
 const ABOUT = {
@@ -45,7 +45,7 @@ function Switching({ server, onClose }) {
     ${data && html`<${NoteList} notes=${data.notes} />${data.conflicts.map(conflict => html`<${Note} kind=${conflict.can_stop ? 'warn' : 'bad'}>${conflictText(conflict)}<//>`)}
       ${data.error && html`<${Note} kind="bad">${data.error}<//>`}
       ${!blocked && !data.notes.length && html`<${Note}>${t('Everything you have set up works on {name} the same way.', { name: server.label })}<//>`}`}
-    <footer class="form-foot"><${Action} onClick=${onClose}>${t('Cancel')}<//><${Button} kind="primary" disabled=${blocked} onClick=${choose}>${t('Show the changes')}<//></footer></div><//>`;
+    <footer class="form-foot"><${Action} onClick=${onClose}>${t('Cancel')}<//><${Action} kind="primary" disabled=${blocked} onClick=${choose}>${t('Show the changes')}<//></footer></div><//>`;
 }
 
 export function Engines() {
