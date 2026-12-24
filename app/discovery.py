@@ -3,6 +3,7 @@
 import concurrent.futures
 import html
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -15,6 +16,7 @@ import time
 from sqlalchemy.orm import Session
 
 from . import models, sitecheck
+from .routes import observability
 
 PORTS = (
     80, 443, 81, 631, 1880, 2283, 3000, 3001, 3080, 4533, 5000, 5001, 5055, 5601, 5678, 6767, 7878,
@@ -22,7 +24,7 @@ PORTS = (
     8501, 8686, 8787, 8834, 8888, 8920, 8989, 9000, 9090, 9091, 9117, 9443, 9696, 10000, 19999, 32400,
 )
 MAX_ADDRESSES = 1024
-TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+LARGEST_PAGE, PAGE_SECONDS = 60_000, 5
 _lock = threading.Lock()
 state: dict = {"running": False, "network": "", "done": 0, "total": 0, "found": [], "finished": None}
 
@@ -59,7 +61,38 @@ def parse_network(value: str) -> ipaddress.IPv4Network:
     return network
 
 
+class _Page(io.RawIOBase):
+    """Reads an answer for a limited time, also from a device that sends a byte now and then."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self.connection, self.until = connection, time.monotonic() + PAGE_SECONDS
+
+    def makefile(self, _mode: str) -> io.BufferedReader:
+        return io.BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        left = self.until - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timed out")
+        self.connection.settimeout(min(left, 2))
+        return self.connection.recv_into(buffer)
+
+
+def _title(page: bytes) -> str:
+    start = page.lower().find(b"<title")
+    begin = page.find(b">", start) + 1
+    end = page.lower().find(b"</title>", begin)
+    if start < 0 or not begin or end < 0:
+        return ""
+    return " ".join(html.unescape(page[begin:end].decode("utf-8", "replace")).split())[:120]
+
+
 def _is_open(target: tuple[str, int]) -> bool:
+    if observability.closing.is_set():
+        return False  # the service would have to wait for the whole queue
     try:
         with socket.create_connection(target, timeout=0.6):
             return True
@@ -70,16 +103,23 @@ def _is_open(target: tuple[str, int]) -> bool:
 def identify(address: str, port: int) -> dict | None:
     """Ask for the front page; None when nothing there speaks HTTP."""
     for tls in ((True, False) if port in {443, 8443, 9443, 8006, 8007, 5001} else (False, True)):
+        if observability.closing.is_set():
+            return None
         connection = None
         try:
             connection = socket.create_connection((address, port), timeout=2)
             if tls:
                 connection = sitecheck._tls_context().wrap_socket(connection)
-            client = http.client.HTTPConnection(address, port, timeout=3)
+            client = http.client.HTTPConnection(address, port)
             client.sock = connection
             client.request("GET", "/", headers={"User-Agent": sitecheck.USER_AGENT, "Accept": "text/html"})
-            response = client.getresponse()
-            body = response.read(60_000)
+            response, body = http.client.HTTPResponse(_Page(connection), method="GET"), b""
+            response.begin()
+            try:
+                while len(body) < LARGEST_PAGE and (part := response.read1(LARGEST_PAGE)):
+                    body += part
+            except (OSError, http.client.HTTPException):
+                pass  # the beginning is enough
         except (OSError, http.client.HTTPException, ValueError):
             continue
         finally:
@@ -87,11 +127,9 @@ def identify(address: str, port: int) -> dict | None:
                 connection.close()
         if response.status == 400 and not tls:
             continue  # a TLS port that got plain HTTP
-        title = TITLE_RE.search(body)
-        text = html.unescape(title[1].decode("utf-8", "replace")) if title else ""
         return {
             "address": address, "port": port, "scheme": "https" if tls else "http",
-            "status": response.status, "title": " ".join(text.split())[:120],
+            "status": response.status, "title": _title(body),
             "server": (response.getheader("Server") or "")[:80],
         }
     return None

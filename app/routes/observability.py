@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -24,7 +25,7 @@ def _live_payload() -> dict:
     return {
         **collector.snapshot,
         "engine": engines.live(), "http3": engines.supports_http3(engines.live()),
-        "udp": engines.live() != "haproxy" or bool(engines.version("nginx")),
+        "udp": engines.live() != "haproxy" or Path(engines.NGINX).is_file(),
         "hosts": access_log.hosts(),
         "log": access_log.last_seen > 0,
         "trouble": site_watch.trouble,
@@ -53,8 +54,9 @@ async def live_stream(request: Request, requests: bool = False):
                     yield _message("live", _live_payload())
                 if requests and access_log.last_id != last_entry:
                     entries = access_log.since(last_entry)
-                    last_entry = access_log.last_id
-                    yield _message("requests", entries)
+                    if entries:
+                        last_entry = entries[-1]["id"]
+                        yield _message("requests", entries)
                 for event in [item for item in journal.recent if item["id"] > last_event]:
                     last_event = event["id"]
                     yield _message("journal", event)

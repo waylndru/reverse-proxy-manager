@@ -26,6 +26,8 @@ def _hides(earlier: models.RoutingRule, later: models.RoutingRule) -> bool:
     first, second = earlier.match_value.lower(), later.match_value.lower()
     if earlier.match_host and earlier.match_host != later.match_host:
         return False
+    if earlier.rule_type == later.rule_type == "sni":
+        return names_match(first, second)
     if earlier.rule_type == "host":
         return names_match(first, second if later.rule_type == "host" else later.match_host)
     if earlier.rule_type == "path_prefix":
@@ -95,7 +97,7 @@ def collect(db: Session) -> list[dict]:
             add("server_down", "warning", "services", backend.id, service=backend.name,
                 servers=", ".join(down))
         trouble = site_watch.trouble.get(backend.name)
-        if trouble and not (down and len(down) == len(states)):
+        if trouble and snapshot["ok"] and not (down and len(down) == len(states)):
             if trouble["kind"] == "slow":
                 add("service_slow", "warning", "services", backend.id, service=backend.name,
                     ms=trouble["ms"], usual=trouble["usual"])
