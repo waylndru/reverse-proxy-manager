@@ -231,7 +231,8 @@ def get_certificate_job(job_id: str, request: Request):
         job = CERTIFICATE_JOBS.get(job_id)
         if not job or job["user_id"] != request.state.user_id:
             raise HTTPException(404, "Certificate job not found")
-        return {key: value for key, value in job.items() if key != "user_id"}
+        # The same name as in the answer to the start, so nobody loses the thread.
+        return {"job_id": job_id, **{key: value for key, value in job.items() if key != "user_id"}}
 
 
 @router.post("/api/certificates/upload", response_model=schemas.CertificateOut)
