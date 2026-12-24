@@ -6,7 +6,7 @@ from unittest.mock import patch
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
-from app import assistant, auth, changes, guard, mcp, models, portal, protection, schemas, sitecheck, trace
+from app import assistant, auth, changes, guard, mcp, models, portal, protection, restore, schemas, sitecheck, trace
 from app.main import app
 from app.routes import assistants as routes
 from tests.test_access import DatabaseFixture
@@ -174,6 +174,13 @@ class PublicAddressTests(AssistantFixture):
     def test_an_address_in_use_is_refused(self):
         with self.assertRaises(routes.HTTPException):
             routes.update_assistants(schemas.AssistantSettings(host="wiki.example.com"), self.db)
+        passed = models.PassthroughRoute(name="mail", frontend=self.db.query(models.Frontend).one(), target_address="10.0.0.8")
+        passed.domains = ["ai.example.com", "*.lab.example.com"]
+        self.db.add(passed)
+        self.db.commit()
+        for host in ("ai.example.com", "mcp.lab.example.com"):
+            with self.assertRaises(routes.HTTPException):
+                routes.update_assistants(schemas.AssistantSettings(host=host), self.db)
 
 
 class ToolTests(AssistantFixture):
@@ -235,7 +242,7 @@ class ToolTests(AssistantFixture):
         self.assertEqual(row.auth_credentials[0]["hash"], "$6$secret")
         self.assertIn("is not an IP address", self.use(token, "change_service", service="wiki", allow_networks="home"))
         self.assertIn("Extra inputs", self.use(token, "change_service", service="wiki", extra_config="x"))
-        self.assertIn("Known: wiki", self.use(token, "change_service", service="other", title="x"))
+        self.assertIn("Known: wiki", self.use(token, "change_service", service="other", enabled=True))
 
     def test_an_entry_point_loses_its_default_service(self):
         token = self.key("draft")
@@ -268,6 +275,77 @@ class ToolTests(AssistantFixture):
             live = {"proxies": {"wiki": {"servers": {"main": {"up": up}}}}}
             with patch.object(assistant.metrics.collector, "snapshot", live), patch.object(assistant.site_watch, "sites", {}):
                 self.assertEqual(self.use(token, "list_services", service="wiki")["now"]["state"], state)
+
+    def test_a_target_without_a_port_keeps_the_present_one(self):
+        with patch.object(assistant, "_review", return_value={"problem": None, "changes": []}):
+            for target, server in (("10.0.0.6", "10.0.0.6:8080"), ("10.0.0.6:3000", "10.0.0.6:3000"), ("http://10.0.0.6", "10.0.0.6:80")):
+                self.assertEqual(self.use(self.key("draft"), "change_service", service="wiki", target=target)["servers"], [f"http://{server}"])
+
+    def test_what_is_only_prepared_is_not_shown_to_anybody(self):
+        row = self.db.query(models.Backend).one()
+        row.status_page = row.sso = True
+        self.db.commit()
+        tables = json.loads(json.dumps(restore.export_state(self.db)["tables"], default=str))
+        site = {"host": "wiki.example.com", "backend": "wiki", "failures": 5, "status": 502, "ms": 1, "error": None}
+
+        def seen():
+            self.db.expire_all()
+            portal._status_cache["until"] = 0
+            return portal.status_rows(self.db), portal.allowed_services(self.db, models.PortalUser(username="anna"))
+
+        self.addCleanup(portal._status_cache.update, until=0)
+        with patch.object(portal.applied, "tables", return_value=tables), patch.object(portal.journal, "availability", return_value={}), \
+                patch.object(portal.site_watch, "sites", {"wiki": site}), patch.object(portal.site_watch, "trouble", {"wiki": {"kind": "site"}}), \
+                patch.object(assistant, "_review", return_value={"problem": None, "changes": []}):
+            before = seen()
+            self.assertEqual((before[0][0]["state"], before[1][0]["host"]), ("bad", "wiki.example.com"))
+            draft = self.key("draft")
+            self.assertIn("at once", self.use(draft, "change_service", service="wiki", title="Pay here"))
+            self.use(draft, "change_service", service="wiki", maintenance=True)
+            self.assertEqual(self.use(draft, "list_services", service="wiki")["now"]["state"], "answers with errors")
+            self.use(draft, "add_address", service="wiki", hostname="a.example.com")
+            self.use(draft, "remove_address", hostname="wiki.example.com")
+            self.assertEqual(seen(), before)
+            self.use(draft, "delete_service", service="wiki")
+            self.use(draft, "publish_site", hostname="new.example.com", target="http://10.0.0.6:80", name="wiki")
+            self.assertEqual(self.use(draft, "list_services", service="wiki")["now"]["state"], "not applied yet")
+            self.assertEqual(seen(), before)
+
+    def test_the_version_covers_what_is_switched_off(self):
+        for broken in (False, True):
+            with patch.object(assistant.restore.engines, "generate", side_effect=ValueError("broken") if broken else None, return_value="config"):
+                first = assistant._fingerprint(self.db)
+                self.assertEqual(first, assistant._fingerprint(self.db))
+                self.db.add(models.Backend(name=f"draft-{broken}", mode="http", enabled=False))
+                self.db.commit()
+                self.assertNotEqual(first, assistant._fingerprint(self.db))
+
+    def test_a_configuration_changed_by_hand_is_not_overwritten(self):
+        review = {"dirty": True, "error": None, "pending": None, "items": None, "known": False}
+        with patch.object(assistant.changes, "review", return_value=review), patch.object(assistant.changes, "apply") as apply:
+            seen = self.use(self.key("apply"), "review_changes")
+            self.assertNotIn("version", seen)
+            self.assertIn("by hand", seen["note"])
+            self.assertIn("by hand", self.use(self.key("apply"), "apply_changes", version="a" * 16))
+            apply.assert_not_called()
+
+    def test_a_block_is_never_shortened_and_says_whether_it_works(self):
+        def ask(**arguments):
+            return json.loads(assistant.call(assistant.TOOLS["block_client"], arguments, assistant.Caller(1, "Claude", "apply", "10.1.1.1"))[0])
+
+        with patch.object(guard.runtime, "update", return_value=False):
+            guard.block(self.db, "8.8.8.8", reason="manual", detail="owner", automatic=False)
+            answer = ask(client="8.8.8.8")
+            self.assertEqual((answer["until"], answer["in_force"]), (None, False))
+            self.db.expire_all()
+            self.assertEqual(self.db.get(models.BlockedClient, "8.8.8.8").detail, "owner")
+        with patch.object(guard.runtime, "update", return_value=True):
+            guard.block(self.db, "8.8.4.4", reason="scanner", detail="/.env")
+            self.assertTrue(ask(client="8.8.4.4", hours=48)["in_force"])
+        self.db.expire_all()
+        row = self.db.get(models.BlockedClient, "8.8.4.4")
+        self.assertEqual(row.detail, "/.env")
+        self.assertGreater(row.until, auth.utcnow() + timedelta(hours=47))
 
     def test_only_what_was_reviewed_is_discarded(self):
         token = self.key("draft")
@@ -327,14 +405,20 @@ class ToolTests(AssistantFixture):
         for target in ("https://127.0.0.1:8888", "http://localhost:8888", "0.0.0.0:8405", "http://127.1.2.3:8404", "http://[::ffff:127.0.0.1]:8888"):
             for tool, arguments in (("publish_site", {"hostname": "x.example.com"}), ("change_service", {"service": "wiki"}), ("probe_application", {})):
                 self.assertIn("belongs to the manager", self.use(token, tool, target=target, **arguments), (tool, target))
+        self.db.merge(models.GlobalConfig(id=99, key="stats_port", value="9404"))
+        self.db.commit()
+        self.assertIn("belongs to the manager", self.use(token, "probe_application", target="127.0.0.1:9404"))
+        self.assertIn("instead of a name", self.use(token, "publish_site", hostname="x.example.com", target="http://nas.example.com:8888"))
+        assistant._keep_out(self.db, "192.0.2.9", 8888)
+        assistant._keep_out(self.db, "nas.example.com", 8080)
         self.assertIn("belongs to the manager", self.use(token, "publish_port", name="x", protocol="tcp", port=9, address="127.0.0.1", target_port=8888))
         self.assertIn("belongs to the manager", self.use(token, "publish_remote_desktop", hostname="x.example.com", address="127.0.0.1", port_of_computer=8888))
 
     def test_the_owner_cannot_be_locked_out(self):
-        token = self.key("apply")
+        caller = assistant.Caller(1, "Claude", "apply", "10.1.1.1")
         with patch.object(assistant.guard, "block") as block:
             for address in ("10.0.0.1", "127.0.0.1", "160.79.104.9", "x"):
-                self.assertIsInstance(self.use(token, "block_client", client=address), str)
+                self.assertTrue(assistant.call(assistant.TOOLS["block_client"], {"client": address}, caller)[1], address)
             block.assert_not_called()
 
     def test_failures_do_not_show_the_inside(self):

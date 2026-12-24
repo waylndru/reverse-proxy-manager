@@ -23,10 +23,12 @@ class _Zone:
             for number, (kind, name, content, ours) in enumerate(rows)
         ]
         self.broken = False
+        self.said = []
 
     def __call__(self, _command, *, json_input, timeout):
         if self.broken:
             raise PrivilegedOperationError("Cloudflare API is unavailable: URLError")
+        self.said.append((json_input["action"], json_input["address"]))
         if json_input["action"] == "list":
             return {"records": [dict(row) for row in self.rows]}
         if json_input["action"] == "create":
@@ -63,29 +65,45 @@ class DnsTests(AssistantFixture):
         patcher = patch.object(dns, "run_helper_json", self.zone)
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = patch.object(dns, "_ask_outside", return_value="")
+        self.outside = patcher.start()
+        self.addCleanup(patcher.stop)
+        dns._outside = (0.0, "")
+
+    def ask_nobody(self, **seen):
+        """No address was entered; ``seen`` is what the internet says."""
+        self.db.get(models.AppSetting, dns.ADDRESS).value = ""
+        self.db.commit()
+        self.outside.return_value = seen.get("outside", "")
+        dns._outside = (0.0, "")
 
     def test_a_missing_record_comes_and_goes_with_the_name(self):
         done = dns.follow(self.db, state("wiki.example.com"), state("wiki.example.com", "new.example.com"))
         self.assertEqual(done, [{"name": "new.example.com", "result": "created", "points_to": HERE}])
-        done = dns.follow(self.db, state("new.example.com"), state())
+        # As long as the change may still be undone the record stays, with all its settings.
+        self.assertEqual(dns.follow(self.db, state("new.example.com"), state()), [])
+        self.assertIn("new.example.com", self.zone.names())
+        done = dns.forget(self.db, state("new.example.com"), state())
         self.assertEqual(done, [{"name": "new.example.com", "result": "deleted"}])
         self.assertNotIn("new.example.com", self.zone.names())
+        self.assertEqual({address for _action, address in self.zone.said}, {HERE})
 
     def test_records_of_others_stay_as_they_are(self):
         before = [dict(row) for row in self.zone.rows]
         done = dns.follow(self.db, {}, state("old.example.com", "www.example.com", "app.other.org"))
         self.assertEqual({item["name"]: item["result"] for item in done}, {"old.example.com": "points_elsewhere", "www.example.com": "points_here"})
-        dns.follow(self.db, state("old.example.com", "wiki.example.com"), state())
+        dns.forget(self.db, state("old.example.com", "wiki.example.com"), state())
         self.assertEqual(self.zone.rows, before)
 
     def test_switched_off_is_not_gone(self):
-        dns.follow(self.db, state("made.example.com"), state("made.example.com", enabled=False))
+        dns.forget(self.db, state("made.example.com"), state("made.example.com", enabled=False))
         self.assertIn("made.example.com", self.zone.names())
 
     def test_nothing_happens_until_the_owner_allows_it(self):
         self.db.get(models.AppSetting, dns.AUTO).value = "false"
         self.db.commit()
         self.assertEqual(dns.follow(self.db, {}, state("new.example.com")), [])
+        self.assertEqual(dns.forget(self.db, state("made.example.com"), {}), [])
         self.assertFalse(dns.look(self.db, "new.example.com")["will_be_created"])
 
     def test_a_silent_cloudflare_does_not_hold_up_anything(self):
@@ -101,12 +119,50 @@ class DnsTests(AssistantFixture):
             self.assertEqual(dns._judge([*known, {**known[0], "name": "b.example.com", "type": "TXT"}], "x.b.example.com", HERE)[0], "missing")
 
     def test_the_address_is_taken_from_the_names_that_work(self):
-        self.db.get(models.AppSetting, dns.ADDRESS).value = ""
-        self.db.commit()
+        self.ask_nobody(outside=HERE)
         with patch.object(dns.applied, "tables", return_value=state("wiki.example.com", "example.com", "old.example.com")):
             self.assertEqual(dns.own_address(self.db, self.zone.rows), HERE)
-        with patch.object(dns.applied, "tables", return_value={}), patch.object(dns, "_seen_from_outside", return_value=""):
+        self.ask_nobody()
+        with patch.object(dns.applied, "tables", return_value={}):
             self.assertRaises(dns.DnsProblem, dns.own_address, self.db, self.zone.rows)
+
+    def test_names_that_lead_to_another_machine_prove_nothing(self):
+        here = patch.object(dns.applied, "tables", return_value=state("old.example.com"))
+        here.start()
+        self.addCleanup(here.stop)
+        wanted = state("old.example.com", "new.example.com")
+        self.ask_nobody(outside=HERE)
+        look = dns.look(self.db, "old.example.com")
+        self.assertEqual((look["state"], look["will_be_created"]), ("unknown", False))
+        self.assertIn(ELSEWHERE, look["reason"])
+        self.assertEqual(dns.names(self.db)[0]["state"], "unknown")
+        self.assertIn(HERE, dns.follow(self.db, state("old.example.com"), wanted)[0]["reason"])
+        self.assertNotIn("new.example.com", self.zone.names())
+        # Nobody contradicts, but nobody confirms it either.
+        self.ask_nobody()
+        look = dns.look(self.db, "old.example.com")
+        self.assertEqual((look["state"], look["reason"]), ("unknown", dns.UNSURE))
+        self.assertEqual(dns.follow(self.db, {}, state("old.example.com"))[0]["result"], "failed")
+        self.assertEqual(dns.names(self.db)[0]["reason"], dns.UNSURE)
+        self.assertEqual(dns.follow(self.db, {}, state("new.example.com"))[0]["points_to"], ELSEWHERE)
+        # A server with several addresses has the usual one on a card of its own.
+        self.ask_nobody(outside=HERE)
+        with patch.object(dns, "is_own", return_value=True):
+            self.assertEqual(dns.look(self.db, "old.example.com")["state"], "points_here")
+        self.assertEqual(self.zone.said[-1], ("list", ELSEWHERE))
+        self.db.get(models.AppSetting, dns.ADDRESS).value = HERE
+        self.assertEqual(dns.look(self.db, "old.example.com")["state"], "points_elsewhere")
+
+    def test_names_passed_on_encrypted_count_as_published(self):
+        route = {"frontend_id": 1, "enabled": True, "domains": ["mail.example.com"]}
+        for domains in (["mail.example.com"], '["mail.example.com"]'):
+            self.assertEqual(dns.published({**state(), "passthrough_routes": [{**route, "domains": domains}]}), {"mail.example.com"})
+
+    def test_names_beyond_the_limit_are_reported(self):
+        done = dns.follow(self.db, {}, state(*(f"n{number:02}.example.com" for number in range(60))))
+        results = [item["result"] for item in done]
+        self.assertEqual((len(done), results.count("created"), results.count("failed")), (60, dns.MOST_AT_ONCE, 10))
+        self.assertEqual([event[0] for event in self.events].count("dns_failed"), 1)
 
     def test_an_assistant_says_what_will_happen_and_creates_only_what_is_missing(self):
         token = self.key("apply")
@@ -159,7 +215,7 @@ class HelperRecordTests(unittest.TestCase):
             with self.assertRaises(helper.HelperError):
                 self.run_it({}, action="create", **values)
         self.run_it({"id": "1"}, action="create", name="a.example.com", type="A", content=HERE)
-        self.assertEqual(self.asked[-1][2]["comment"], dns.MARK)
+        self.assertTrue(self.asked[-1][2]["comment"].startswith("Reverse Proxy Manager"))
 
 
 if __name__ == "__main__":

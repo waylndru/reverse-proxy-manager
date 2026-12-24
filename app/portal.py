@@ -11,7 +11,7 @@ import json
 import secrets
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -22,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import auth, journal, mcp, models, passes, protection, runtime
+from . import auth, journal, mcp, models, passes, protection, restore, runtime
 from .database import SessionLocal
 from .engines import applied
 from .watch import site_watch
@@ -117,35 +117,57 @@ def _session(db, cookie: str | None) -> models.PortalSession | None:
     return row
 
 
+def running_row(backend: models.Backend) -> dict | None:
+    """What the web server was told about a service; None if it was not applied yet."""
+    row = applied.backend(backend.id)
+    made = row and row.get("created_at")
+    # The number of a deleted service goes to the next new one.
+    return row if row and (datetime.fromisoformat(made) if made else None) == backend.created_at else None
+
+
+def in_force(db) -> dict[str, list[dict]]:
+    """The tables behind the running configuration: what is only prepared concerns no visitor yet."""
+    tables = applied.tables() or restore.export_state(db)["tables"]
+    # These two never reach the web server and act as soon as they are saved.
+    now = {
+        row.id: {"title": row.title, "status_page": row.status_page}
+        for row in db.query(models.Backend) if not applied.tables() or running_row(row)
+    }
+    return {**tables, "backends": [{**row, **now.get(row["id"], {})} for row in tables.get("backends", [])]}
+
+
 def allowed_services(db, user: models.PortalUser) -> list[dict]:
-    colours = line_numbers(db)
+    tables = in_force(db)
+    colours = line_numbers(row["id"] for row in tables["backends"])
+    entries = {row["id"]: row for row in tables.get("frontends", []) if row["enabled"] and row["ssl_enabled"]}
+    rules = sorted(tables.get("routing_rules", []), key=lambda row: row["priority"])
     services = []
-    for backend in db.query(models.Backend).filter_by(enabled=True, sso=True, mode="http"):
-        if backend.sso_users and user.username not in backend.sso_users.split():
+    for backend in tables["backends"]:
+        if not backend["enabled"] or not backend.get("sso") or backend["mode"] != "http":
             continue
-        rule = db.query(models.RoutingRule).join(models.Frontend).filter(
-            models.RoutingRule.backend_id == backend.id, models.Frontend.enabled.is_(True),
-            models.Frontend.ssl_enabled.is_(True),
-        ).order_by(models.RoutingRule.priority).first()
+        if backend.get("sso_users") and user.username not in backend["sso_users"].split():
+            continue
+        rule = next((row for row in rules if row["backend_id"] == backend["id"] and row["frontend_id"] in entries), None)
         if not rule:
             continue
-        path = "" if rule.rule_type == "host" else rule.match_value
-        host = rule.match_value if rule.rule_type == "host" else rule.match_host
+        path = "" if rule["rule_type"] == "host" else rule["match_value"]
+        host = rule["match_value"] if rule["rule_type"] == "host" else rule["match_host"]
         if host:
-            port = "" if rule.frontend.bind_port == 443 else f":{rule.frontend.bind_port}"
+            number = entries[rule["frontend_id"]]["bind_port"]
+            port = "" if number == 443 else f":{number}"
             services.append({
-                "name": backend.title or backend.name, "host": f"{host}{path}",
-                "url": f"https://{host}{port}{path or '/'}", "line": colours.get(backend.id, 0),
-                "open": not backend.maintenance,
+                "name": backend.get("title") or backend["name"], "host": f"{host}{path}",
+                "url": f"https://{host}{port}{path or '/'}", "line": colours.get(backend["id"], 0),
+                "open": not backend.get("maintenance"),
             })
     return sorted(services, key=lambda item: item["name"].lower())
 
 
-def line_numbers(db) -> dict[int, int]:
+def line_numbers(identifiers) -> dict[int, int]:
     """The same colour for a service here and on the map of the manager."""
     taken: dict[int, int] = {}
     used: set[int] = set()
-    for (backend_id,) in db.query(models.Backend.id).order_by(models.Backend.id):
+    for backend_id in sorted(identifiers):
         number = backend_id % LINES
         if len(used) < LINES:
             while number in used:
@@ -292,6 +314,8 @@ def _password_matches(credentials: list[dict], header: str) -> bool:
     if scheme.lower() != "basic" or not separator or item is None:
         return False
     key = hashlib.sha256(f"{item['hash']}\0{username}\0{password}".encode()).digest()
+    if _passwords.get(key, 0) > time.monotonic():  # must not wait for the wrong ones of strangers
+        return True
     with _password_lock:
         if _passwords.get(key, 0) > time.monotonic():
             return True
@@ -347,11 +371,14 @@ def status_rows(db) -> list[dict]:
     if _status_cache["until"] > time.time():
         return _status_cache["rows"]
     days = journal.availability(60)
-    colours = line_numbers(db)
+    services = in_force(db)["backends"]
+    colours = line_numbers(row["id"] for row in services)
     rows = []
-    for backend in db.query(models.Backend).filter_by(enabled=True, status_page=True):
-        sites = [site for site in site_watch.sites.values() if site["backend"] == backend.name]
-        if backend.maintenance:
+    for backend in services:
+        if not backend["enabled"] or not backend.get("status_page"):
+            continue
+        sites = [site for site in site_watch.sites.values() if site["backend"] == backend["name"]]
+        if backend.get("maintenance"):
             state = "paused"
         elif not sites:
             state = "unknown"
@@ -359,8 +386,8 @@ def status_rows(db) -> list[dict]:
             state = "ok" if all(site["failures"] < 2 for site in sites) else "bad"
         history = next((days[f"site:{site['host']}"] for site in sites if f"site:{site['host']}" in days), [None] * 60)
         rows.append({
-            "name": backend.title or backend.name, "state": state, "days": history,
-            "line": colours.get(backend.id, 0),
+            "name": backend.get("title") or backend["name"], "state": state, "days": history,
+            "line": colours.get(backend["id"], 0),
         })
     rows.sort(key=lambda item: item["name"].lower())
     _status_cache.update(until=time.time() + 20, rows=rows)

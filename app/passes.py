@@ -2,12 +2,15 @@
 
 import base64
 import json
+import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 COOKIE = "rpm_pass"
 KEY_DIR: Path = Path(__file__).resolve().parent.parent / "data" / "portal"
+_lock = threading.Lock()
 
 
 def _run(*arguments: str, data: bytes = b"") -> bytes:
@@ -19,14 +22,34 @@ def _run(*arguments: str, data: bytes = b"") -> bytes:
     return result.stdout
 
 
+def _whole(path: Path) -> bool:
+    """A full disk may have cut a key short."""
+    return path.exists() and path.read_bytes().rstrip().endswith(b"KEY-----")
+
+
+def _write(path: Path, content: bytes, mode: int) -> None:
+    temporary = path.with_name(f".{path.name}.new")
+    temporary.unlink(missing_ok=True)
+    try:
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def ensure_keys() -> tuple[Path, Path]:
     private, public = KEY_DIR / "private.pem", KEY_DIR / "public.pem"
-    if not (private.exists() and public.exists()):
-        KEY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        key = _run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
-        private.touch(mode=0o600)
-        private.write_bytes(key)
-        public.write_bytes(_run("pkey", "-pubout", data=key))
+    with _lock:
+        if not _whole(private):
+            KEY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            key = _run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+            public.unlink(missing_ok=True)
+            _write(private, key, 0o600)
+        if not _whole(public):
+            _write(public, _run("pkey", "-pubout", data=private.read_bytes()), 0o644)
     return private, public
 
 

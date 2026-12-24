@@ -8,8 +8,9 @@ import urllib.request
 
 from sqlalchemy.orm import Session
 
-from . import changes, journal, models, notify, runtime
+from . import changes, journal, models, notify, portal, runtime
 from .database import SessionLocal
+from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
 from .watch import site_watch
 
@@ -71,16 +72,19 @@ def status_text(db: Session, text: dict) -> str:
     if not snapshot.get("ok"):
         return text["no_server"]
     lines, count = [], 0
-    for backend in db.query(models.Backend).filter_by(enabled=True).order_by(models.Backend.name):
+    for backend in sorted(portal.in_force(db)["backends"], key=lambda row: row["name"]):
+        if not backend["enabled"]:
+            continue
         count += 1
-        servers = snapshot["proxies"].get(backend.name, {}).get("servers", {}).values()
-        trouble = site_watch.trouble.get(backend.name)
-        if backend.maintenance:
-            lines.append(f"• {_name(backend)}: {text['closed']}")
+        name = backend.get("title") or backend["name"]
+        servers = snapshot["proxies"].get(backend["name"], {}).get("servers", {}).values()
+        trouble = site_watch.trouble.get(backend["name"])
+        if backend.get("maintenance"):
+            lines.append(f"• {name}: {text['closed']}")
         elif servers and all(server["up"] is False for server in servers):
-            lines.append(f"• {_name(backend)}")
+            lines.append(f"• {name}")
         elif trouble and trouble["kind"] != "slow":
-            lines.append(f"• {_name(backend)}: {trouble.get('status') or trouble.get('error') or '?'}")
+            lines.append(f"• {name}: {trouble.get('status') or trouble.get('error') or '?'}")
     total = snapshot["total"]
     traffic = text["traffic"].format(rps=total["rps"], sessions=total["sessions"])
     head = f"{text['bad']}\n" + "\n".join(lines) if lines else text["all_good"].format(n=count)
@@ -88,18 +92,21 @@ def status_text(db: Session, text: dict) -> str:
 
 
 def set_maintenance(db: Session, backend: models.Backend, closed: bool, text: dict) -> str:
-    if changes.review(db)["dirty"]:
-        return text["dirty"]
-    backend.maintenance = closed
-    db.commit()
-    try:
-        result = changes.apply(db)
-        if not result["ok"]:
-            raise ValueError(result["message"])
-    except ValueError as exc:
-        backend.maintenance = not closed
+    # Nobody may prepare anything between the look and the apply.
+    with FRONTEND_WRITE_LOCK:
+        db.expire_all()
+        if changes.review(db)["dirty"]:
+            return text["dirty"]
+        before, backend.maintenance = backend.maintenance, closed
         db.commit()
-        return text["failed"].format(error=exc)
+        try:
+            result = changes.apply(db)
+            if not result["ok"]:
+                raise ValueError(result["message"])
+        except ValueError as exc:
+            backend.maintenance = before
+            db.commit()
+            return text["failed"].format(error=exc)
     return text["now_closed" if closed else "now_open"].format(name=_name(backend))
 
 
@@ -125,21 +132,25 @@ def answer(db: Session, words: str, text: dict) -> tuple[str, dict | None]:
         return set_maintenance(db, backend, command == "close", text), None
     if command == "blocked":
         rows = db.query(models.BlockedClient).order_by(models.BlockedClient.created_at.desc()).all()
-        active = [row for row in rows if row.address in set(runtime.blocked_addresses(db))]
+        blocked = set(runtime.blocked_addresses(db))
+        active = [row for row in rows if row.address in blocked]
         if not active:
             return text["nobody"], None
         return text["blocked"].format(n=len(active)) + "\n" + "\n".join(row.address for row in active[:20]), None
-    if command == "keep":
-        return text["kept" if changes.confirm() else "nothing"], None
-    if command == "undo":
-        waiting = changes.pending() is not None
-        done, message = changes.roll_back_pending("requested in Telegram")
-        return text["undone"] if done else text["failed"].format(error=message) if waiting else text["nothing"], None
+    if command in {"keep", "undo"}:
+        with FRONTEND_WRITE_LOCK:
+            waiting = changes.pending()
+            if waiting is None or argument and argument != waiting["backup"]:  # a button of an earlier trial
+                return text["nothing"], None
+            if command == "keep":
+                return text["kept" if changes.confirm() else "nothing"], None
+            done, message = changes.roll_back_pending("requested in Telegram")
+        return text["undone"] if done else text["failed"].format(error=message), None
     return text["help"], None
 
 
 def weekly_text(db: Session, text: dict) -> str:
-    history = journal.history("*", 7 * 86400, points=7)
+    history = journal.history("*", 7 * 86400, points=7 * 96)  # single quarters of an hour are not extrapolated
     requests = sum(value or 0 for value in history["req"])
     failed = sum(value or 0 for value in history["e5"])
     titles = {f"site:{site['host']}": site["host"] for site in site_watch.sites.values()}
@@ -158,6 +169,26 @@ def weekly_text(db: Session, text: dict) -> str:
         name = min(shares, key=shares.get)
         result += "\n" + text["week_worst"].format(name=name, share=round(shares[name], 1))
     return result
+
+
+def send_weekly(now: time.struct_time) -> None:
+    settings = notify.load_settings()
+    channels, week = notify.channels_of(settings), time.strftime("%G-%V", now)
+    if now.tm_wday or now.tm_hour != 9 or settings.get("notify_weekly") != "true" or not channels:
+        return
+    with SessionLocal() as db:
+        sent = db.get(models.AppSetting, "weekly_sent")
+        if sent and sent.value == week:
+            return
+        text = weekly_text(db, TEXT.get(settings.get("notify_language", "en"), TEXT["en"]))
+        errors = notify.deliver({
+            "kind": "weekly", "severity": "info", "subject": "week", "ts": time.time(), "data": {"text": text},
+        })
+        for error in errors:
+            print(f"weekly summary: {error}", flush=True)
+        if len(errors) < channels:  # otherwise nobody got it, and it is tried again within the hour
+            db.merge(models.AppSetting(key="weekly_sent", value=week))
+            db.commit()
 
 
 class Bot:
@@ -179,6 +210,8 @@ class Bot:
             return
         text = TEXT.get(settings.get("notify_language", "en"), TEXT["en"])
         words = query.get("data", "") if query else message.get("text", "")
+        if query and words in {"keep", "undo"}:
+            words += " -"  # made before buttons said which trial they mean
         if query:
             # A button works once, so an old message cannot repeat a decision.
             for method, payload in (
@@ -230,22 +263,8 @@ class Bot:
     def _weekly() -> None:
         while True:
             time.sleep(300)
-            now = time.localtime()
             try:
-                settings = notify.load_settings()
-                week = time.strftime("%G-%V", now)
-                if now.tm_wday or now.tm_hour != 9 or settings.get("notify_weekly") != "true":
-                    continue
-                with SessionLocal() as db:
-                    sent = db.get(models.AppSetting, "weekly_sent")
-                    if sent and sent.value == week:
-                        continue
-                    db.merge(models.AppSetting(key="weekly_sent", value=week))
-                    db.commit()
-                    text = weekly_text(db, TEXT.get(settings.get("notify_language", "en"), TEXT["en"]))
-                notify.deliver({
-                    "kind": "weekly", "severity": "info", "subject": "week", "ts": time.time(), "data": {"text": text},
-                })
+                send_weekly(time.localtime())
             except Exception as exc:
                 print(f"weekly summary: {type(exc).__name__}: {exc}", flush=True)
 

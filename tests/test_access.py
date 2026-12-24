@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
-from app import auth, bot, discovery, engines, guard, models, notify, offsite, passes, portal, protection, qr, storage, totp, watch
+from app import auth, bot, discovery, engines, guard, journal, models, notify, offsite, passes, portal, protection, qr, storage, totp, watch
 
 
 class DatabaseFixture(unittest.TestCase):
@@ -40,6 +40,8 @@ class SecondFactorTests(DatabaseFixture):
         self.assertIsNone(totp.verify(user, current))
         self.assertEqual(totp.verify(user, codes[0].upper()), "recovery")
         self.assertIsNone(totp.verify(user, codes[0]))
+        self.assertIsNone(totp.verify(user, "".join(chr(0x660 + int(digit)) for digit in current)))
+        self.assertIsNone(totp.matching_step(self.SECRET, "\u0661" * 6))
         self.assertEqual(len(json.loads(user.recovery_codes)), 7)
 
     def test_sign_in_needs_the_code_and_wrong_codes_are_throttled(self):
@@ -153,6 +155,40 @@ class PortalTests(DatabaseFixture):
         self.client.post("/logout")
         self.assertEqual(self.db.query(models.RevokedPortalSession).count(), 1)
         self.assertIn("password", self.client.get("/").text)
+        # Outlives the session, so the guard still knows that this address belongs to a visitor.
+        self.assertEqual([row.ip_address for row in self.db.query(models.SecurityEvent).filter_by(event_type="portal_login")], ["192.0.2.7"])
+
+    def test_a_remembered_password_does_not_wait_for_the_guesses_of_others(self):
+        import base64
+        import threading
+        people = [{"username": "anna", "hash": "$6$x$y"}]
+        header = "Basic " + base64.b64encode(b"anna:right").decode()
+        self.addCleanup(portal._passwords.clear)
+        with patch.object(protection, "verify_password", return_value=True):
+            self.assertTrue(portal._password_matches(people, header))
+        answers = []
+        with portal._password_lock:
+            asking = threading.Thread(target=lambda: answers.append(portal._password_matches(people, header)), daemon=True)
+            asking.start()
+            asking.join(5)
+            self.assertEqual(answers, [True])
+
+    def test_a_signing_key_that_was_cut_short_is_repaired(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory, patch.object(passes, "KEY_DIR", Path(directory) / "portal"):
+            private, public = passes.ensure_keys()
+            keys = private.read_bytes(), public.read_bytes()
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            for damage in (b"", keys[1][:100]):
+                public.write_bytes(damage)
+                passes.ensure_keys()
+                self.assertEqual((private.read_bytes(), public.read_bytes()), keys)  # passes in use stay valid
+            private.write_bytes(b"")
+            passes.ensure_keys()
+            self.assertNotEqual(public.read_bytes(), keys[1])
+            self.assertEqual(passes._run("pkey", "-pubout", data=private.read_bytes()), public.read_bytes())
+            self.assertEqual(sorted(path.name for path in private.parent.iterdir()), ["private.pem", "public.pem"])
 
     def test_wrong_passwords_lock_the_address(self):
         self.assertEqual([self.sign_in("bad").status_code for _ in range(6)], [401] * 4 + [429] * 2)
@@ -270,6 +306,80 @@ class BotTests(DatabaseFixture):
             reply, _ = bot.answer(self.db, "close 1", bot.TEXT["en"])
             self.assertEqual(reply, bot.TEXT["en"]["dirty"])
             apply.assert_not_called()
+
+    def test_nobody_prepares_anything_while_a_service_is_closed(self):
+        import threading
+        self.db.add(models.Backend(id=1, name="shop", mode="http", enabled=True))
+        self.db.commit()
+        free = []
+
+        def look(_db):
+            def take():
+                free.append(bot.FRONTEND_WRITE_LOCK.acquire(blocking=False))
+                if free[-1]:
+                    bot.FRONTEND_WRITE_LOCK.release()
+            other = threading.Thread(target=take)
+            other.start()
+            other.join()
+            return {"dirty": False}
+
+        with patch.object(bot.changes, "review", side_effect=look), patch.object(bot.changes, "apply", return_value={"ok": True}):
+            bot.answer(self.db, "close 1", bot.TEXT["en"])
+        self.assertEqual(free, [False])
+
+    def test_a_button_decides_only_about_its_own_trial(self):
+        settings = {"notify_telegram_token": "1:x", "notify_telegram_chat": "42", "bot_enabled": "true"}
+        event = {"kind": "applied", "subject": "configuration", "data": {"backup": "haproxy_20260102_030405_123456.cfg", "confirm_seconds": 60}}
+        with patch.object(notify, "load_settings", return_value=settings), patch.object(notify, "_post") as post:
+            notify.deliver(event)
+        data = [button["callback_data"] for button in post.call_args.args[1]["reply_markup"]["inline_keyboard"][0]]
+        self.assertLessEqual(max(map(len, data)), 64)
+        nothing = bot.TEXT["en"]["nothing"]
+        with patch.object(bot.changes, "pending", return_value={"backup": "haproxy_20260102_040000_123456.cfg"}) as pending, \
+                patch.object(bot.changes, "confirm", return_value=True) as confirm, \
+                patch.object(bot.changes, "roll_back_pending", return_value=(True, "")) as undo, \
+                patch.object(bot, "SessionLocal", lambda: Session(self.engine)), patch.object(bot, "call") as call:
+            for words in data:
+                self.assertEqual(bot.answer(self.db, words, bot.TEXT["en"])[0], nothing)
+            press = {"id": "1", "data": "keep", "message": {"chat": {"id": 42}, "message_id": 1}}
+            bot.Bot().handle({"update_id": 1, "callback_query": press}, settings)
+            self.assertEqual(call.call_args.args[2]["text"], nothing)
+            confirm.assert_not_called()
+            undo.assert_not_called()
+            pending.return_value = event["data"]
+            self.assertEqual(bot.answer(self.db, data[0], bot.TEXT["en"])[0], bot.TEXT["en"]["kept"])
+            self.assertEqual(bot.answer(self.db, "/undo", bot.TEXT["en"])[0], bot.TEXT["en"]["undone"])
+
+    def test_the_blocked_are_looked_up_once(self):
+        now = auth.utcnow()
+        self.db.add_all([models.BlockedClient(address=f"8.8.8.{n}", times=1, reason="x", created_at=now, until=None) for n in range(9)])
+        self.db.commit()
+        with patch.object(bot.runtime, "blocked_addresses", return_value=["8.8.8.1"]) as look:
+            self.assertIn("8.8.8.1", bot.answer(self.db, "/blocked", bot.TEXT["en"])[0])
+        look.assert_called_once()
+
+    def test_the_week_is_counted_and_sent_again_if_nobody_got_it(self):
+        import tempfile
+        from pathlib import Path
+        now = 1767600005  # a Monday morning
+        row = {field: 0 for field in journal.FIELDS} | {"req": 900, "up": 1.0}
+        with tempfile.TemporaryDirectory() as directory, patch.object(journal, "DB_PATH", Path(directory) / "m.db"), \
+                patch.object(journal.time, "time", return_value=float(now)):
+            connection = journal._connect()
+            with connection:
+                connection.executemany(
+                    f"INSERT INTO quarter VALUES ({','.join('?' * 10)})",
+                    [(ts, "*", *(row[field] for field in journal.FIELDS)) for ts in range((now // 900 - 900) * 900, now // 900 * 900, 900)],
+                )
+            connection.close()
+            self.assertIn("604 800 requests", bot.weekly_text(self.db, bot.TEXT["en"]))
+        settings = {"notify_weekly": "true", "notify_webhook": "https://example.com/hook"}
+        monday = time.struct_time((2026, 1, 5, 9, 0, 0, 0, 5, 0))
+        with patch.object(notify, "load_settings", return_value=settings), patch.object(bot, "weekly_text", return_value="x"), \
+                patch.object(bot, "SessionLocal", lambda: Session(self.engine)), patch.object(notify, "deliver", side_effect=[["Webhook: timed out"], []]) as deliver:
+            for _ in range(3):
+                bot.send_weekly(monday)
+        self.assertEqual(deliver.call_count, 2)
 
 
 class DiscoveryTests(unittest.TestCase):

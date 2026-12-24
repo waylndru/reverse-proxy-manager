@@ -65,10 +65,13 @@ manager also creates the record of a newly published name:
 - The record is an `A` record (`AAAA` for an IPv6 address) without Cloudflare's
   proxy, with the comment `Reverse Proxy Manager`.
 - When the name is deleted or the change is undone, the record goes too, but only
-  if it has that comment and still leads to this server.
+  if it has that comment and still leads to this server. While a change is on
+  trial no record is deleted.
 - The address is the one that most published names in the zone already lead to,
-  otherwise the address this server has on the internet. Enter it yourself if
-  visitors arrive at another one.
+  otherwise the address this server has on the internet. If the two differ and
+  neither is confirmed, the manager creates nothing and asks you to enter the
+  address. Enter it yourself if visitors arrive at another one.
+- Up to 50 names are handled at once; the others are reported.
 - If Cloudflare does not answer, the sites work all the same. The journal says so,
   and **Check the records of the published names** creates what is missing.
 
