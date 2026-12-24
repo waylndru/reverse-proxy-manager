@@ -8,6 +8,8 @@ returns by itself. Secrets are never part of an answer.
 
 import hashlib
 import json
+import os
+import socket
 import time
 from dataclasses import dataclass
 from typing import Callable, Literal
@@ -216,6 +218,23 @@ def _find_entry(db: Session, wanted: str) -> models.Frontend:
     if len(rows) == 1:
         return rows[0]
     raise Problem(f"Say which entry point to use: {', '.join(row.name for row in rows) or 'there is none yet'}.")
+
+
+def _keep_out(address: str, port: int) -> None:
+    """The manager's own doors must never be published by somebody who was talked into it."""
+    if port not in {int(os.environ.get("PORT", "8888")), *range(8402, 8407)}:
+        return
+    try:
+        found = {(item[0], item[4][0]) for item in socket.getaddrinfo(address.strip("[]"), None)}
+    except OSError:
+        return
+    for family, own in found:
+        with socket.socket(family, socket.SOCK_DGRAM) as test:
+            try:
+                test.bind((own, 0))  # works only for an address of this machine
+            except OSError:
+                continue
+        raise Problem("This port belongs to the manager itself and cannot be used by an assistant.")
 
 
 def _state(backend: models.Backend) -> dict:
@@ -448,6 +467,7 @@ class Target(schemas.StrictModel):
 def probe_application(_db, values, _caller):
     """Find out whether an application answers at an address of the internal network and whether it speaks
     HTTPS. Use it before publishing."""
+    _keep_out(*service_routes.parse_target(values.target)[1:])
     return service_routes.probe_target(schemas.ProbeRequest(target=values.target))
 
 
@@ -464,6 +484,7 @@ class NewSite(schemas.StrictModel):
 @tool("draft", "Publish a web site", NewSite)
 def publish_site(db, values, _caller):
     """Prepare a new service: a web application in the internal network behind a public host name."""
+    _keep_out(*service_routes.parse_target(values.target)[1:])
     entry = _find_entry(db, values.entry)
     made = service_routes.publish_service(schemas.ServicePublish(
         hostname=values.hostname, target=values.target, path=values.path, name=values.name,
@@ -478,6 +499,7 @@ def publish_site(db, values, _caller):
 @tool("draft", "Open a port", schemas.PortPublish)
 def publish_port(db, values, _caller):
     """Prepare a TCP or UDP port that leads to one server, for games, VPN, databases and the like."""
+    _keep_out(values.address, values.target_port)
     return _prepared(db, services=service_routes.publish_port(values, db)["names"])
 
 
@@ -490,6 +512,7 @@ class Computer(schemas.StrictModel):
 @tool("draft", "Add a remote desktop", Computer)
 def publish_remote_desktop(db, values, _caller):
     """Prepare access to a Windows computer by its own name on the shared port 3389."""
+    _keep_out(values.address, values.port_of_computer)
     made = service_routes.publish_computer(schemas.ComputerPublish(
         hostname=values.hostname, address=values.address, target_port=values.port_of_computer,
     ), db)
@@ -573,6 +596,7 @@ def change_service(db, values, _caller):
             if len(now["servers"]) != 1:
                 raise Problem(f"'{backend.name}' has {len(now['servers'])} servers; the owner changes them in the manager.")
             scheme, host, port = service_routes.parse_target(values.target)
+            _keep_out(host, port)
             now["servers"][0] |= {"address": host, "port": port}
             if scheme and backend.mode == "http":
                 now["ssl_to_backend"] = scheme == "https"

@@ -57,7 +57,7 @@ assistant cannot press it. Blocking clients and pausing servers work at once.
 - Never shown: passwords, private keys, DNS tokens, access keys and the text of
   your own directives. An error message of the web server may quote the line it
   complains about.
-- Not possible at all: changing the web server itself, certificates, users,
+- Not possible at all: publishing the manager's own ports, changing the web server itself, certificates, users,
   settings, keys and copies.
 - Requests contain text written by strangers, who may try to talk an assistant
   into something. The assistant is told so, but that is no guarantee. Give the

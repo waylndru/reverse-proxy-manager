@@ -249,6 +249,14 @@ class ToolTests(AssistantFixture):
             reviewed.return_value = {**review, "engine": {"from": "haproxy", "to": "nginx"}}
             self.assertIn("web server itself", self.use(token, "apply_changes", version="a" * 16))
 
+    def test_the_manager_itself_cannot_be_published(self):
+        token = self.key("apply")
+        for target in ("https://127.0.0.1:8888", "http://localhost:8888", "0.0.0.0:8405", "http://127.1.2.3:8404", "http://[::ffff:127.0.0.1]:8888"):
+            for tool, arguments in (("publish_site", {"hostname": "x.example.com"}), ("change_service", {"service": "wiki"}), ("probe_application", {})):
+                self.assertIn("belongs to the manager", self.use(token, tool, target=target, **arguments), (tool, target))
+        self.assertIn("belongs to the manager", self.use(token, "publish_port", name="x", protocol="tcp", port=9, address="127.0.0.1", target_port=8888))
+        self.assertIn("belongs to the manager", self.use(token, "publish_remote_desktop", hostname="x.example.com", address="127.0.0.1", port_of_computer=8888))
+
     def test_the_owner_cannot_be_locked_out(self):
         token = self.key("apply")
         with patch.object(assistant.guard, "block") as block:
