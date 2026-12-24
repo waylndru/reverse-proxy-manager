@@ -197,6 +197,8 @@ Recorded event types currently include:
 - `user_created_cli`, `user_unlocked_cli`;
 - `second_factor_enabled`, `second_factor_disabled`, `second_factor_failed`,
   `second_factor_change_failed`, `second_factor_disabled_cli`;
+- `dns_provider_created`, `dns_provider_token_rotated`, `dns_provider_deleted`
+  for DNS accounts;
 - `portal_login`, `portal_login_failed` for visitors on the sign-in page.
 
 Read them without opening SQLite directly:

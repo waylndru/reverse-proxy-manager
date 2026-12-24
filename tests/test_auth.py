@@ -1,7 +1,9 @@
 import unittest
 import io
 import json
+import re
 import tempfile
+import time
 from datetime import timedelta
 from argparse import Namespace
 from contextlib import redirect_stdout
@@ -13,7 +15,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import auth, cli, main, models, server
+from app import auth, cli, main, models, server, totp
 from app.database import get_db
 
 
@@ -171,19 +173,42 @@ class AuthenticatedApiTests(unittest.TestCase):
 
     def test_every_non_public_api_route_requires_authentication(self):
         public = {"/api/auth/login", "/api/auth/state"}
-        for route in main.app.routes:
-            path = getattr(route, "path", "")
+        checked = 0
+        for path, methods in main.app.openapi()["paths"].items():
             if not path.startswith("/api/") or path in public:
                 continue
-            concrete = path
-            for parameter in ("backend_id", "frontend_id", "route_id", "cert_id", "session_id"):
-                concrete = concrete.replace("{" + parameter + "}", "1")
-            concrete = concrete.replace("{filename}", "backup.cfg")
-            concrete = concrete.replace("{action}", "status")
-            method = sorted(set(route.methods or {"GET"}) - {"HEAD", "OPTIONS"})[0]
-            response = self.client.request(method, concrete)
-            with self.subTest(method=method, path=path):
-                self.assertEqual(response.status_code, 401)
+            concrete = re.sub(r"\{\w+\}", "1", path)
+            for method in methods:
+                with self.subTest(method=method, path=path):
+                    self.assertEqual(self.client.request(method.upper(), concrete).status_code, 401)
+                checked += 1
+        self.assertGreater(checked, 100)
+
+    def test_second_factor_needs_the_password_and_a_code_of_the_new_secret(self):
+        def secret():
+            with self.factory() as db:
+                return db.query(models.User).one().totp_secret
+
+        def send(path, **data):
+            return self.client.post(f"/api/account/second-factor{path}", json=data, headers={
+                "X-CSRF-Token": self.client.cookies.get(auth.CSRF_COOKIE),
+            }).status_code
+
+        self.client.post("/api/auth/login", json={"username": "admin", "password": VALID_PASSWORD})
+        new = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        step = int(time.time()) // 30
+        code = totp.code_at(new, step)
+        near = {totp.code_at(new, step + offset) for offset in range(-3, 4)}
+        wrong = next(value for value in ("000000", *map(str, range(100000, 100010))) if value not in near)
+        self.assertEqual(send("", secret=new, code=code, password="WrongPass1!"), 400)
+        self.assertEqual(send("", secret=new, code=wrong, password=VALID_PASSWORD), 400)
+        self.assertFalse(secret())
+        self.assertEqual(send("", secret=new, code=code, password=VALID_PASSWORD), 200)
+        self.assertEqual(secret(), new)
+        self.assertEqual(send("/disable", password="WrongPass1!"), 400)
+        self.assertEqual(secret(), new)
+        self.assertEqual(send("/disable", password=VALID_PASSWORD), 200)
+        self.assertFalse(secret())
 
     def test_login_requires_csrf_for_mutation_and_logout_revokes_session(self):
         login = self.client.post(

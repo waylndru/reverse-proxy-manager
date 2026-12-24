@@ -364,6 +364,15 @@ def ask(port: int, host: str, path: str = "/", *, tls: bool = True, sni: str | N
     return result
 
 
+def upload(port: int, host: str, tls: bool) -> bool | None:
+    """Whether a large file arrives whole; None where not even one byte gets to a server."""
+    body = os.urandom(3_000_000)
+    if not ask(port, host, "/upload", tls=tls, method="POST", body=b"x").get("sha"):
+        return None  # sent to HTTPS, or a visitor has to sign in first
+    answer = ask(port, host, "/upload", tls=tls, method="POST", body=body)
+    return answer.get("sha") == hashlib.sha256(body).hexdigest()[:12]
+
+
 def talk(port: int, sni: str | None, source: str = "127.0.0.1") -> str:
     try:
         with connect(port, sni, source) as connection:
@@ -500,8 +509,10 @@ def http3(engine: str, port: int, hosts: list[str]) -> dict:
     try:
         import aioquic  # noqa: F401
     except ImportError:
+        print(f"   {engine}: HTTP/3 not compared, the package aioquic is missing")
         return {}
     if not engines.supports_http3(engine):
+        print(f"   {engine}: HTTP/3 not compared, this version does not have it")
         return {}
     result, compared = {}, ("status", "server", "path", "seen")
     for host in hosts:
@@ -654,10 +665,8 @@ def battery(engine: str, db, own_sample: bool, pass_cookie: str, other_cookie: s
             if tls:
                 result[f"{port} {host} certificate"] = certificate(port, host)
             result[f"{port} {host} HEAD"] = ask(port, host, tls=tls, method="HEAD")
-        body = os.urandom(3_000_000)
         host = sorted(hosts)[0] if hosts else "x.example.com"
-        answer = ask(port, host, "/upload", tls=tls, method="POST", body=body)
-        result[f"{port} upload arrives"] = answer.get("sha") in {None, hashlib.sha256(body).hexdigest()[:12]}
+        result[f"{port} upload arrives"] = upload(port, host, tls)
         for route in db.query(models.PassthroughRoute).filter_by(frontend_id=frontend.id, enabled=True):
             own = next((name for name in names if name), host)
             result[f"{port} other name on an open connection"] = ask(port, route.domains[0], tls=tls, sni=own)
@@ -833,6 +842,10 @@ def main() -> None:
         if results[engine].get("attacks that got through") or results[engine].get("closed services", 3) != 3:
             failed = True
             print(f"\n{engine}: {json.dumps(results[engine]['attacks that got through'], indent=1)}")
+        # Refused by all three would look like the same answer.
+        for name in [name for name, value in results[engine].items() if name.endswith("upload arrives") and value is False]:
+            failed = True
+            print(f"\n{engine}: {name}: no")
         # Differences between HTTP/3 and HTTP/2 of one server.
         for name in [name for name in results[engine] if name.startswith("h3 ")]:
             failed = True

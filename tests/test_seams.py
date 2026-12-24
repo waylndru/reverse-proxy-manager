@@ -1,6 +1,7 @@
 """What one side of the program sends must be what the other side takes."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -391,29 +392,52 @@ class HelperTests(unittest.TestCase):
                     pass
 
 
+    def test_a_backup_holds_only_the_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data, config = Path(folder) / "data", Path(folder) / "haproxy.cfg"
+            (data / "certs").mkdir(parents=True)
+            (data / "backups").mkdir()
+            for path in (config, data / "reverse_proxy_manager.db", data / "certs" / "a.pem"):
+                path.write_text(path.name)
+            with (
+                patch.object(helper, "DATA_DIR", data), patch.object(helper, "CERT_DIR", data / "certs"),
+                patch.object(helper, "BACKUP_DIR", data / "backups"), patch.object(helper, "HAPROXY_CONFIG", config),
+                patch.object(helper, "live_engine", return_value="haproxy"),
+                patch.object(helper, "app_ids", return_value=(os.getuid(), os.getgid())),
+            ):
+                backup = helper.make_backup()
+            self.assertEqual(list((data / "backups").iterdir()), [backup])
+            self.assertEqual(backup.read_text(), "haproxy.cfg")
+
+
 class NoticeTests(SeamFixture):
     def test_an_ending_certificate_is_announced_once_per_step(self):
         certificate = self.certificate()
         self.web.ssl_enabled, self.web.ssl_cert_id = True, certificate.id
         self.db.commit()
         told = []
-        with patch.object(ssl_manager, "get_cert_expiry", side_effect=lambda _path: certificate_ends):
-            for days in (40, 20, 19, 6.5, 6.4, -1):
-                certificate_ends = auth.utcnow().replace(microsecond=0) + timedelta(days=20) if days == 19 else (
-                    auth.utcnow().replace(microsecond=0) + timedelta(days=days)
-                )
-                before = len(journal.list_events())
-                watch.check_certificates(self.db)
-                told.append(len(journal.list_events()) - before)
-        self.assertEqual(told[0], 0)
-        self.assertEqual(told[1], 1)
-        self.assertEqual(journal.list_events()[0]["kind"], "certificate_expired")
-        end = auth.utcnow().replace(microsecond=0) + timedelta(days=10)
-        with patch.object(ssl_manager, "get_cert_expiry", return_value=end):
+
+        def look():
             before = len(journal.list_events())
             watch.check_certificates(self.db)
-            watch.check_certificates(self.db)
-        self.assertEqual(len(journal.list_events()) - before, 1)
+            told.append(len(journal.list_events()) - before)
+
+        now = auth.utcnow().replace(microsecond=0)
+        end = now + timedelta(days=40)
+        with patch.object(ssl_manager, "get_cert_expiry", side_effect=lambda _path: end), patch.object(auth, "utcnow") as clock:
+            for left in (40, 22, 20, 19, 13, 6.5, 6.4, 2, 0.5, -1, -2):
+                clock.return_value = end - timedelta(days=left)
+                look()
+            self.assertEqual(told, [0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 0])
+            events = journal.list_events()
+            self.assertEqual(events[0]["kind"], "certificate_expired")
+            self.assertEqual({event["kind"] for event in events[1:]}, {"certificate_expiring"})
+            # Another certificate in its place starts again.
+            told.clear()
+            end += timedelta(days=9)
+            look()
+            look()
+        self.assertEqual(told, [1, 0])
 
     def test_every_announced_event_has_words_in_both_languages(self):
         for kind in notify.EVENTS:
