@@ -10,7 +10,8 @@ import shlex
 from dataclasses import dataclass
 
 TERMINAL_RE = re.compile(
-    r"(?:http-request (return|deny|reject|tarpit|redirect)|tcp-request (?:connection|content|session) (reject)|redirect)\b"
+    r"(?:http-request (return|deny|reject|tarpit|redirect|silent-drop)"
+    r"|tcp-request (?:connection|content|session) (reject|silent-drop)|redirect)\b"
 )
 STATUS_DEFAULTS = {"return": "200", "deny": "403", "tarpit": "500", "redirect": "302"}
 
@@ -166,7 +167,7 @@ def final_status(line: str) -> str | None:
     if not match:
         return None
     action = match[1] or match[2] or "redirect"
-    if action == "reject":
+    if action in {"reject", "silent-drop"}:
         return "refused"
     code = re.search(r"\b(?:status|deny_status|code) (\d{3})\b", line)
     return code[1] if code else STATUS_DEFAULTS[action]

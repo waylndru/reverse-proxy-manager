@@ -94,12 +94,22 @@ journalctl -u reverse-proxy-caddy -n 50
 | Rules such as `*.example.com` | any depth | any depth | up to several levels |
 | Requests, figures, history | yes | from the access log | from the access log |
 | Built-in statistics page | yes | no | no |
+| TCP entry with names and a last line, for programs whose server speaks first (SMTP, MySQL, FTP) | after 5 seconds | after 30 seconds | not at all: give them a port of their own |
 
 Because the manager checks servers for nginx and Caddy, a stopped manager means
 that a server that fails is not taken out by a check. Both still try the next
 server when a connection fails. Services behind a sign-in or a password do not
 open there while the manager is stopped; HAProxy keeps serving people who have
 signed in.
+
+Rules by path compare the decoded path, so `/%61dmin` and `//admin` fall under a
+rule for `/admin`. nginx and Caddy resolve `/x/../admin` before they compare.
+HAProxy answers 400 to such an address when it contains the last part of one of
+the rules; browsers never send one. What applications receive is not changed.
+
+A TCP entry can lead to a website, but it only passes the connection on. On
+nginx and Caddy a service with a sign-in, a password, a request limit or a
+maintenance page is refused there, because nobody would check its visitors.
 
 ## UDP
 
