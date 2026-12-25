@@ -119,6 +119,7 @@ required_files=(
     app/restore.py app/server.py app/acme_server.py app/locks.py app/routes/__init__.py
     static/index.html static/css/app.css static/js/app.js static/js/core.js static/vendor/preact-htm.js
     static/css/portal.css static/js/map.js static/js/timebar.js static/fonts/onest-latin.woff2 static/fonts/onest-cyrillic.woff2
+    app/containers.py app/container_labels.py scripts/reverse-proxy-containers
     app/changes.py app/dns.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/reverse-proxy-manager-privileged
     scripts/reverse-proxy-managerctl
     deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
@@ -289,6 +290,22 @@ install_system_files() {
         if [[ -f "$INSTALL_DIR/deploy/units/reverse-proxy-rdp.socket" ]]; then
             install -o root -g root -m 0644 "$INSTALL_DIR/deploy/units/reverse-proxy-rdp.socket" /etc/systemd/system/
         fi
+        if [[ -f "$INSTALL_DIR/deploy/units/reverse-proxy-containers.path" ]]; then
+            # Waits for Docker, also for one that is installed later, and then reads its list of containers.
+            # Whoever has switched that off is not asked again.
+            local wanted=true
+            [[ ! -f /etc/systemd/system/reverse-proxy-containers.path ]] ||
+                systemctl is-enabled --quiet reverse-proxy-containers.path || wanted=false
+            install -o root -g root -m 0644 "$INSTALL_DIR/deploy/units/reverse-proxy-containers.path" /etc/systemd/system/
+            systemctl daemon-reload
+            [[ "$wanted" == false ]] || systemctl enable --quiet --now reverse-proxy-containers.path ||
+                echo "  warning: containers of Docker will not be found" >&2
+            ! systemctl is-active --quiet reverse-proxy-containers.service ||
+                systemctl restart reverse-proxy-containers.service
+        elif [[ -f /etc/systemd/system/reverse-proxy-containers.path ]]; then
+            systemctl disable --quiet --now reverse-proxy-containers.path reverse-proxy-containers.service 2>/dev/null || true
+            rm -f -- /etc/systemd/system/reverse-proxy-containers.{path,service}
+        fi
         if [[ -f /etc/systemd/system/reverse-proxy-udp.service ]]; then
             # Starts with HAProxy, and only when there are UDP entries.
             systemctl enable --quiet reverse-proxy-udp.service
@@ -400,6 +417,8 @@ return_to_old_name() {
     ! id "$SERVICE_USER" >/dev/null 2>&1 || own_files "$SERVICE_GROUP" "$OLD_NAME"
     # First the files in use, and only then what they no longer need.
     tar -xpzf "$BACKUP_DIR/system.tar.gz" -C / || return 1
+    systemctl disable --quiet --now reverse-proxy-containers.path reverse-proxy-containers.service >/dev/null 2>&1
+    rm -f -- /etc/systemd/system/reverse-proxy-containers.{path,service}
     systemctl daemon-reload
     reload_servers || failed=1
     if ((failed == 0)); then

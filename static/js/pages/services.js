@@ -3,6 +3,7 @@ import { t, tn, store, api, attempt, amend, refresh, find, byPriority, number, s
 import { AvailabilityBars } from '../charts.js';
 import { stateTone, kindOf } from '../map.js';
 import { Discovery } from './discovery.js';
+import { Containers, Unpublished, programOf, whereIs, isLost } from './containers.js';
 import { History } from './overview.js';
 
 const PROTECTION = {
@@ -12,7 +13,7 @@ const PROTECTION = {
 export const newBackend = () => ({
   name: '', mode: 'http', balance: 'roundrobin', health_check: true, health_check_interval: '5s', health_check_uri: '/',
   ssl_to_backend: false, ssl_verify: true, ssl_server_name: '', sticky_sessions: false, udp_timeout: 60, enabled: true, extra_config: '', extra_nginx: '', extra_caddy: '',
-  ...PROTECTION, servers: [{ name: 'main', address: '', port: 80, weight: 100, max_connections: 0, check: true, ssl: false, enabled: true }],
+  ...PROTECTION, servers: [{ name: 'main', address: '', port: 80, weight: 100, max_connections: 0, check: true, ssl: false, enabled: true, container: '' }],
 });
 const LOCAL = '10.0.0.0/8 172.16.0.0/12 192.168.0.0/16';
 
@@ -65,13 +66,14 @@ export function BackendForm({ value, change }) {
     <fieldset><legend>${t('Servers')}</legend>
       ${value.servers.map((server, index) => html`<div class="server-row" key=${index}>
         <${Field} label=${t('Name')}><${Text} value=${server.name} onInput=${name => setServer(index, { name })} required /><//>
-        <${Field} label=${t('Address')}><${Text} class="mono" value=${server.address} onInput=${address => setServer(index, { address })} placeholder="10.0.0.5" required /><//>
-        <${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${server.port} onInput=${port => setServer(index, { port })} required /><//>
+        <${Field} label=${t('Address')}><${Text} class="mono" value=${server.address} onInput=${address => setServer(index, { address })} placeholder="10.0.0.5" readonly=${Boolean(server.container)} required /><//>
+        <${Field} label=${t('Port')}><${Num} min="1" max="65535" value=${server.port} onInput=${port => setServer(index, { port })} readonly=${Boolean(server.container)} required /><//>
         <${Field} label=${t('Weight')}><${Num} min="0" max="256" value=${server.weight} onInput=${weight => setServer(index, { weight })} required /><//>
         <${Field} label=${t('Connection limit')}><${Num} min="0" value=${server.max_connections} onInput=${max_connections => setServer(index, { max_connections })} required /><//>
         <div class="server-flags"><${Switch} checked=${server.enabled} onChange=${enabled => setServer(index, { enabled })} label=${t('In use')} />
           <${Switch} checked=${server.check} onChange=${check => setServer(index, { check })} label=${t('Checked')} />
-          <button type="button" class="icon-button" aria-label=${t('Remove server {name}', { name: server.name })} onClick=${() => change({ servers: value.servers.filter((_, position) => position !== index) })}><${Icon} name="trash" /></button></div></div>`)}
+          <button type="button" class="icon-button" aria-label=${t('Remove server {name}', { name: server.name })} onClick=${() => change({ servers: value.servers.filter((_, position) => position !== index) })}><${Icon} name="trash" /></button></div>
+        ${server.container && html`<p class="field-hint server-container">${isLost(server) ? t('Container {name} does not run, and another one has its address. It comes back by itself.', { name: programOf(server.container) }) : t('The address follows the container {name}.', { name: programOf(server.container) })} <button type="button" class="link" onClick=${() => setServer(index, { container: '' })}>${t('Enter it by hand')}</button></p>`}</div>`)}
       <${Button} icon="plus" onClick=${() => change({ servers: [...value.servers, { ...newBackend().servers[0], name: freeName(value.servers), ssl: value.servers.at(-1)?.ssl || false, port: value.servers.at(-1)?.port || 80 }] })}>${t('Add a server')}<//></fieldset>
     ${value.servers.length > 1 && html`<div class="form-grid"><${Field} label=${t('How to share the load')}><${Select} value=${value.balance} onChange=${balance => change({ balance })} options=${[
         ['roundrobin', t('In turn')], ['leastconn', t('To the least busy')], ['source', t('By visitor address')], ['uri', t('By page address')], ['first', t('Fill the first one, then the next')], ['random', t('Randomly')]]} /><//>
@@ -150,7 +152,7 @@ function Servers({ backend }) {
       const state = states[server.name];
       const mode = !state ? '' : state.status.startsWith('MAINT') ? 'maint' : state.status.startsWith('DRAIN') ? 'drain' : 'ready';
       const tone = mode === 'maint' || mode === 'drain' ? 'warn' : state?.up === false ? 'bad' : '';
-      return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${server.address}:${server.port}</b><small>${server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(backend.mode === 'udp' && state.check_code === 'L4OK' ? t('The port is not closed') : CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
+      return html`<li key=${server.id} class=${tone}><div><b class="stop-title">${whereIs(server)}</b><small>${server.container ? t('container {name}', { name: programOf(server.container) }) : server.name}, ${!server.enabled ? t('Switched off') : !state ? t('Not applied yet') : mode === 'maint' ? t('Stopped by hand') : mode === 'drain' ? t('Finishing old visitors') : html`<span class=${tone === 'bad' ? 'bad-text' : ''} title=${state.check}>${(backend.mode === 'udp' && state.check_code === 'L4OK' ? t('The port is not closed') : CHECKS[state.check_code] ? t(CHECKS[state.check_code]) : state.check || t('Not checked')).toLowerCase()} ${t('for {time}', { time: duration(state.since) })}</span>`}</small></div>
         <span class="stop-state">${state && mode === 'ready' && state.up !== false ? html`${number(backend.mode === 'http' ? state.rps : state.cps)}${t('/s')}${backend.mode === 'http' && html`<small>${milliseconds(state.latency)}</small>`}` : ''}</span>
         <span class="actions">${state && (mode === 'ready' ? html`<${Action} onClick=${() => setState(server.name, 'drain')} title=${t('No new visitors, current ones finish')}>${t('Drain')}<//><${Action} onClick=${() => setState(server.name, 'maint')}>${t('Stop')}<//>`
         : html`<${Action} onClick=${() => setState(server.name, 'ready')}>${t('Return to work')}<//>`)}</span></li>`; })}</ul>
@@ -203,10 +205,10 @@ function Detail({ backend, availability }) {
       <footer class="form-foot">${touched && html`<${Button} onClick=${reset}>${t('Reset')}<//>`}<${Submit} disabled=${!touched}>${t('Save')}<//></footer><//>`}</article>`;
 }
 
-function Publish() {
+function Publish({ wanted }) {
   const entries = store.frontends.filter(item => item.mode === 'http' && item.enabled);
   const preferred = entries.find(item => item.ssl_enabled) || entries[0];
-  const [form, setForm] = useState({ target: '', hostname: '', path: '', name: '', frontend_id: preferred?.id, ...PROTECTION, ssl_verify: false, health_check: true });
+  const [form, setForm] = useState({ target: '', hostname: '', path: '', name: '', container: '', frontend_id: preferred?.id, ...PROTECTION, ssl_verify: false, health_check: true });
   const [probe, setProbe] = useState(null);
   const change = patch => setForm(value => ({ ...value, ...patch }));
   const asked = useRef({});
@@ -252,7 +254,7 @@ function Publish() {
     const target = `${found.scheme}://${found.address}:${found.port}`;
     // It is known to answer. An answer that is still on its way for another address no longer counts.
     asked.current = { target, answer: Promise.resolve(target) };
-    change({ target, name: slug, title: (found.title || '').slice(0, 80), hostname: slug && domain ? `${slug}.${domain}` : form.hostname });
+    change({ target, container: found.container || '', name: slug, title: (found.title || '').slice(0, 80), hostname: slug && domain ? `${slug}.${domain}` : form.hostname });
     setProbe({ scheme: found.scheme, status: found.status });
     document.getElementById('publish-host')?.focus();
   };
@@ -260,14 +262,15 @@ function Publish() {
     <${Form} class="stack plate" onSubmit=${publish}>
       <${Field} label=${t('Where the application runs')} hint=${probe && probe !== 'busy' && !probe.error ? html`<span class="ok-text">${probe.ms == null ? t('Answers over {scheme} with code {status}', { scheme: probe.scheme.toUpperCase(), status: probe.status }) : t('Answers over {scheme} with code {status} in {time}', { scheme: probe.scheme.toUpperCase(), status: probe.status, time: milliseconds(probe.ms) })}</span>` : probe === 'busy' ? t('Checking…') : ''}
         error=${probe?.error && t('No answer: {error}. You can still publish it.', { error: probe.error })}>
-        <${Text} class="mono" value=${form.target} onInput=${target => { asked.current = {}; change({ target }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
+        <${Text} class="mono" value=${form.target} onInput=${target => { asked.current = {}; change({ target, container: '' }); setProbe(null); }} onBlur=${check} placeholder="10.0.0.5:8080" required /><//>
+      ${form.container && html`<p class="follows">${t('Container {name}. When its address changes, the manager follows by itself.', { name: programOf(form.container) })}</p>`}
       <div class="form-grid"><${Field} label=${t('Public address')} hint=${recordText}><${Text} id="publish-host" class="mono" value=${form.hostname} onInput=${hostname => change({ hostname })} placeholder="app.example.com" required /><//>
         <${Field} label=${t('Path')} hint=${t('Only if the site shares the address with others')}><${Text} class="mono" value=${form.path} onInput=${path => change({ path })} placeholder="/" /><//>
         <${Field} label=${t('Entry point')}><${Select} value=${form.frontend_id} onChange=${frontend_id => change({ frontend_id })} options=${entries.map(item => [item.id, `${item.name} :${item.bind_port}`])} /><//>
         <${Field} label=${t('Service name')} hint=${t('Taken from the address when empty')}><${Text} value=${form.name} onInput=${name => change({ name })} placeholder=${form.hostname.split('.')[0]} /><//></div>
       <details><summary>${t('Access')}</summary><${ProtectionFields} value=${form} change=${change} /></details>
       <footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Publish')}<//></footer><//>
-    <${Discovery} onPick=${pick} /></div>`;
+    <div class="stack"><${Containers} onPick=${pick} wanted=${wanted} domain=${domain} /><${Discovery} onPick=${pick} /></div></div>`;
 }
 /** The domain most of the published services share. */
 function commonDomain() {
@@ -334,12 +337,12 @@ function CreateManually() {
     <${BackendForm} value=${form} change=${patch => setForm(value => ({ ...value, ...patch }))} /><footer class="form-foot"><a class="button" href="#/services">${t('Cancel')}</a><${Submit}>${t('Create')}<//></footer><//>`;
 }
 
-export function Services({ target }) {
+export function Services({ target, query }) {
   const { data: availability } = useLoad(() => api('/metrics/availability?days=30'), []);
   const portal = useLoad(() => api('/portal'), []);
   store.portal = portal.data;
   const back = html`<a class="back" href="#/services">${t('All services')}</a>`;
-  if (target === 'new') return html`${back}<${Publish} />`;
+  if (target === 'new') return html`${back}<${Publish} wanted=${query?.get('container')} />`;
   if (target === 'port') return html`${back}<${OpenPort} />`;
   if (target === 'rdp') return html`${back}<${RemoteDesktop} />`;
   if (target === 'manual') return html`${back}<${CreateManually} />`;
@@ -355,9 +358,10 @@ function Fleet({ availability }) {
     .sort((a, b) => (rank[serviceState(a)] ?? 3) - (rank[serviceState(b)] ?? 3) || titleOf(a).localeCompare(titleOf(b)));
   return html`<header class="page-head"><h1>${t('Services')}</h1><div class="actions">${store.backends.length > 6 && html`<${Text} type="search" aria-label=${t('Find a service')} placeholder=${t('Find a service')} value=${filter} onInput=${setFilter} />`}
       <a class="button" href="#/services/port">${t('Open a port')}</a><a class="button" href="#/services/manual">${t('Create without an address')}</a><a class="button primary" href="#/services/new"><${Icon} name="plus" />${t('Publish a service')}</a></div></header>
+    <${Unpublished} />
     ${!store.backends.length ? html`<${Empty} title=${t('No services yet')}><p>${t('Publish the first one: you need its address on your network and a host name.')}</p><//>` : html`<ul class="fleet">
     ${list.map(backend => { const stats = store.live?.proxies[backend.name]?.backend; const state = serviceState(backend); const list = addressesOf(backend).map(item => (item.rule ? ruleLabel(item.rule) : t('everything else'))); return html`<li key=${backend.id} style=${lineStyle(backend)} class=${state}><a href="#/services/${backend.id}">
-      <span class="fleet-name"><b>${titleOf(backend)}</b></span><span class="fleet-where">${list[0] || t('no address')}${list.length > 1 ? ` +${list.length - 1}` : ''}<small>${backend.servers.map(server => `${server.address}:${server.port}`).slice(0, 2).join(', ')}</small></span>
+      <span class="fleet-name"><b>${titleOf(backend)}</b></span><span class="fleet-where">${list[0] || t('no address')}${list.length > 1 ? ` +${list.length - 1}` : ''}<small>${backend.servers.map(whereIs).slice(0, 2).join(', ')}</small></span>
       <span class="fleet-state ${stateTone(state)}">${stateName(state)}</span><span class="num">${stats ? `${number(backend.mode === 'http' ? stats.rps : stats.cps)}${t('/s')}` : '–'}</span><span class="num">${stats && backend.mode === 'http' ? milliseconds(stats.latency) : '–'}</span>
       ${availability?.[backend.name] ? html`<${AvailabilityBars} days=${availability[backend.name]} />` : html`<span class="muted">${t('no data')}</span>`}</a></li>`; })}</ul>`}`;
 }

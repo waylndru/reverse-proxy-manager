@@ -51,6 +51,9 @@ const EVENTS = {
   certificate_expiring: 'Certificate {subject} expires soon', certificate_expired: 'Certificate {subject} has expired',
   server_updated: '{subject} updated: {before} → {after}', server_changed: '{subject} serves the sites instead of {before}', server_installed: '{subject} {after} installed',
   dns_created: 'DNS record created: {subject} → {content}', dns_deleted: 'DNS record deleted: {subject}', dns_failed: 'DNS record of {subject} not updated: {message}',
+  container_moved: '{subject} follows its container {container} to {address}', container_published: '{subject} published for the container {container}: {address}',
+  container_lost: '{subject} answers with an error: container {container} does not run, and another one has its address',
+  container_changed: '{subject} changed after its container {container}', container_refused: 'Container {subject} cannot get its address: {message}',
   key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
 };
 const DONE = {

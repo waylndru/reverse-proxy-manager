@@ -1,0 +1,9 @@
+[Unit]
+Description=Reverse Proxy Manager, waits for Docker
+
+[Path]
+# Written by Docker while it runs. Its socket is there even when it was stopped.
+PathExists=/run/docker.pid
+
+[Install]
+WantedBy=paths.target

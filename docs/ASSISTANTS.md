@@ -35,7 +35,7 @@ well.
 
 | Level | Can |
 | --- | --- |
-| Look | See services, addresses, requests, events, certificates, blocked clients and waiting changes, and follow an address through the web server |
+| Look | See services, addresses, [containers](CONTAINERS.md) of Docker on this server, requests, events, certificates, blocked clients and waiting changes, and follow an address through the web server |
 | Prepare changes | Also publish, change and delete services, addresses and ports, choose which service of an entry point gets unknown names, test an application in your network, and discard what is prepared. Nothing reaches visitors: the changes wait on the **Changes** page. The title of a service cannot be changed, because the sign-in and status pages show it at once |
 | Apply changes | Also apply what was reviewed, undo it, create DNS records and delete those the manager created, block and unblock clients, and pause a server |
 

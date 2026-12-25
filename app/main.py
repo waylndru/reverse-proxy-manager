@@ -38,9 +38,10 @@ from .routes import (
     settings,
     tools,
 )
+from .containers import watch as container_watch
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.7.0")
+app = FastAPI(title="Reverse Proxy Manager", version="4.8.0")
 mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -187,6 +188,7 @@ def startup():
         portal.start()
         offsite.start()
         bot.start()
+        container_watch.start()
 
 
 @app.get("/")

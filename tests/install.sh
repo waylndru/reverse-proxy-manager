@@ -134,7 +134,7 @@ grep -qx 'RPM_HSTS=false' /etc/default/reverse-proxy-manager
 [[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value haproxy)" == "$haproxy_started" ]]
 [[ ! -e $APP/venv.old && ! -e $APP/venv.new ]]
 $APP/venv/bin/pip --version > /dev/null
-systemctl is-active --quiet reverse-proxy-rdp.socket
+systemctl is-active --quiet reverse-proxy-rdp.socket reverse-proxy-containers.path
 [[ "$(cat /etc/letsencrypt/reverse-proxy-manager/cloudflare/one.ini)" == secret && -d /var/backups/reverse-proxy-manager/by-hand ]]
 # Not a file, account or setting is left with the old name.
 leftovers="$(find / -xdev \( -path /proc -o -path /sys -o -path "$SOURCE" -o -path "$WORK" -o -path /var/log -o -path /tmp \) -prune \
@@ -160,6 +160,7 @@ cp -r "$SOURCE" "$WORK/newer"
 sed -i 's/^\(app = FastAPI(.*version=\)"[^"]*"/\1"99.0.0"/' "$WORK/newer/app/main.py"
 bash "$WORK/newer/install.sh" --non-interactive --yes > /dev/null
 [[ "$(version $APP)" == 99.0.0 ]]
+systemctl is-enabled --quiet reverse-proxy-containers.path
 BACKUP="$(ls -td /var/backups/reverse-proxy-manager/pre-update-* | head -n 1)"
 mkdir "$WORK/previous"
 tar -xzf "$BACKUP/project.tar.gz" -C "$WORK/previous" --exclude=./data

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from .. import journal, models, runtime, schemas, sitecheck, trace
+from .. import containers, journal, models, runtime, schemas, sitecheck, trace
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
 from ..metrics import collector
@@ -78,6 +78,8 @@ def probe_target(body: schemas.ProbeRequest):
 @router.post("/api/services/publish")
 def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db)):
     scheme, host, port = parse_target(body.target)
+    if body.container and containers.resolve(body.container) != (host.strip("[]"), port):
+        raise HTTPException(409, f"The container {body.container} is no longer at this address; choose it again")
     with FRONTEND_WRITE_LOCK:
         frontend = db.get(models.Frontend, body.frontend_id)
         if not frontend or frontend.mode != "http":
@@ -113,7 +115,7 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
             data = schemas.BackendCreate(
                 name=base, mode="http", health_check=body.health_check,
                 ssl_to_backend=scheme == "https", ssl_verify=body.ssl_verify,
-                servers=[{"name": "main", "address": host, "port": port}],
+                servers=[{"name": "main", "address": host, "port": port, "container": body.container}],
                 **fields,
             )
         except ValidationError as exc:
@@ -122,7 +124,7 @@ def publish_service(body: schemas.ServicePublish, db: Session = Depends(get_db))
             **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
             **protection_values(data, None),
         )
-        backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+        backend.servers = [models.Server(**server.model_dump(exclude_none=True)) for server in data.servers]
         db.add(backend)
         db.flush()
         new_rule.backend_id = backend.id
@@ -161,7 +163,7 @@ def publish_port(body: schemas.PortPublish, db: Session = Depends(get_db)):
                 **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
                 **protection_values(data, None),
             )
-            backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+            backend.servers = [models.Server(**server.model_dump(exclude_none=True)) for server in data.servers]
             db.add(backend)
             db.flush()
             db.add(models.Frontend(
@@ -204,7 +206,7 @@ def publish_computer(body: schemas.ComputerPublish, db: Session = Depends(get_db
             **data.model_dump(exclude={"servers", *schemas.ProtectionFields.model_fields}),
             **protection_values(data, None),
         )
-        backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+        backend.servers = [models.Server(**server.model_dump(exclude_none=True)) for server in data.servers]
         db.add(backend)
         db.flush()
         last = max((rule.priority for rule in entry.routing_rules), default=-10)

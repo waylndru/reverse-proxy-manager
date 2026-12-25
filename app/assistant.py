@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from pydantic import Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
-from . import auth, changes, dns, engines, guard, insights, journal, mcp, metrics, models, portal, protection, restore, runtime, schemas, sitecheck, trace
+from . import auth, changes, containers, discovery, dns, engines, guard, insights, journal, mcp, metrics, models, portal, protection, restore, runtime, schemas, sitecheck, trace
 from .accesslog import access_log
 from .database import SessionLocal
 from .engines import applied
@@ -241,7 +241,7 @@ def _keep_out(db: Session, address: str, port: int) -> None:
             f"Port {port} belongs to the manager itself. If you mean another computer, give its IP address instead of a name."
         ) from None
     if dns.is_own(literal):
-        raise Problem("This port belongs to the manager itself and cannot be used by an assistant.")
+        raise Problem("This port belongs to the manager itself and cannot be published this way.")
 
 
 def _state(backend: models.Backend) -> dict:
@@ -547,9 +547,30 @@ def probe_application(db, values, _caller):
     return service_routes.probe_target(schemas.ProbeRequest(target=values.target))
 
 
+@tool("read", "Containers")
+def list_containers(db, _values, _caller):
+    """Containers of Docker on this server: what they are, what they answer with, and whether they are
+    published already. Give `container` from here to publish_site, and the manager follows the container
+    when its address changes. Call it again after a few seconds while `looking` is true."""
+    found = containers.look(db)
+    if not found["available"]:
+        return {"available": False, "note": "There is no Docker on this server, or it does not run."}
+    return {
+        "looking": found["looking"], "published_by_labels": found["automatic"],
+        "containers": [{
+            "name": item["name"], "image": item["image"], "running": item["running"],
+            "programs": [{
+                "container": f"{item['name']}:{port['port']}", "web": port["web"],
+                "published_as": port["service"]["name"] if port["service"] else None,
+            } for port in item["ports"]],
+        } for item in found["containers"]],
+    }
+
+
 class NewSite(schemas.StrictModel):
     hostname: str = Field(max_length=253, description="Public name, for example app.example.com. A missing DNS record is created when the changes are applied, if the manager may do that.")
-    target: str = Field(min_length=3, max_length=300, description="Where the application runs, for example http://10.0.0.5:8080")
+    target: str = Field(default="", max_length=300, description="Where the application runs, for example http://10.0.0.5:8080. Not needed with `container`")
+    container: str = Field(default="", max_length=150, description="Instead of `target` a container of Docker on this server, as list_containers names it: photos:2283")
     path: str = Field(default="/", max_length=255, description="Only this path below the name")
     name: str = Field(default="", max_length=100, description="Name of the service; taken from the host name when empty")
     entry: str = Field(default="", max_length=100, description="Entry point; the one with HTTPS on port 443 when empty")
@@ -560,10 +581,20 @@ class NewSite(schemas.StrictModel):
 @tool("draft", "Publish a web site", NewSite)
 def publish_site(db, values, _caller):
     """Prepare a new service: a web application in the internal network behind a public host name."""
-    _keep_out(db, *service_routes.parse_target(values.target)[1:])
+    target = values.target
+    if values.container:
+        place = containers.resolve(values.container)
+        if place is None:
+            raise Problem(f"There is no running container '{values.container}'. list_containers shows them.")
+        answer = discovery.identify(*place)
+        host = f"[{place[0]}]" if ":" in place[0] else place[0]
+        target = f"{answer['scheme'] if answer else 'http'}://{host}:{place[1]}"
+    if not target:
+        raise Problem("Say where the application runs: `target` or `container`.")
+    _keep_out(db, *service_routes.parse_target(target)[1:])
     entry = _find_entry(db, values.entry)
     made = service_routes.publish_service(schemas.ServicePublish(
-        hostname=values.hostname, target=values.target, path=values.path, name=values.name,
+        hostname=values.hostname, target=target, path=values.path, name=values.name, container=values.container,
         frontend_id=entry.id, allow_networks=values.allow_networks, health_check=values.health_check,
     ), db)
     notes = [] if made["certificate_covered"] else [
@@ -683,7 +714,7 @@ def change_service(db, values, caller):
             if not scheme and urlsplit(f"//{values.target.strip()}").port is None:
                 port = now["servers"][0]["port"]
             _keep_out(db, host, port)
-            now["servers"][0] |= {"address": host, "port": port}
+            now["servers"][0] |= {"address": host, "port": port, "container": ""}
             if scheme and backend.mode == "http":
                 now["ssl_to_backend"] = scheme == "https"
                 now["servers"][0]["ssl"] = False

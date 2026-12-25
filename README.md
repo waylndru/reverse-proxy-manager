@@ -71,6 +71,9 @@ a phone.
   them. See [what differs](docs/SERVERS.md).
 - **Publish a service**: enter where it runs and its public address, or let the
   manager **find applications in your network** and pick one.
+- **Containers.** Applications in Docker are offered by themselves, are followed
+  when their address changes, and can [publish themselves](docs/CONTAINERS.md)
+  with a label in the Compose file.
 - **Servers**: load balancing, health checks, sticky visitors, draining and
   stopping a server at once.
 - **Entry points**: HTTP, TCP and UDP, HTTP/3, ordered rules by host, path, host
@@ -199,7 +202,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.7.0 bash
+  | sudo RPM_REF=v4.8.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -239,6 +242,7 @@ statistics socket.
 ## Documentation
 
 - [HAProxy, nginx and Caddy: changing, updating, differences](docs/SERVERS.md)
+- [Containers of Docker: following and publishing them](docs/CONTAINERS.md)
 - [Protection, sign-in page and status page](docs/ACCESS.md)
 - [AI assistants: connecting Claude, permissions, safety](docs/ASSISTANTS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
