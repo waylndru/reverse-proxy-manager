@@ -14,6 +14,7 @@ export default {
   "Waiting for confirmation": "Ждёт подтверждения",
   "Everything is applied": "Всё применено",
   "{n} change to apply|{n} changes to apply": "Применить {n} изменение|Применить {n} изменения|Применить {n} изменений",
+  "See what changes": "Посмотреть, что изменится", "DNS was not updated: {names}": "DNS не обновился: {names}",
   "Changes to apply": "Есть что применить",
   "Page": "Страница",
   "Action": "Действие",

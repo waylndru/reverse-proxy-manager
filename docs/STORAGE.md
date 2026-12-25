@@ -3,7 +3,7 @@
 Reverse Proxy Manager separates desired state, the currently applied
 configuration of the web server, configuration backups, certificate material and
 installer backups. Saving an object in the UI changes desired state only. The
-web server is changed only by **Apply** on the **Changes** page.
+web server is changed only by **Apply**, in the menu or on the **Changes** page.
 
 ## Paths and ownership
 

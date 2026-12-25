@@ -1,5 +1,5 @@
 import { html, useState, useEffect, Lamp, Action, Button, Switch, Select, Field, Note, useLoad, confirmAction } from '../ui.js';
-import { t, engineName, store, api, attempt, refresh, refreshReview, dateTime, bytes, toast, lineStyle } from '../core.js';
+import { t, engineName, store, update, api, attempt, refresh, refreshReview, dateTime, bytes, lineStyle, applyChanges, confirmSeconds, rememberConfirm } from '../core.js';
 import { EventList } from './overview.js';
 import { NoteList, conflictText } from './engines.js';
 
@@ -54,23 +54,13 @@ function Sites({ result }) {
 }
 
 export function Changes() {
-  const { changes } = store;
-  const [confirmSeconds, setConfirmSeconds] = useState(localStorage.getItem('rpm.confirm') || '120');
+  const { changes, applied: result, applying: busy } = store;
+  const [seconds, setSeconds] = useState(confirmSeconds());
   const [checkSites, setCheckSites] = useState(true);
   const [raw, setRaw] = useState(false);
   const [takeOver, setTakeOver] = useState(false);
-  const [result, setResult] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const backups = useLoad(() => api('/backups'), []);
-  useEffect(() => { refreshReview().catch(() => {}); }, []);
-  const apply = async () => {
-    setBusy(true); setResult(null);
-    localStorage.setItem('rpm.confirm', confirmSeconds);
-    const answer = await attempt(() => api('/changes/apply', 'POST', { confirm_seconds: Number(confirmSeconds), check_sites: checkSites, take_over: takeOver }));
-    setBusy(false);
-    if (answer) { setResult(answer); if (!answer.rolled_back) toast(t('{engine} is running the new configuration')); }
-    await refresh(); backups.reload();
-  };
+  const backups = useLoad(() => api('/backups'), [result]);
+  useEffect(() => { refreshReview().catch(() => {}); return () => update({ applied: null }); }, []);
   const discard = async () => { if (await confirmAction({ title: t('Discard all changes?'), text: t('The saved configuration returns to what {engine} is running now. Issued certificates stay.'), action: t('Discard changes') }) && await attempt(() => api('/changes/discard', 'POST'), t('Changes discarded'))) await refresh(); };
   const restore = async backup => {
     if (!await confirmAction({ title: t('Return to {date}?', { date: dateTime(backup.created) }), text: backup.has_state ? t('Services, entry points and settings return to that moment and are applied at once.') : t('This copy holds only the configuration file. Your saved configuration stays as it is, and the next apply will overwrite the file again.'), action: t('Restore'), kind: 'primary' })) return;
@@ -90,8 +80,8 @@ export function Changes() {
         ${changes.conflicts?.map(conflict => html`<${Note} kind=${conflict.can_stop ? 'warn' : 'bad'}>${conflictText(conflict)}<//>`)}
         ${changes.conflicts?.some(conflict => conflict.can_stop) && html`<${Switch} checked=${takeOver} onChange=${setTakeOver} label=${t('Stop {names} and take the ports', { names: [...new Set(changes.conflicts.filter(conflict => conflict.can_stop).map(conflict => conflict.unit))].join(', ') })} hint=${t('It will not start with the machine any more. Its files stay.')} />`}
         <${Switch} checked=${checkSites} onChange=${setCheckSites} label=${t('Check every site before and after')} hint=${t('If one stops answering, the previous configuration returns by itself')} />
-        <${Field} label=${t('Return the previous configuration unless I confirm')} hint=${t('Saves you if the change cuts off your own access')}><${Select} value=${confirmSeconds} onChange=${setConfirmSeconds} options=${[['0', t('no confirmation')], ['60', t('within 1 minute')], ['120', t('within 2 minutes')], ['300', t('within 5 minutes')]]} /><//>
-        <${Button} kind="primary big" busy=${busy} disabled=${Boolean(changes.pending || changes.error)} onClick=${apply}>${busy ? t('Applying and checking…') : t('Apply')}<//>
+        <${Field} label=${t('Return the previous configuration unless I confirm')} hint=${t('Saves you if the change cuts off your own access')}><${Select} value=${seconds} onChange=${value => { setSeconds(value); rememberConfirm(value); }} options=${[['0', t('no confirmation')], ['60', t('within 1 minute')], ['120', t('within 2 minutes')], ['300', t('within 5 minutes')]]} /><//>
+        <${Button} kind="primary big" busy=${busy} disabled=${Boolean(changes.pending || changes.error)} onClick=${() => applyChanges({ check_sites: checkSites, take_over: takeOver })}>${busy ? t('Applying and checking…') : t('Apply')}<//>
         ${changes.known && html`<${Action} kind="danger" disabled=${busy} onClick=${discard}>${t('Discard changes')}<//>`}</section></div>`}
     <div class="columns even"><section class="plate"><h2>${t('Earlier configurations')}</h2>${backups.data?.length ? html`<ul class="address-list backups">${backups.data.slice(0, 12).map(backup => html`<li key=${backup.filename}><span>${dateTime(backup.created)}</span><span class="muted">${backup.engine && backup.engine !== (store.live?.engine || 'haproxy') ? engineName(backup.engine) : ''} ${backup.has_state ? '' : t('file only')} ${bytes(backup.size)}</span><${Action} disabled=${Boolean(changes.pending)} onClick=${() => restore(backup)}>${t('Restore')}<//></li>`)}</ul>` : html`<p class="muted">${t('A copy is saved every time you apply.')}</p>`}</section>
       <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${store.events} limit=${14} /></section></div>`;
