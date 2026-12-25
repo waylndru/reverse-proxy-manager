@@ -1,7 +1,7 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
 import { useState, useEffect, useRef, Icon, Lamp, Action, Toasts, ConfirmHost, Text, Field, Form, Submit } from './ui.js';
-import { t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
+import { SOURCE, t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
@@ -58,7 +58,7 @@ function Login() {
     <${Field} label=${t('User name')}><${Text} value=${form.username} onInput=${username => setForm({ ...form, username })} autocomplete="username" autofocus required /><//>
     <${Field} label=${t('Password')} error=${error}><${Text} type="password" value=${form.password} onInput=${password => setForm({ ...form, password })} autocomplete="current-password" required /><//>
     <${Submit}>${t('Sign in')}<//>`}
-  <//></main>`;
+    <a class="source" href=${SOURCE} target="_blank" rel="noreferrer">${t('Source code')}</a><//></main>`;
 }
 
 function PendingBanner() {

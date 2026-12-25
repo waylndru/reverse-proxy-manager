@@ -27,6 +27,8 @@ from .database import SessionLocal
 from .engines import applied
 from .watch import site_watch
 
+# The license lets everyone who uses the program over a network have its source.
+SOURCE = "https://github.com/waylndru/reverse-proxy-manager"
 LIFETIME = timedelta(days=30)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 FILES = {
@@ -47,6 +49,7 @@ TEXT = {
         "ok": "works", "bad": "does not work", "paused": "closed for maintenance", "unknown": "not checked yet",
         "days": "{n} days ago", "today": "today", "no_data": "no data",
         "empty": "No services are shown here yet.", "updated": "Updated at {time}",
+        "source": "Source code",
     },
     "ru": {
         "sign_in": "Войти", "sign_out": "Выйти", "user": "Имя пользователя", "password": "Пароль",
@@ -59,6 +62,7 @@ TEXT = {
         "ok": "работает", "bad": "не работает", "paused": "закрыт на обслуживание", "unknown": "ещё не проверялся",
         "days": "{n} дней назад", "today": "сегодня", "no_data": "нет данных",
         "empty": "Здесь пока нет ни одного сервиса.", "updated": "Обновлено в {time}",
+        "source": "Исходный код",
     },
 }
 
@@ -75,7 +79,7 @@ def _page(language: str, title: str, body: str, status: int = 200, head: str = "
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">'
         f'<title>{html.escape(title)}</title><link rel="stylesheet" href="/_portal/portal.css">{head}'
-        f"</head><body>{body}</body></html>"
+        f'</head><body>{body}<a class="source" href="{SOURCE}" rel="noreferrer">{TEXT[language]["source"]}</a></body></html>'
     )
     return HTMLResponse(page, status, headers={
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",

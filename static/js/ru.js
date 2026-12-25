@@ -982,6 +982,7 @@ export default {
   "Try again": "Попробовать ещё раз",
   "Enter a host name": "Введите имя хоста",
   "DNS records": "записи DNS",
+  "Source code": "Исходный код",
   "create a DNS record": "создать запись DNS",
   "delete a DNS record": "удалить запись DNS",
   "This cannot be decided: it depends on extra directives": "Не определить: зависит от дополнительных директив",

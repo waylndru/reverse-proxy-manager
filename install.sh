@@ -122,7 +122,7 @@ required_files=(
     app/changes.py app/dns.py app/conditions.py app/metrics.py app/journal.py requirements.lock scripts/reverse-proxy-manager-privileged
     scripts/reverse-proxy-managerctl
     deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
-    README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
+    LICENSE README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
     docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md
 )
 for file in "${required_files[@]}"; do

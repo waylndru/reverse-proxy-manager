@@ -207,6 +207,14 @@ class PortalTests(DatabaseFixture):
         codes = [self.client.get("/", params={"to": "https://photos.example.com/"}).status_code for _ in range(3)]
         self.assertEqual(codes, [303, 303, 200])
 
+    def test_every_page_links_to_the_source(self):
+        # Section 13 of the license asks for it.
+        link = f'href="{portal.SOURCE}"'
+        self.assertIn(link, self.client.get("/").text)
+        self.assertIn(link, self.client.get("https://status.example.com/").text)
+        script = (portal.STATIC / "js" / "core.js").read_text()
+        self.assertIn(f"export const SOURCE = '{portal.SOURCE}';", script)
+
     def test_status_page_and_foreign_hosts(self):
         portal._status_cache["until"] = 0
         with patch.object(portal.journal, "availability", return_value={}):

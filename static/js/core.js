@@ -3,6 +3,8 @@ import { useState, useEffect } from '/static/vendor/preact-htm.js';
 import ru from './ru.js';
 
 export const language = document.documentElement.lang;
+/** The license lets everyone who uses the program over a network have its source. */
+export const SOURCE = 'https://github.com/waylndru/reverse-proxy-manager';
 
 /** Translate an English source string and fill in {placeholders}. */
 const ENGINES = { haproxy: 'HAProxy', nginx: 'nginx', caddy: 'Caddy' };
