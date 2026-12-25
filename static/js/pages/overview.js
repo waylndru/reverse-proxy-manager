@@ -2,6 +2,7 @@ import { html, useState, Lamp, Segmented, useLoad, useEffect } from '../ui.js';
 import { t, tn, store, api, number, speed, milliseconds, clock, dateTime, serviceState, titleOf, neverApplied } from '../core.js';
 import { NetworkMap } from '../map.js';
 import { LineChart } from '../charts.js';
+import { Arrived, MovingIn } from './moving.js';
 import { TimeBar, brokenAt, momentName, pastBackends, snapshotAt, useTimeline } from '../timebar.js';
 import { describeInsight, describeEvent, insightLink, toneOf } from '../insights.js';
 
@@ -73,7 +74,7 @@ export function Overview() {
   const urgent = insights.filter(item => item.severity !== 'info');
   // The first problem is already the headline: show only its explanation there.
   const main = urgent.find(item => describeInsight(item).title === status.text);
-  const advice = insights.filter(item => item.severity === 'info');
+  const advice = insights.filter(item => item.severity === 'info' && item.code !== 'moved_in');
   const timeline = useTimeline();
   const [moment, setMoment] = useState(null);
   const index = moment == null || !timeline ? -1 : timeline.t.findIndex(ts => ts >= moment);
@@ -81,11 +82,11 @@ export function Overview() {
   const head = past ? html`<${PastHead} live=${past.live} moment=${timeline.t[index]} />` : html`<header class="map-head"><div><h1 class=${status.state}>${status.text}</h1>${main && html`<p><a href=${insightLink(main)}>${describeInsight(main).text}</a></p>`}</div>
       <dl class="readings"><div><dt>${t('requests')}</dt><dd>${number(total.rps)}${t('/s')}</dd></div><div><dt>${t('to visitors')}</dt><dd>${speed(total.out)}</dd></div>
         <div><dt>${t('connections')}</dt><dd>${number(total.sessions)}</dd></div>${live?.turned_away > 0 && html`<div><dt>${t('turned away')}</dt><dd><a href="#/guard">${number(live.turned_away)}</a></dd></div>`}</dl></header>`;
-  return html`${head}
+  return html`${head}<${Arrived} />
     ${!past && html`<${Alerts} insights=${urgent.filter(item => item !== main)} />`}
-    <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} past=${past} />${timeline?.proxies['*'] && html`<${TimeBar} timeline=${timeline} moment=${past ? moment : null} onChange=${setMoment} />`}` : html`
+    <section class="map-sheet">${frontends.length || backends.length ? html`<${NetworkMap} past=${past} />${timeline?.proxies['*'] && html`<${TimeBar} timeline=${timeline} moment=${past ? moment : null} onChange=${setMoment} />`}` : html`<${MovingIn} quiet>
       <div class="empty"><h3>${t('The map is empty')}</h3><p>${t('Import an existing HAProxy configuration, or create the first entry point.')}</p>
-      <a class="button primary" href="#/settings/import">${t('Import a configuration')}</a> <a class="button" href="#/entries/new">${t('Create an entry point')}</a></div>`}</section>
+      <a class="button primary" href="#/settings/import">${t('Import a configuration')}</a> <a class="button" href="#/entries/new">${t('Create an entry point')}</a></div><//>`}</section>
     <div class="columns"><${History} />
       <section class="plate"><h2>${t('Journal')}</h2><${EventList} events=${events} limit=${7} />
         ${advice.length > 0 && html`<h2>${t('Worth a look')}</h2><ul class="advice">${advice.slice(0, 5).map(item => { const { title, text } = describeInsight(item); return html`<li><a href=${insightLink(item)}>${title}</a><small>${text}</small></li>`; })}</ul>`}</section></div>`;

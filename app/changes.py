@@ -26,6 +26,7 @@ IGNORED_FIELDS = {
 NEW_FIELDS = {"udp_timeout": 60}
 SECRET_FIELDS = {"stats_pass", "auth_users"}
 SETTLE_SECONDS = 1.5
+ARRIVED = "moving_done"  # sites of another web server wait for being applied, see moving
 
 
 def _read_live() -> str:
@@ -200,6 +201,7 @@ def discard(db: Session) -> None:
     tables = _running_tables(db, applied)
     try:
         restore.apply_state(db, {"tables": tables})
+        db.query(models.AppSetting).filter_by(key=ARRIVED).delete()
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -269,6 +271,15 @@ def _wait_for_confirmation(backup: str, seconds: float) -> None:
     }), 0o600)
 
 
+def _back_to_strangers(backup: str) -> tuple[bool, str]:
+    """If only servers of others worked before, they return and there is nothing to install."""
+    try:
+        returned = json.loads(run_helper("engine-give-back", json_input={"backup": backup, "idle": True}, timeout=150))
+    except PrivilegedOperationError as exc:
+        return False, str(exc)
+    return (True, f"{', '.join(returned['returned'])} is serving again") if returned["returned"] else (False, "")
+
+
 def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bool, str]:
     """Reinstall the previous live file. Saved edits stay, so they can be fixed."""
     backup = storage.BACKUP_DIR / Path(backup_name).name
@@ -283,10 +294,16 @@ def _roll_back(backup_name: str, reason: str, announce: bool = True) -> tuple[bo
         state = restore.load_state(restore.state_path_for(backup))
     except restore.RestoreError:
         state = None
-    try:
-        ok, message = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
-    except ValueError as exc:
-        ok, message = False, str(exc)
+    ok, message = _back_to_strangers(backup.name)
+    if ok:
+        if state is not None:
+            restore.record_applied_state(config, state)
+    else:
+        try:
+            ok, answer = restore.apply_generated(config, state, True, engine=engines.of_backup(backup.name))
+        except ValueError as exc:
+            ok, answer = False, str(exc)
+        message = answer if ok or not message else f"{message} {answer}"
     in_place = engines.live() == engines.of_backup(backup.name) and engines.read_live() == config
     if not ok and in_place and " is used by " in message:
         # Nothing was left to undo; the ports may belong to a server that was there before the change.
@@ -455,6 +472,9 @@ def apply(
             except Exception:  # installed, but nobody would look after it any more
                 put_back()
                 raise
+        if not rolled_back:
+            db.query(models.AppSetting).filter_by(key=ARRIVED).delete()
+            db.commit()
         if finalize and not rolled_back:
             message += finalize(db, config)
         on_trial, tables = bool(confirm_seconds and backup), applied.tables()

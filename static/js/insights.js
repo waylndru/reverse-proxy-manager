@@ -2,6 +2,7 @@
 import { t, tn, engineName, milliseconds, bytes, store, titleOf } from './core.js';
 
 const FINDINGS = {
+  moved_in: ['{engine} was already here', 'Its sites are set up in the manager and wait to be applied.'],
   not_applied: ['Nothing is applied yet', '{engine} does not know this manager until you apply the first configuration.'],
   proxy_unreachable: ['{engine} is not answering', 'Check the {engine} service in Settings.'],
   live_data_limited: ['Request log is not connected yet', 'Apply the configuration once to see live requests.'],
@@ -40,7 +41,7 @@ export function insightLink({ page, target, code }) {
 }
 
 const EVENTS = {
-  server_down: '{subject} stopped answering', server_up: '{subject} answers again',
+  server_down: '{subject} stopped answering', server_up: '{subject} answers again', certificate_renewed: 'The certificate for {subject} was renewed',
   proxy_down: '{engine} stopped answering', proxy_up: '{engine} answers again',
   applied: 'Configuration applied', apply_failed: 'Configuration was not accepted',
   confirmed: 'New configuration kept', rolled_back: 'Previous configuration restored',

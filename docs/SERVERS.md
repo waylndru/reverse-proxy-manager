@@ -4,6 +4,9 @@ Services, entry points, certificates and protection belong to the manager. The
 web server behind them is a setting: the same saved state is written as
 `haproxy.cfg`, as an nginx configuration or as Caddy JSON.
 
+A server that was here before the manager can hand over its sites:
+[Moving in](MOVING.md).
+
 ## Changing the server
 
 1. **Settings, Web server**: install the server you want. This does not touch

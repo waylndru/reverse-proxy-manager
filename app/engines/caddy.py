@@ -330,6 +330,10 @@ class Writer:
         if service.native:
             routes += adapt(service.native)
         if in_use(service):
+            for before, after in service.extras.paths[:1]:
+                routes.append(_route([{"handler": "rewrite", "path_regexp": [
+                    {"find": f"^{re.escape(before)}", "replace": after},
+                ]}]))
             keep = {self._kept(name): f"{{http.request.header.{name}}}" for name in self._own_forwarded(service, site)}
             routes.append(_route([{**self._marker(service), **keep}, self._proxy(service, site)]))
         return routes

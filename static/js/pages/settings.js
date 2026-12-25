@@ -3,9 +3,10 @@ import { SOURCE, t, store, update, api, attempt, refresh, language, dateTime, du
 import { setTheme, signOut } from '../app.js';
 import { Copies } from './copies.js';
 import { Engines } from './engines.js';
+import { MovingIn } from './moving.js';
 import { SecondFactor } from './second-factor.js';
 
-const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import'], ['account', 'Account'], ['look', 'Appearance']];
+const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Moving in'], ['account', 'Account'], ['look', 'Appearance']];
 
 function Server() {
   const settings = useLoad(() => api('/settings'), []);
@@ -73,7 +74,7 @@ function Import() {
     const result = await attempt(() => api('/import/apply', 'POST', { config: text, clear_existing: clear }), t('Imported'));
     if (result) { setDone(result); setPreview(null); await refresh(); }
   };
-  return html`<section class="plate stack"><h2>${t('Import an existing configuration')}</h2><p>${t('Paste haproxy.cfg or take the one from this server. What has no field here goes to extra directives, nothing is lost silently.')}</p>
+  return html`<${MovingIn} /><section class="plate stack"><h2>${t('From a file of HAProxy')}</h2><p>${t('Paste haproxy.cfg or take the one from this server. What has no field here goes to extra directives, nothing is lost silently.')}</p>
     <div class="actions"><${Action} onClick=${load}>${t('Take from this server')}<//><label class="button">${t('Choose a file')}<input type="file" hidden accept=".cfg,.conf,.txt" onChange=${async event => {
         const [file] = event.target.files;
         event.target.value = ''; // so that the same file can be chosen again

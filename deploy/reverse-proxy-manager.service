@@ -1,6 +1,6 @@
 [Unit]
 Description=Reverse Proxy Manager web application
-After=network-online.target haproxy.service reverse-proxy-nginx.service reverse-proxy-caddy.service
+After=network-online.target haproxy.service reverse-proxy-nginx.service reverse-proxy-caddy.service docker.service
 Wants=network-online.target
 
 [Service]

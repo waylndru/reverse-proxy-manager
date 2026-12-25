@@ -2,6 +2,7 @@ import { html, useState, useEffect, Lamp, Action, Button, Switch, Select, Field,
 import { t, engineName, store, update, api, attempt, refresh, refreshReview, dateTime, bytes, lineStyle, applyChanges, confirmSeconds, rememberConfirm } from '../core.js';
 import { EventList } from './overview.js';
 import { NoteList, conflictText } from './engines.js';
+import { programName } from './moving.js';
 
 const FIELDS = {
   name: 'Name', mode: 'Kind', balance: 'How to share the load', health_check: 'Check with an HTTP request', health_check_interval: 'Check every', health_check_uri: 'Page to request', ssl_to_backend: 'The servers expect HTTPS', ssl_verify: 'Verify their certificate', ssl_server_name: 'Name in the certificate', sticky_sessions: 'Keep a visitor on one server', udp_timeout: 'Forget a silent client after, seconds', http3: 'HTTP/3 as well', rdp: 'Computers told apart by name (RDP)',
@@ -78,7 +79,7 @@ export function Changes() {
         ${changes.items?.length > 0 && html`<button type="button" class="link" onClick=${() => setRaw(!raw)}>${raw ? t('Show as a list') : t('Show the configuration file')}</button>`}</section>
       <section class="plate apply">${changes.engine && html`<h2>${t('{old} hands over to {name}', { old: engineName(changes.engine.from), name: engineName(changes.engine.to) })}</h2><${NoteList} notes=${changes.engine.notes} />`}
         ${changes.conflicts?.map(conflict => html`<${Note} kind=${conflict.can_stop ? 'warn' : 'bad'}>${conflictText(conflict)}<//>`)}
-        ${changes.conflicts?.some(conflict => conflict.can_stop) && html`<${Switch} checked=${takeOver} onChange=${setTakeOver} label=${t('Stop {names} and take the ports', { names: [...new Set(changes.conflicts.filter(conflict => conflict.can_stop).map(conflict => conflict.unit))].join(', ') })} hint=${t('It will not start with the machine any more. Its files stay.')} />`}
+        ${changes.conflicts?.some(conflict => conflict.can_stop) && html`<${Switch} checked=${takeOver} onChange=${setTakeOver} label=${t('Stop {names} and take the ports', { names: [...new Set(changes.conflicts.filter(conflict => conflict.can_stop).map(conflict => programName(conflict.unit)))].join(', ') })} hint=${t('It will not start with the machine any more. Its files stay.')} />`}
         <${Switch} checked=${checkSites} onChange=${setCheckSites} label=${t('Check every site before and after')} hint=${t('If one stops answering, the previous configuration returns by itself')} />
         <${Field} label=${t('Return the previous configuration unless I confirm')} hint=${t('Saves you if the change cuts off your own access')}><${Select} value=${seconds} onChange=${value => { setSeconds(value); rememberConfirm(value); }} options=${[['0', t('no confirmation')], ['60', t('within 1 minute')], ['120', t('within 2 minutes')], ['300', t('within 5 minutes')]]} /><//>
         <${Button} kind="primary big" busy=${busy} disabled=${Boolean(changes.pending || changes.error)} onClick=${() => applyChanges({ check_sites: checkSites, take_over: takeOver })}>${busy ? t('Applying and checking…') : t('Apply')}<//>

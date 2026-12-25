@@ -333,6 +333,8 @@ class Writer:
         if service.native:
             lines += service.native.splitlines()
         if service.servers:
+            for before, after in service.extras.paths[:1]:
+                lines.append(f"rewrite {_pattern('^' + re.escape(before) + '(.*)$')} {after}$1 break;")
             lines.append(f"proxy_pass {'https' if tls else 'http'}://{service.name};")
         return lines
 

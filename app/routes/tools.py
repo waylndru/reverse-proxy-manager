@@ -6,8 +6,9 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
-from .. import container_labels, containers, discovery, models, offsite, schemas
+from .. import container_labels, containers, discovery, models, moving, offsite, schemas
 from ..database import get_db
+from ..privileged import PrivilegedOperationError
 
 router = APIRouter()
 
@@ -52,6 +53,25 @@ def update_containers(body: schemas.ContainerSettings, db: Session = Depends(get
 def publish_container_again(body: schemas.ContainerGroup, db: Session = Depends(get_db)):
     container_labels.again(db, body.group)
     return {"ok": True}
+
+
+@router.get("/api/moving")
+def web_servers_here(again: bool = False):
+    """Web servers of others that work on this machine, installed or in a container, with their sites."""
+    try:
+        return {"servers": moving.look(0 if again else moving.FRESH)}
+    except PrivilegedOperationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.post("/api/moving")
+def move_in(body: schemas.MoveRequest, db: Session = Depends(get_db)):
+    try:
+        return moving.move(db, body.id, body.agreed)
+    except PrivilegedOperationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/api/offsite")

@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import acme_server, auth, auth_routes, changes, mcp, models, notify, offsite, portal, restore, ssl_manager
+from . import acme_server, auth, auth_routes, changes, mcp, models, moving, notify, offsite, portal, restore, ssl_manager
 from .accesslog import access_log
 from .bot import bot
 from .database import SessionLocal, get_db, init_db
@@ -41,7 +41,7 @@ from .routes import (
 from .containers import watch as container_watch
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.8.1")
+app = FastAPI(title="Reverse Proxy Manager", version="4.9.0")
 mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -189,6 +189,7 @@ def startup():
         offsite.start()
         bot.start()
         container_watch.start()
+        moving.start()
 
 
 @app.get("/")
