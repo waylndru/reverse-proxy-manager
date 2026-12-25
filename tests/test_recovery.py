@@ -158,7 +158,7 @@ class InterruptedChangeTests(SeamFixture):
             self.assertEqual(watch._only_applied(items), items[:1])
 
 
-class InstallationTests(SeamFixture):
+class InstallationFixture(SeamFixture):
     """A real apply with a stand-in for the root helper."""
 
     def setUp(self):
@@ -214,6 +214,8 @@ class InstallationTests(SeamFixture):
         other.join()
         return [{"name": "api.example.com", "result": "created"}]
 
+
+class InstallationTests(InstallationFixture):
     def apply(self, **options):
         return changes.apply(self.db, check_sites=False, **options)
 

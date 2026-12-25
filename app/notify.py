@@ -15,6 +15,7 @@ KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "noti
 EVENTS = {
     "server_down", "server_up", "proxy_down", "proxy_up",
     "certificate_expiring", "certificate_expired", "rolled_back", "rollback_failed", "site_down", "site_up", "copy_failed", "applied",
+    "container_published", "container_refused", "container_lost",
 }
 TEXT = {
     "en": {
@@ -31,6 +32,10 @@ TEXT = {
         "site_up": "🟢 {subject} works again.",
         "copy_failed": "🟡 The nightly copy failed: {error}.",
         "applied": "A new configuration is running. Keep it? Otherwise the previous one comes back in {confirm_seconds} s.",
+        "container_published": "🟢 The container {container} is published: {address}",
+        "container_lost": "🔴 {subject}: the container {container} does not run, and another one has its address. "
+                          "Visitors get an error until it is back.",
+        "container_refused": "🟡 The container {subject} asks for an address and cannot get it: {message}",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager can reach this chat.",
     },
@@ -48,6 +53,10 @@ TEXT = {
         "site_up": "🟢 {subject} снова работает.",
         "copy_failed": "🟡 Ночная копия не удалась: {error}.",
         "applied": "Работает новая конфигурация. Оставить её? Иначе прежняя вернётся через {confirm_seconds} с.",
+        "container_published": "🟢 Контейнер {container} опубликован: {address}",
+        "container_lost": "🔴 {subject}: контейнер {container} не работает, а его адрес занял другой. "
+                          "Посетители видят ошибку, пока он не вернётся.",
+        "container_refused": "🟡 Контейнер {subject} просит адрес, но получить его не может: {message}",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager может писать в этот чат.",
     },

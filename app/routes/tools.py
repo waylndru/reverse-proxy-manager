@@ -6,7 +6,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
-from .. import discovery, models, offsite, schemas
+from .. import container_labels, containers, discovery, models, offsite, schemas
 from ..database import get_db
 
 router = APIRouter()
@@ -24,6 +24,34 @@ def start_discovery(body: schemas.DiscoveryRequest, db: Session = Depends(get_db
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return discovery_state()
+
+
+@router.get("/api/containers")
+def container_list(db: Session = Depends(get_db)):
+    result, raw = containers.look(db), {item["name"]: item for item in containers.listed() or []}
+    for item in result["containers"]:
+        item["wish"] = container_labels.state(db, raw[item["name"]]) if item["name"] in raw else None
+        del item["labels"]
+    return result
+
+
+@router.put("/api/containers")
+def update_containers(body: schemas.ContainerSettings, db: Session = Depends(get_db)):
+    if body.automatic is not None:
+        containers.remember(db, containers.AUTOMATIC, str(body.automatic).lower())
+        containers.watch.wake.set()
+    if body.hide or body.show:
+        there = {item["name"] for item in containers.listed() or []}
+        hidden = set(json.loads(containers.setting(db, containers.HIDDEN) or "[]")) & there
+        hidden = (hidden | {body.hide} - {None}) - {body.show}
+        containers.remember(db, containers.HIDDEN, json.dumps(sorted(hidden)))
+    return container_list(db)
+
+
+@router.post("/api/containers/again")
+def publish_container_again(body: schemas.ContainerGroup, db: Session = Depends(get_db)):
+    container_labels.again(db, body.group)
+    return {"ok": True}
 
 
 @router.get("/api/offsite")

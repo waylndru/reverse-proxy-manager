@@ -1,4 +1,5 @@
 // The network map: ports are gates, every service is a line, requests are trains.
+import { whereIs } from './pages/containers.js';
 import { html, useEffect, useMemo, useRef, useState } from './ui.js';
 import { useWidth } from './charts.js';
 import { t, number, byPriority, ruleLabel, serviceState, stateName, lineNumbers, titleOf, store } from './core.js';
@@ -38,7 +39,7 @@ export function buildNetwork({ frontends, backends, passthrough, live }) {
         guarded: (backend.mode === 'http' && (backend.sso || backend.auth_users.length > 0)) || Boolean(backend.allow_networks),
         servers: backend.servers.filter(item => item.enabled).map(item => {
           const state = proxy?.servers[item.name];
-          return { name: item.name, address: `${item.address}:${item.port}`, up: /^(MAINT|DRAIN)/.test(state?.status || '') ? null : state?.up ?? null };
+          return { name: item.name, address: whereIs(item), up: /^(MAINT|DRAIN)/.test(state?.status || '') ? null : state?.up ?? null };
         }),
       }), stop);
     };

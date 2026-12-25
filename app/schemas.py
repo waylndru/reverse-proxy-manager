@@ -181,14 +181,25 @@ class ServerFields(StrictModel):
     _validate_name = field_validator("name")(_proxy_name)
 
 
+def _container(value: str | None) -> str | None:
+    if value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,140}:\d{1,5}", value):
+        raise ValueError("a container is written as name:port")
+    return value
+
+
 class ServerCreate(ServerFields):
+    # Left out by programs that do not know it: then it stays as long as the address does.
+    container: Optional[str] = None
+
     _validate_address = field_validator("address")(_address)
+    _validate_container = field_validator("container")(_container)
 
 
 class ServerOut(ServerFields):
     # Older releases accepted more, and what they saved has to stay readable.
     id: int
     backend_id: int
+    container: str = ""
 
     model_config = {"from_attributes": True}
 
@@ -1007,6 +1018,10 @@ class ServicePublish(ProtectionFields):
     frontend_id: int = Field(gt=0)
     ssl_verify: bool = False
     health_check: bool = True
+    # Follow this container ("name:port") instead of staying at the address.
+    container: str = ""
+
+    _validate_container = field_validator("container")(_container)
 
     @field_validator("hostname")
     @classmethod
@@ -1087,6 +1102,18 @@ class TraceRequest(StrictModel):
 
 class ProbeRequest(StrictModel):
     target: str = Field(min_length=3, max_length=300)
+
+
+class ContainerSettings(StrictModel):
+    """Only what is given changes."""
+
+    automatic: Optional[bool] = None
+    hide: Optional[str] = Field(default=None, max_length=300)
+    show: Optional[str] = Field(default=None, max_length=300)
+
+
+class ContainerGroup(StrictModel):
+    group: str = Field(min_length=1, max_length=620)
 
 
 class ServerStateRequest(StrictModel):

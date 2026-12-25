@@ -177,7 +177,7 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
                 warnings.append(f"Backend '{data.name}' already exists and was left unchanged")
                 continue
             backend = models.Backend(**data.model_dump(exclude={"servers", "auth_users"}))
-            backend.servers = [models.Server(**server.model_dump()) for server in data.servers]
+            backend.servers = [models.Server(**server.model_dump(exclude_none=True)) for server in data.servers]
             db.add(backend)
             db.flush()
             backend_ids[data.name] = backend.id

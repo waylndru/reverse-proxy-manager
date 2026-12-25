@@ -55,7 +55,7 @@ def create_backend(data: schemas.BackendCreate, db: Session = Depends(get_db)):
         db.flush()
 
         for srv_data in data.servers:
-            srv = models.Server(backend_id=be.id, **srv_data.model_dump())
+            srv = models.Server(backend_id=be.id, **srv_data.model_dump(exclude_none=True))
             db.add(srv)
 
         db.commit()
@@ -88,9 +88,11 @@ def update_backend(backend_id: int, data: schemas.BackendCreate, db: Session = D
         for key, value in protection_values(data, be).items():
             setattr(be, key, value)
 
+        followed = {(srv.name, srv.address, srv.port): srv.container for srv in be.servers}
         db.query(models.Server).filter(models.Server.backend_id == backend_id).delete()
         for srv_data in data.servers:
-            srv = models.Server(backend_id=be.id, **srv_data.model_dump())
+            srv = models.Server(backend_id=be.id, **srv_data.model_dump(exclude={"container"}))
+            srv.container = followed.get((srv.name, srv.address, srv.port), "") if srv_data.container is None else srv_data.container
             db.add(srv)
 
         db.commit()
@@ -162,6 +164,7 @@ def clone_backend(backend_id: int, db: Session = Depends(get_db)):
                 check=server.check,
                 ssl=server.ssl,
                 enabled=server.enabled,
+                container=server.container,
             ))
         db.commit()
         db.refresh(clone)

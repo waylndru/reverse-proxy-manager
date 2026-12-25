@@ -21,7 +21,7 @@ from .watch import site_watch
 PENDING_PATH = storage.DATA_DIR / "pending.json"
 IGNORED_FIELDS = {
     "id", "created_at", "updated_at", "frontend_id", "backend_id", "priority",
-    "title", "status_page",
+    "title", "status_page", "container",
 }
 NEW_FIELDS = {"udp_timeout": 60}
 SECRET_FIELDS = {"stats_pass", "auth_users"}
@@ -172,11 +172,8 @@ def review(db: Session) -> dict:
     return result
 
 
-def discard(db: Session) -> None:
-    """Return the saved configuration to what the server is running."""
-    applied = applied_state(_read_live())
-    if applied is None:
-        raise ValueError("The running configuration was not produced from a known saved state")
+def _running_tables(db: Session, applied: dict) -> dict:
+    """The state that runs, with what has changed since and is no part of a configuration."""
     current = restore.export_state(db)["tables"]
     # Issued certificates and DNS accounts exist outside the database as well.
     tables = {
@@ -192,6 +189,15 @@ def discard(db: Session) -> None:
         for row in tables.get("backends", [])
     ]
     tables["global_config"] = restore.keep_backup_limit(tables, current)
+    return tables
+
+
+def discard(db: Session) -> None:
+    """Return the saved configuration to what the server is running."""
+    applied = applied_state(_read_live())
+    if applied is None:
+        raise ValueError("The running configuration was not produced from a known saved state")
+    tables = _running_tables(db, applied)
     try:
         restore.apply_state(db, {"tables": tables})
         db.commit()
@@ -465,6 +471,66 @@ def apply(
         "ok": not rolled_back, "rolled_back": rolled_back, "message": message,
         "sites": sites, "broken": broken, "pending": pending(),
     }
+
+
+def follow_containers(db: Session, resolve) -> list[str]:
+    """New addresses of containers, for what is saved and for what runs.
+
+    Edits the owner has not applied stay unapplied: the new configuration is made from the state
+    that runs, with nothing but the addresses replaced. A trial goes on, and what it may return
+    to is put right in the same way afterwards. Returns the names of the services that moved.
+    """
+    from . import containers  # which goes by this module
+
+    with FRONTEND_WRITE_LOCK:
+        if restore.interrupted() is not None:
+            raise ValueError("Another change is being applied right now")
+        links = {}
+        for server in db.query(models.Server).filter(models.Server.container != ""):
+            now = resolve(server.container, (server.address, server.port))
+            links[server.id, server.address, server.port] = server.container
+            if now and now != (server.address, server.port):
+                server.address, server.port = now
+        db.commit()
+        known = applied_state(_read_live())
+        if known is None:
+            return []
+        tables, went = _running_tables(db, known), {}
+        names = {row["id"]: row["name"] for row in tables.get("backends", [])}
+        for index, row in enumerate(tables.get("servers", [])):
+            link = row.get("container") or links.get((row["id"], row["address"], row["port"]), "")
+            now = resolve(link, (row["address"], row["port"]))
+            if now and now != (row["address"], row["port"]):
+                tables["servers"][index] = {**row, "address": now[0], "port": now[1], "container": link}
+                went.setdefault(names.get(row["backend_id"], ""), (link.rpartition(":")[0], now))
+        if not went:
+            return []
+        try:
+            restore.apply_state(db, {"tables": tables})
+            db.flush()
+            db.expire_all()
+            config, state = engines.generate(db), restore.export_state(db)
+        finally:
+            db.rollback()
+        copies = restore._backup_names()
+        try:
+            ok, message = restore.apply_generated(config, state, True)
+        except Exception as exc:
+            raise ValueError(f"{exc}{put_back()}") from exc
+        if not ok:
+            raise ValueError(message)
+        # What was replaced leads nowhere, and a container that starts all over must not push out good copies.
+        waiting = pending()
+        for name in restore._backup_names() - copies:
+            if not waiting or Path(waiting["backup"]).name != name:
+                storage.remove_backup_files(storage.BACKUP_DIR / name)
+        installed()
+    for service, (container, address) in went.items():
+        if address == containers.NOWHERE:
+            journal.add_event("container_lost", "warning", service, container=container)
+        else:
+            journal.add_event("container_moved", "info", service, container=container, address=f"{address[0]}:{address[1]}")
+    return sorted(went)
 
 
 class _Guard:

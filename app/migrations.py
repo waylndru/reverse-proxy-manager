@@ -292,6 +292,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
         ),
     ),
     (10, ("ALTER TABLE frontends ADD COLUMN rdp BOOLEAN NOT NULL DEFAULT 0",)),
+    (11, ("ALTER TABLE servers ADD COLUMN container VARCHAR(150) NOT NULL DEFAULT ''",)),
 )
 
 

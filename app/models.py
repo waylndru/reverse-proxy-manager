@@ -136,6 +136,8 @@ class Server(Base):
     check = Column(Boolean, default=True)
     ssl = Column(Boolean, default=False)
     enabled = Column(Boolean, default=True)
+    # "name:port" of a container whose address this server follows, see containers.py.
+    container = Column(String(150), nullable=False, default="", server_default="")
 
     backend = relationship("Backend", back_populates="servers")
 
