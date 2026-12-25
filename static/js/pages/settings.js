@@ -1,5 +1,5 @@
 import { html, useState, useEffect, Lamp, Action, Field, Text, Num, Area, Switch, Segmented, Note, useLoad, confirmAction, Failed, Form, Submit } from '../ui.js';
-import { t, store, update, api, attempt, refresh, language, dateTime, duration, number } from '../core.js';
+import { SOURCE, t, store, update, api, attempt, refresh, language, dateTime, duration, number } from '../core.js';
 import { setTheme, signOut } from '../app.js';
 import { Copies } from './copies.js';
 import { Engines } from './engines.js';
@@ -111,5 +111,5 @@ function Look() {
 export function Settings({ target }) {
   const current = SECTIONS.some(([id]) => id === target) ? target : 'server';
   const Part = { server: Server, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look }[current];
-  return html`<header class="page-head"><h1>${t('Settings')}</h1></header><nav class="tabs" aria-label=${t('Settings')}>${SECTIONS.map(([id, name]) => html`<a key=${id} href="#/settings/${id}" aria-current=${id === current ? 'page' : undefined}>${t(name)}</a>`)}</nav><div class="stack narrow"><${Part} /></div>`;
+  return html`<header class="page-head"><h1>${t('Settings')}</h1></header><nav class="tabs" aria-label=${t('Settings')}>${SECTIONS.map(([id, name]) => html`<a key=${id} href="#/settings/${id}" aria-current=${id === current ? 'page' : undefined}>${t(name)}</a>`)}</nav><div class="stack narrow"><${Part} /><p class="muted">Reverse Proxy Manager, AGPL-3.0. <a href=${SOURCE} target="_blank" rel="noreferrer">${t('Source code')}</a></p></div>`;
 }

@@ -29,7 +29,7 @@ button.quiet { min-height: 40px; background: var(--sheet); color: var(--ink); } 
 .error { padding: 11px 16px; border-radius: 13px; background: var(--bad-bg); color: var(--bad); font-weight: 550; font-size: 15px; }
 
 /* four lines run into one gate */
-.gate { position: relative; min-height: 100vh; display: grid; place-items: center; padding: 20px; overflow: hidden; }
+.gate { position: relative; min-height: 100vh; display: grid; place-items: center; padding: 60px 20px; overflow: hidden; }
 .gate::before { content: ""; position: absolute; left: 0; right: 0; top: calc(50% - 38px); height: 76px; background: linear-gradient(var(--line-0) 0 16px, transparent 16px 20px, var(--line-5) 20px 36px, transparent 36px 40px, var(--line-6) 40px 56px, transparent 56px 60px, var(--line-9) 60px 76px); }
 .gate form { position: relative; width: min(400px, 100%); display: grid; gap: 18px; padding: 36px; border: 7px solid var(--ink); border-radius: 40px; background: var(--sheet); }
 .gate h1 { font-size: 32px; } .gate h1 + input + label { margin-top: 4px; } .gate p:not(.error) { margin-top: -14px; color: var(--muted); overflow-wrap: anywhere; }
@@ -49,3 +49,4 @@ input { width: 100%; min-height: 46px; padding: 9px 14px; border: 1.5px solid va
 .states small { grid-column: 1 / -1; display: flex; justify-content: space-between; color: var(--muted); font-size: 13.5px; } footer { color: var(--muted); font-size: 14px; }
 @media (max-width: 520px) { .bars i:nth-child(-n+30) { display: none; } .gate form { padding: 26px; } .states { padding: 2px 18px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.source { position: relative; display: block; width: max-content; margin: -42px auto 18px; color: var(--muted); font-size: 14px; }

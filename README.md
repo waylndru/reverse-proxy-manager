@@ -199,7 +199,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.6.0 bash
+  | sudo RPM_REF=v4.7.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -482,5 +482,18 @@ requests of every kind must get the same answers from all three (`tests/engines.
 
 ## License
 
-[MIT](LICENSE). Bundled fonts and libraries:
+Copyright (C) 2026 waylndru
+
+[GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).
+
+Use it for anything, at work too, and change it as you like. If you pass it on,
+or let others use your changed version over a network, give them its source code
+under the same license. The sign-in pages, the status page and Settings of the
+manager link to the source for this purpose: in a changed version, point
+`SOURCE` in `app/portal.py` and `static/js/core.js` to your own code.
+
+Services published through the manager are not affected. Versions up to 4.6.0
+were released under the MIT license and stay under it.
+
+Bundled fonts and libraries keep their own licenses:
 [static/vendor](static/vendor/README.md).
