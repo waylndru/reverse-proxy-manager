@@ -1,5 +1,6 @@
 import { html, useState, useEffect, Lamp, Action, Note, Dialog, useLoad } from '../ui.js';
 import { t, api, attempt, refresh, dateTime, toast } from '../core.js';
+import { programName } from './moving.js';
 
 const ABOUT = {
   haproxy: 'Counts everything itself and changes servers without a reload',
@@ -30,7 +31,7 @@ export function NoteList({ notes }) {
       <ul>${list.map(note => html`<li>${note.name && html`<b>${note.name}</b>${': '}`}${t(NOTES[note.code] || note.code)}${note.text && html`<br /><code>${note.text}</code>`}</li>`)}</ul><//>`;
   })}`;
 }
-export const conflictText = conflict => t(conflict.can_stop ? 'Port {port} is used by {name}. It can be stopped when you apply the changes.' : 'Port {port} is used by {name}. Free it first: the manager does not touch this program.', { port: `${conflict.port}${conflict.protocol === 'udp' ? '/udp' : ''}`, name: conflict.unit || conflict.process });
+export const conflictText = conflict => t(conflict.can_stop ? 'Port {port} is used by {name}. It can be stopped when you apply the changes.' : 'Port {port} is used by {name}. Free it first: the manager does not touch this program.', { port: `${conflict.port}${conflict.protocol === 'udp' ? '/udp' : ''}`, name: programName(conflict.unit) || conflict.process });
 
 function Switching({ server, onClose }) {
   const { data, error } = useLoad(() => api(`/engines/${server.name}/preview`), [server.name]);

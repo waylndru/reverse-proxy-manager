@@ -4,6 +4,9 @@ If Docker runs on the same server, the manager knows its containers. There is
 nothing to install or to switch on for that: it works a few seconds after an
 installation or an update, and also when Docker comes later.
 
+If one of them is a web server itself, for example Nginx Proxy Manager, its sites
+can [move in](MOVING.md).
+
 ## Publishing one
 
 **Services, Publish a service** lists the containers that answer with a web

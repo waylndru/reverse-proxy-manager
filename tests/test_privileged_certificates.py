@@ -54,6 +54,7 @@ class PrivilegedCertificateTests(unittest.TestCase):
                 patch.object(helper, "HAPROXY_CONFIG", config),
                 patch.object(helper, "BACKUP_DIR", backup_dir),
                 patch.object(helper, "app_ids", return_value=(os.getuid(), os.getgid())),
+                patch.object(helper, "check_policy"),
             ):
                 backup = helper.make_backup()
             self.assertEqual(backup.read_text(encoding="utf-8"), "global\n")

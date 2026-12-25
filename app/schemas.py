@@ -1104,6 +1104,11 @@ class ProbeRequest(StrictModel):
     target: str = Field(min_length=3, max_length=300)
 
 
+class MoveRequest(StrictModel):
+    id: str = Field(max_length=220)
+    agreed: bool = False  # to everything that will not work or stays closed afterwards
+
+
 class ContainerSettings(StrictModel):
     """Only what is given changes."""
 

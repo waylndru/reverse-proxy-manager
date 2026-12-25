@@ -76,6 +76,7 @@ class Extras:
     answers: list[Answer] = field(default_factory=list)
     headers: list[HeaderChange] = field(default_factory=list)
     timeouts: dict[str, int] = field(default_factory=dict)
+    paths: list[tuple[str, str]] = field(default_factory=list)  # (beginning, what the program sees instead)
     forward_for: bool = False
     ignored: list[str] = field(default_factory=list)
     blocking: list[str] = field(default_factory=list)
@@ -265,6 +266,15 @@ def _answer(action: str, words: list[str], when: Condition, tcp: bool) -> Answer
     return Answer(when, int(values.get("code", 302)), location=location)
 
 
+def _path_change(words: list[str]) -> tuple[str, str]:
+    """Only another beginning, the way a program moves into a folder: '^/app/(.*)' '/\\1'."""
+    before = re.fullmatch(r"\^((?:[\w/~-]|\\\.)+)\(\.\*\)\$?", words[0] if words else "")
+    after = re.fullmatch(r"(/[\w/.~-]*)\\1", words[1] if len(words) == 2 else "")
+    if not before or not after or not before[1].startswith("/"):
+        raise Unsupported("another path than a new beginning")
+    return before[1].replace("\\.", "."), after[1]
+
+
 def _split_condition(words: list[str]) -> tuple[list[str], str, list[str]]:
     for index in range(len(words) - 1, 0, -1):
         if words[index] in {"if", "unless"}:
@@ -351,6 +361,9 @@ def _directive(words: list[str], result: Extras, acls: dict, tls: bool, mode: st
         if keyword == "tcp-request" and any(test.kind != "source" for item in when for test in item):
             raise Unsupported("only the client address is known this early")
         result.answers.append(_answer(action, parameters, when, keyword == "tcp-request"))
+        return
+    if mode == "http" and keyword == "http-request" and action == "replace-path" and when == ALWAYS:
+        result.paths.append(_path_change(parameters))
         return
     if mode == "http" and keyword != "tcp-request" and action in {"set-header", "add-header", "del-header"}:
         names = re.fullmatch(r"\^\(([\w|-]+)\)\$", parameters[0]) if parameters[1:] == ["-m", "reg"] else None

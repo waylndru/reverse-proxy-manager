@@ -26,7 +26,7 @@ class InterruptedChangeTests(SeamFixture):
         self.names = {"haproxy_20260101_000000_000001.cfg"}
         for patcher in (
             patch.object(restore, "_backup_names", side_effect=lambda: set(self.names)),
-            patch.object(changes, "run_helper", return_value=""),
+            patch.object(changes, "run_helper", return_value='{"returned": []}'),
             patch.object(changes.runtime, "sync"),
             patch.object(changes.dns, "follow", return_value=[]),
             patch.object(changes.dns, "forget", return_value=[]),
@@ -177,7 +177,7 @@ class InstallationFixture(SeamFixture):
             patch.object(applied, "STATE_PATH", self.folder / "applied" / "state.json"),
             patch.object(runtime, "CHOSEN_PATH", self.folder / "servers.json"),
             patch.object(runtime, "sync"),
-            patch.object(changes, "run_helper", return_value=""),
+            patch.object(changes, "run_helper", return_value='{"returned": []}'),
             patch.object(changes, "SessionLocal", lambda: contextlib.nullcontext(self.db)),
             patch.object(dns, "follow", side_effect=self.follow),
             patch.object(dns, "forget", return_value=[]),
@@ -267,7 +267,15 @@ class InstallationTests(InstallationFixture):
         backup = changes.pending()["backup"]
         changes.run_helper.assert_not_called()
         self.assertTrue(changes.roll_back_pending("time is over")[0])
-        changes.run_helper.assert_called_once_with("engine-give-back", json_input={"backup": backup}, timeout=150)
+        self.assertEqual([call.kwargs["json_input"] for call in changes.run_helper.call_args_list], [{"backup": backup, "idle": True}, {"backup": backup}])
+
+    def test_when_only_a_server_of_others_worked_nothing_is_installed(self):
+        self.apply(confirm_seconds=60)
+        changes.run_helper.return_value = '{"returned": ["nginx.service"]}'
+        with patch.object(restore, "apply_generated") as install:
+            self.assertEqual(changes.roll_back_pending("time is over"), (True, "nginx.service is serving again"))
+        install.assert_not_called()
+        self.assertIsNone(changes.pending())
 
     def test_the_start_after_a_crash_keeps_the_old_state(self):
         config, _state = restore.generate_consistent(self.db)

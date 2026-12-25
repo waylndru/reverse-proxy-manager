@@ -182,6 +182,24 @@ class TakenPortTests(_System):
         self.call(helper.give_ports_back, request={"backup": self.take()})
         self.assertEqual((self.active, self.enabled), ({APACHE, HAPROXY}, {APACHE, HAPROXY}))
 
+    def test_a_file_that_was_not_in_use_only_returns_to_its_place(self):
+        """The one of the package listens nowhere: HAProxy would refuse to start with it."""
+        backup = self.take()
+        idle = {"backup": backup, "idle": True}
+        self.slow = {("start", APACHE)}
+        with self.assertRaises(helper.HelperError):
+            self.call(helper.give_ports_back, request=idle)
+        self.assertEqual((self.config.read_text(), self.active), (VALID, {HAPROXY}))
+        self.slow = set()
+        self.assertEqual(json.loads(self.call(helper.give_ports_back, request=idle)), {"returned": [APACHE]})
+        self.assertEqual((self.config.read_text(), self.active, self.enabled), ("old", {APACHE}, {APACHE}))
+
+    def test_a_server_that_worked_needs_more_than_that(self):
+        self.active, self.enabled = {APACHE, HAPROXY}, {APACHE, HAPROXY}
+        idle = {"backup": self.take(), "idle": True}
+        self.assertEqual(json.loads(self.call(helper.give_ports_back, request=idle)), {"returned": []})
+        self.assertEqual((self.config.read_text(), self.active), (VALID, {HAPROXY}))
+
     def test_a_failure_gives_the_ports_back_at_once(self):
         self.slow = {("restart", HAPROXY)}
         with self.assertRaises(helper.HelperError):
@@ -239,6 +257,28 @@ class PolicyTests(unittest.TestCase):
     def refused(self, text, check=None):
         with self.subTest(text=text), self.assertRaises(helper.HelperError):
             (check or helper.check_policy)(text)
+
+    def test_the_file_of_the_owner_may_return(self):
+        """Whatever was here before the manager comes back with an undo, and nothing else like it."""
+        with tempfile.TemporaryDirectory() as folder:
+            config, own = Path(folder) / "haproxy.cfg", VALID.replace("    chroot /var/lib/haproxy\n", "")
+
+            def keep(content):
+                (Path(folder) / "new").write_bytes(content)
+                return Path(folder) / "new"
+
+            with patch.multiple(
+                helper, HAPROXY_CONFIG=config, BACKUP_DIR=Path(folder) / "backups", secure_temp_config=keep,
+                live_engine=lambda: "haproxy", app_ids=lambda: (os.getuid(), os.getgid()),
+            ):
+                config.write_text(VALID)
+                helper.make_backup()
+                self.assertFalse(helper.file_of_the_owner().exists())
+                self.refused(own)
+                config.write_text(own)
+                helper.make_backup()
+                helper.check_policy(own)
+                self.refused(own + "# changed\n")
 
     def test_haproxy_may_not_stay_root(self):
         helper.check_policy(VALID)

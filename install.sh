@@ -124,7 +124,7 @@ required_files=(
     scripts/reverse-proxy-managerctl
     deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
     LICENSE README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
-    docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md
+    docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md docs/MOVING.md
 )
 for file in "${required_files[@]}"; do
     [[ -f "$SOURCE_DIR/$file" ]] || die "installation source is incomplete: missing $SOURCE_DIR/$file"

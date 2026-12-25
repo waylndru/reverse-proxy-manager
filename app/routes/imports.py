@@ -79,6 +79,7 @@ def _validated_frontend(parsed: dict) -> tuple[schemas.FrontendImport, list[sche
             backend_id=1,  # resolved by name once the backends exist
             rule_type=rule["rule_type"],
             match_value=rule["match_value"],
+            match_host=rule.get("match_host", ""),
             priority=priority,
         )
         for priority, rule in enumerate(parsed["routing_rules"])
@@ -135,8 +136,49 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
         parsed = parse_haproxy_config(body.config)
     except Exception as e:
         raise HTTPException(400, f"Parse error: {e}") from e
+    return save(db, parsed, body.clear_existing)
+
+
+def _join(db: Session, frontend: models.Frontend, item: dict, rules: list, backend_ids: dict[str, int]) -> None:
+    """New names for an entry point that is there already; what it has goes first."""
+    known = {(rule.rule_type, rule.match_value, rule.match_host) for rule in frontend.routing_rules}
+    start = max((rule.priority for rule in frontend.routing_rules), default=-1) + 1
+    for number, (rule, source) in enumerate(zip(rules, item["routing_rules"])):
+        if (rule.rule_type, rule.match_value, rule.match_host) not in known and source["backend_name"] in backend_ids:
+            frontend.routing_rules.append(models.RoutingRule(
+                **{**rule.model_dump(), "backend_id": backend_ids[source["backend_name"]], "priority": start + number},
+            ))
+    lines = [line for line in item["extra_config"].splitlines() if line not in (frontend.extra_config or "").splitlines()]
+    frontend.extra_config = "\n".join([*(frontend.extra_config or "").splitlines(), *lines])
+
+
+def _use_certificates(db: Session, frontend: models.Frontend, identifiers: list[int]) -> bool:
+    """The first of them is for visitors that name no site."""
+    if not identifiers:
+        return False
+    frontend.ssl_crt_list = len(identifiers) > 1
+    if not frontend.ssl_crt_list:
+        frontend.ssl_cert_id = identifiers[0]
+        return True
+    taken = {name for name, in db.query(models.CertificateSet.name)}
+    group = models.CertificateSet(
+        name=frontend.name if frontend.name not in taken else _free_name("moved", frontend.name, taken),
+        default_certificate_id=identifiers[0],
+    )
+    group.certificate_links = [
+        models.CertificateSetCertificate(certificate_id=identifier, sort_order=position)
+        for position, identifier in enumerate(identifiers)
+    ]
+    db.add(group)
+    db.flush()
+    frontend.certificate_set_id = group.id
+    return True
+
+
+def save(db: Session, parsed: dict, clear_existing: bool = False, check=None) -> dict:
+    """Store what was read from a configuration. ``check`` may still refuse all of it with a ValueError."""
     warnings = parsed["warnings"]
-    if body.clear_existing:
+    if clear_existing:
         _separate_names(parsed)
     else:
         _separate_names(parsed, *({name for name, in db.query(kind.name)} for kind in (models.Backend, models.Frontend)))
@@ -153,7 +195,7 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
     )
 
     with FRONTEND_WRITE_LOCK:
-        if body.clear_existing:
+        if clear_existing:
             db.query(models.PassthroughRoute).delete()
             db.query(models.RoutingRule).delete()
             db.query(models.Frontend).delete()
@@ -185,6 +227,10 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
 
         imported_frontends = 0
         for item, data, rules in frontends:
+            if item.get("into"):
+                _join(db, db.get(models.Frontend, item["into"]), item, rules, backend_ids)
+                imported_frontends += 1
+                continue
             if db.query(models.Frontend).filter(models.Frontend.name == data.name).first():
                 parsed["warnings"].append(f"Frontend '{data.name}' already exists and was left unchanged")
                 continue
@@ -192,7 +238,10 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
                 **data.model_dump(),
                 default_backend_id=backend_ids.get(item["default_backend_name"]),
             )
-            if data.ssl_enabled and not _attach_certificate(db, frontend, item["ssl_cert_path"]):
+            if data.ssl_enabled and not (
+                _use_certificates(db, frontend, item["certificate_ids"]) if "certificate_ids" in item
+                else _attach_certificate(db, frontend, item["ssl_cert_path"])
+            ):
                 frontend.enabled = False
                 warnings.append(
                     f"Frontend '{data.name}' was imported as disabled: select its certificate "
@@ -220,6 +269,12 @@ def import_config(body: schemas.ConfigImportRequest, db: Session = Depends(get_d
             db.add(frontend)
             db.flush()
             imported_frontends += 1
+        if check:
+            try:
+                check()
+            except Exception:
+                db.rollback()
+                raise
         db.commit()
 
     return {

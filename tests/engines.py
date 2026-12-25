@@ -249,6 +249,7 @@ def sample(db) -> None:
             "option forwardfor\nhttp-request set-header X-Real-IP %[src]\nhttp-request set-header X-Test 'a $1 b'\n"
             "http-response set-header X-Upstream changed\ntimeout server 10m"
         )),
+        "folder.example.com": backend("folder", extra_config=r"http-request replace-path '^/fol\.der/(.*)' '/in/\1'"),
         "page.example.com": backend("page", servers=0, extra_config=(
             'http-request return status 200 content-type "text/html; charset=utf-8" string "<p>Hello {there}</p>"'
         )),
@@ -605,6 +606,9 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
         },
         **{f"rule {path}": [f"GET {path} HTTP/1.1", "Host: app.example.com", end] for path in (
             "/%61pi/x", "//api/x", "/x/../api/x", "/x/%2e%2e/API/x", "/./api/x", "/api%2fx", "/%2561pi/../api/x", "/%41PI/x", "/%zz/../api/x",
+        )},
+        **{f"moved into {path}": [f"GET {path} HTTP/1.1", "Host: folder.example.com", end] for path in (
+            "/fol.der/a/b?c=/fol.der/", "/fol.der/", "/folxder/a", "/x/fol.der/a",
         )},
         "two passes": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}; {pass_cookie}", end],
         "two passes turned": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}; {other_cookie}", end],

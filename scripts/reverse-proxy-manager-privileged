@@ -13,6 +13,8 @@ account.
 """
 
 import fcntl
+import fnmatch
+import glob
 import grp
 import http.client
 import ipaddress
@@ -26,6 +28,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -485,8 +488,19 @@ def _check_proxy(words: list[str]) -> None:
             )
 
 
+def file_of_the_owner() -> Path:
+    """What an undo returns to: the file before the manager, if it was not in use or does things
+    that the manager may not write. Only root writes this copy, and only from the live file."""
+    return HAPROXY_CONFIG.with_name("haproxy.cfg.before-manager")
+
+
 def check_policy(config_text: str) -> None:
     """Refuse directives that would let the configuration run code as root."""
+    try:
+        if file_of_the_owner().read_bytes() == config_bytes(config_text):
+            return  # root wrote it, and an undo has to be able to return to it
+    except OSError:
+        pass
     section, fixed = None, set()
     for number, line in enumerate(config_text.split("\n"), start=1):
         try:
@@ -537,6 +551,11 @@ def make_backup() -> Path | None:
     if not live.exists():
         return None
     content = live.read_bytes()
+    if engine == "haproxy":
+        try:
+            check_policy(content.decode("utf-8", errors="surrogateescape"))
+        except HelperError:
+            os.replace(secure_temp_config(content), file_of_the_owner())
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     backup_path = BACKUP_DIR / f"{engine}_{timestamp}{live.suffix}"
     with as_app_user():
@@ -983,6 +1002,399 @@ def needed_sockets(name: str, text: str) -> set[tuple[str, str, int]]:
     return {item for item in found if item[2]}
 
 
+# --- web servers of others: reading them, and stopping them for their ports ----
+#
+# The manager may ask for the configuration of a web server that serves here now, on this machine
+# or in a container of Docker, and may stop one that holds a port it needs. It cannot name files or
+# containers freely: what is read follows from the server itself, and only web servers are stopped.
+
+DOCKER_SOCKET = "/run/docker.sock"
+DOCKER_PID = Path("/run/docker.pid")
+CONTAINER_RE = re.compile(r"container:([A-Za-z0-9][A-Za-z0-9_.-]{0,200})")
+SERVER_PROCESSES = {"nginx", "openresty", "caddy", "haproxy", "traefik", "httpd", "apache2", "lighttpd", "envoy"}
+NAMED_CERTIFICATES = {
+    "nginx": re.compile(r"""\bssl_certificate(?:_key)?\s+["']?([^\s;"']+)"""), "haproxy": re.compile(r"""\bcrt\s+["']?([^\s"']+)"""),
+    "caddy": re.compile(r'"(?:certificate|key)": "([^"]+)"'),
+}
+READABLE = {"nginx": "nginx", "openresty": "nginx", "caddy": "caddy", "haproxy": "haproxy"}
+WEB_PORTS = {80, 443}
+MAX_FOREIGN_FILE, MAX_FOREIGN, MAX_ARCHIVE = 1_000_000, 8_000_000, 64_000_000
+INCLUDE_RE = re.compile(r"""(?m)(?:^|[;{}])\s*include\s+("[^"\n]+"|'[^'\n]+'|[^;{}\s]+)\s*;""")
+policies: dict[str, dict] = {}  # how containers started by themselves before they were stopped
+
+
+class Docker(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(DOCKER_SOCKET)
+
+
+def docker_runs() -> bool:
+    """Its socket alone would start a Docker that was stopped on purpose."""
+    try:
+        return Path("/proc", str(int(DOCKER_PID.read_text()))).exists() and os.path.exists(DOCKER_SOCKET)
+    except (OSError, ValueError):
+        return False
+
+
+def docker(method: str, path: str, body: dict | None = None, timeout: int = 20):
+    """The decoded answer; None when there is no such thing."""
+    client = Docker("docker", timeout=timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        client.request(method, path, data, {"Content-Type": "application/json"} if data else {})
+        answer = client.getresponse()
+        text = answer.read(MAX_ARCHIVE)
+        if answer.status == 404:
+            return None
+        if answer.status >= 400:
+            raise HelperError(f"Docker: {text[:300].decode('utf-8', 'replace')}")
+        return json.loads(text) if text.strip() else {}
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise HelperError(f"Docker does not answer: {exc}") from exc
+    finally:
+        client.close()
+
+
+def running_containers() -> list[dict]:
+    return (docker("GET", "/containers/json") or []) if docker_runs() else []
+
+
+def container_name(item: dict) -> str:
+    return (item.get("Names") or ["/"])[0].lstrip("/")
+
+
+def uses_host_network(item: dict) -> bool:
+    return (item.get("HostConfig") or {}).get("NetworkMode") == "host"
+
+
+def container_processes(name: str) -> list[str]:
+    """Command lines of everything in a container: its processes share the group of the first one."""
+    first = str(int((container_details(name).get("State") or {}).get("Pid") or 0))
+    lines = []
+    try:
+        group = Path("/proc", first, "cgroup").read_text().strip()
+    except OSError:
+        return []
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if (process / "cgroup").read_text().startswith(group):
+                lines.append((process / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip())
+        except OSError:  # it has just ended
+            continue
+    return [line for line in lines if line]
+
+
+def server_command(name: str) -> list[str]:
+    """The command line of the web server inside a container, or nothing if it is something else."""
+    lines = container_processes(name)
+    # The master process names its configuration, the workers do not.
+    for line in sorted(lines, key=lambda line: "master process" not in line):
+        program = os.path.basename(line.split()[0]).rstrip(":") if line.split() else ""
+        if program in SERVER_PROCESSES:
+            return [program, *re.sub(r"^.*?master process\s+", "", line).split()]
+    return []
+
+
+def containers_on(sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
+    """Containers whose ports Docker leads here, whether or not a process of it is to be seen."""
+    found = {}
+    for item in running_containers():
+        for port in item.get("Ports") or []:
+            place = (str(port.get("Type")), int(port.get("PublicPort") or 0))
+            if any(
+                wanted[0] == place[0] and wanted[2] == place[1]
+                and (not wanted[1] or port.get("IP") in {"0.0.0.0", "::", "", None, wanted[1]}) for wanted in sockets
+            ):
+                found[place] = ("docker", f"container:{container_name(item)}")
+    return found
+
+
+def may_stop(unit: str) -> bool:
+    if unit in WEB_SERVERS:
+        return True
+    match = CONTAINER_RE.fullmatch(unit)
+    try:
+        return bool(match and server_command(match[1]))
+    except HelperError:
+        return False
+
+
+def split_units(units: list[str]) -> tuple[list[str], list[str]]:
+    names = [CONTAINER_RE.fullmatch(unit) for unit in units]
+    return [unit for unit, match in zip(units, names) if not match], [match[1] for match in names if match]
+
+
+def stop_servers(units: list[str]) -> None:
+    services, names = split_units(units)
+    if services:
+        run([SYSTEMCTL, "stop", *services], timeout=40)
+    for name in names:
+        docker("POST", f"/containers/{name}/stop?t=5", timeout=30)
+
+
+def start_servers(units: list[str]) -> None:
+    services, names = split_units(units)
+    if services:
+        run([SYSTEMCTL, "start", *services], timeout=95)  # systemd itself gives up after 90 seconds
+    for name in names:
+        try:
+            docker("POST", f"/containers/{name}/start", timeout=60)
+        except HelperError as exc:
+            print(exc, file=sys.stderr)
+
+
+def container_details(name: str) -> dict:
+    return docker("GET", f"/containers/{name}/json") or {}
+
+
+def restart_policy(name: str) -> dict:
+    return (container_details(name).get("HostConfig") or {}).get("RestartPolicy") or {}
+
+
+class OnMachine:
+    """Files of a web server of this machine."""
+
+    def read(self, path: str) -> bytes | None:
+        try:
+            file = Path(path)
+            return file.read_bytes() if file.is_file() and file.stat().st_size <= MAX_FOREIGN_FILE else None
+        except OSError:
+            return None
+
+    def find(self, pattern: str) -> list[str]:
+        return sorted(glob.glob(pattern))
+
+
+class InContainer:
+    """Files inside a container, by the way Docker offers for copying them. Nothing runs in there."""
+
+    def __init__(self, name: str) -> None:
+        self.name, self.files, self.links, self.asked = name, {}, {}, set()
+
+    def _fetch(self, folder: str) -> None:
+        if folder in self.asked or len(self.asked) > 60:
+            return
+        self.asked.add(folder)
+        client = Docker("docker", timeout=30)
+        try:
+            client.request("GET", f"/containers/{self.name}/archive?path={urllib.parse.quote(folder)}")
+            answer = client.getresponse()
+            if answer.status != 200:
+                return
+            base, total = os.path.dirname(folder.rstrip("/")), 0
+            with tarfile.open(fileobj=answer, mode="r|") as archive:
+                for item in archive:
+                    path = os.path.normpath(f"{base}/{item.name}")
+                    total += item.size
+                    if total > MAX_ARCHIVE:
+                        return
+                    if item.issym():
+                        self.links[path] = os.path.normpath(os.path.join(os.path.dirname(path), item.linkname))
+                    elif item.isfile() and item.size <= MAX_FOREIGN_FILE:
+                        self.files[path] = archive.extractfile(item).read()
+        except (OSError, http.client.HTTPException, tarfile.TarError):
+            return
+        finally:
+            client.close()
+
+    def _real(self, path: str) -> str:
+        """Links anywhere on the way are followed, inside the container only."""
+        path = os.path.normpath(path)
+        for _ in range(20):
+            for link, target in self.links.items():
+                if path == link or path.startswith(f"{link}/"):
+                    path = os.path.normpath(target + path[len(link):])
+                    break
+            else:
+                break
+        return path
+
+    def read(self, path: str) -> bytes | None:
+        for _ in range(4):
+            real = self._real(path)
+            if real in self.files:
+                return self.files[real]
+            self._fetch(os.path.dirname(real))
+            if self._real(path) == real:
+                break
+        real = self._real(path)
+        if real not in self.files:
+            self._fetch(real)
+        return self.files.get(self._real(path))
+
+    def find(self, pattern: str) -> list[str]:
+        if not glob.has_magic(pattern):
+            return [pattern] if self.read(pattern) is not None else []
+        fixed = pattern[:re.search(r"[*?\[]", pattern).start()]
+        self._fetch(os.path.dirname(fixed))
+        names = {*self.files, *self.links}
+        depth = pattern.count("/")
+        return sorted(name for name in names if name.count("/") == depth and fnmatch.fnmatchcase(name, pattern)
+                      and not os.path.basename(name).startswith("."))
+
+
+def option(command: list[str], *names: str) -> list[str]:
+    found = []
+    for index, word in enumerate(command):
+        if word in names and index + 1 < len(command):
+            found.append(command[index + 1])
+        found += [word.split("=", 1)[1] for name in names if word.startswith(f"{name}=")]
+    return found
+
+
+def nginx_files(place, command: list[str]) -> dict:
+    """The main file with everything it includes, by name; put together later without any rights."""
+    given = option(command, "-c")
+    candidates = given or ["/etc/nginx/nginx.conf", "/usr/local/openresty/nginx/conf/nginx.conf"]
+    main = next((path for path in candidates if place.read(path) is not None), "")
+    files: dict[str, str] = {}
+    includes: dict[str, list[str]] = {}
+    queue, total = [main] if main else [], 0
+    while queue and len(files) < 2000 and total < MAX_FOREIGN:
+        path = queue.pop(0)
+        content = place.read(path) if path not in files else None
+        if content is None:
+            continue
+        total += len(content)
+        files[path] = content.decode("utf-8", "replace")
+        for raw in INCLUDE_RE.findall(re.sub(r"(?m)(^|\s)#.*$", "", files[path])):
+            pattern = raw.strip("\"'")
+            if pattern not in includes:
+                includes[pattern] = place.find(os.path.join(os.path.dirname(main), pattern))
+                queue += includes[pattern]
+    return {"main": main, "files": files, "includes": includes}
+
+
+def haproxy_files(place, command: list[str], folder: str = "/") -> dict:
+    files = {}
+    for path in option(command, "-f") or ["/usr/local/etc/haproxy/haproxy.cfg", "/etc/haproxy/haproxy.cfg"]:
+        path = os.path.join(folder, path)
+        for item in [path] if place.read(path) is not None else place.find(f"{path.rstrip('/')}/*.cfg"):
+            files[item] = (place.read(item) or b"").decode("utf-8", "replace")
+    return {"main": next(iter(files), ""), "files": files, "includes": {}}
+
+
+def caddy_folders(environment: dict[str, str]) -> tuple[str, str]:
+    home = environment.get("HOME") or "/root"
+    settings = environment.get("XDG_CONFIG_HOME") or f"{home}/.config"
+    data = environment.get("XDG_DATA_HOME") or f"{home}/.local/share"
+    return f"{settings}/caddy", f"{data}/caddy"
+
+
+def caddy_files(place, environment: dict[str, str]) -> dict:
+    """Caddy itself writes down what it runs, with every import and plugin already worked in."""
+    path = f"{caddy_folders(environment)[0]}/autosave.json"
+    content = place.read(path)
+    if content is None:
+        return {"main": "", "files": {}, "includes": {}}
+    try:
+        apps = json.loads(content).get("apps") or {}
+    except (ValueError, AttributeError):
+        return {"main": "", "files": {}, "includes": {}}
+    # Other parts may hold tokens for DNS, which are nobody's business here.
+    wanted = json.dumps({"http": apps.get("http") or {}, "load_files": (
+        (apps.get("tls") or {}).get("certificates") or {}).get("load_files") or []})
+    for name in set(re.findall(r"\{env\.([A-Za-z_][A-Za-z0-9_]*)\}", wanted)):
+        wanted = wanted.replace(f"{{env.{name}}}", json.dumps(environment.get(name, ""))[1:-1])
+    return {"main": path, "files": {path: wanted}, "includes": {}}
+
+
+def pairs(lines: list[str]) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def server_on_machine(unit: str) -> dict | None:
+    kind = unit.split(".")[0]
+    if kind not in READABLE or not is_active(unit):
+        return None
+    shown = pairs(run([SYSTEMCTL, "show", unit, "--property=MainPID"], timeout=10).stdout.splitlines())
+    process = Path("/proc", str(int(shown.get("MainPID") or 0)))
+    try:
+        command = (process / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").split()
+        environment = pairs((process / "environ").read_bytes().decode("utf-8", "replace").split("\0"))
+        folder = os.readlink(process / "cwd")
+    except OSError:
+        return None
+    if kind == "caddy" and "HOME" not in environment:
+        environment["HOME"] = "/var/lib/caddy"
+    return {"id": unit, "kind": kind, "place": OnMachine(), "command": command, "environment": environment, "folder": folder}
+
+
+def server_in_container(name: str) -> dict | None:
+    command = server_command(name)
+    kind = READABLE.get(command[0]) if command else None
+    details = container_details(name) if kind else {}
+    if not details:
+        return None
+    settings = details.get("Config") or {}
+    return {
+        "id": f"container:{name}", "kind": kind, "place": InContainer(name), "command": command,
+        "environment": pairs(settings.get("Env") or []), "folder": settings.get("WorkingDir") or "/",
+    }
+
+
+def server_files(server: dict) -> dict:
+    if server["kind"] == "nginx":
+        return nginx_files(server["place"], server["command"])
+    if server["kind"] == "haproxy":
+        return haproxy_files(server["place"], server["command"], server["folder"])
+    return caddy_files(server["place"], server["environment"])
+
+
+def foreign_servers() -> None:
+    """The web servers in use here that the manager does not run, with their configuration."""
+    found = []
+    for unit in sorted(WEB_SERVERS):
+        if server := server_on_machine(unit):
+            found.append({"id": unit, "kind": server["kind"], **server_files(server)})
+    for item in running_containers():
+        public = {int(port.get("PublicPort") or 0) for port in item.get("Ports") or []}
+        if not uses_host_network(item) and not public & WEB_PORTS:
+            continue  # a program with a web server of its own inside, not the door of this machine
+        if server := server_in_container(container_name(item)):
+            found.append({"id": server["id"], "kind": server["kind"], **server_files(server)})
+    print(json.dumps({"servers": found}))
+
+
+def readable_server(identity: object) -> dict:
+    match = CONTAINER_RE.fullmatch(str(identity))
+    server = server_in_container(match[1]) if match else server_on_machine(str(identity)) if identity in WEB_SERVERS else None
+    if not server:
+        raise HelperError("This web server does not run any more")
+    return server
+
+
+def foreign_certificates() -> None:
+    """Certificates with keys that the configuration of one of these servers names itself."""
+    request = read_json()
+    server = readable_server(request.get("id"))
+    place, text = server["place"], server_files(server)
+    named = set(NAMED_CERTIFICATES[server["kind"]].findall("\n".join(text["files"].values())))
+    base = os.path.dirname(text["main"])
+    result = {}
+    for item in request.get("files") or []:
+        pair = [str(path) for path in item][:2]
+        if any(path not in named for path in pair):
+            raise HelperError("The configuration does not name this certificate")
+        contents = [place.read(os.path.join(base, path)) for path in pair]
+        if contents and contents[0] is None and server["kind"] == "haproxy":
+            for path in place.find(f"{pair[0].rstrip('/')}/*")[:200]:  # a folder of certificates
+                result[path] = [(place.read(path) or b"").decode("utf-8", "replace")]
+        elif all(contents):
+            result["|".join(pair)] = [content.decode("utf-8", "replace") for content in contents]
+    if server["kind"] == "caddy":
+        store = f"{caddy_folders(server['environment'])[1]}/certificates"
+        for host in request.get("hosts") or []:
+            folder = validate_domain(host).replace("*", "wildcard_")
+            for path in place.find(f"{store}/*/{folder}/{folder}.crt") or place.find(f"{store}/*/{folder}/*.crt"):
+                contents = [place.read(path), place.read(f"{path[:-4]}.key")]
+                if all(contents):
+                    result[str(host)] = [content.decode("utf-8", "replace") for content in contents]
+    print(json.dumps({"certificates": result}))
+
+
 def port_holders(
     sockets: set[tuple[str, str, int]], own: set[str] | frozenset[str] = frozenset(),
 ) -> dict[tuple[str, int], tuple[str, str]]:
@@ -1000,7 +1412,9 @@ def port_holders(
             except OSError:
                 group = ""
             unit = re.search(r"/([^/\n]+\.service)", group)
-            found.append((protocol, address, port, match[1], unit[1] if unit else ""))
+            inside = re.search(r"docker[-/]([0-9a-f]{64})", group)  # in the network of this machine
+            name = container_details(inside[1]).get("Name", "/").lstrip("/") if inside and docker_runs() else ""
+            found.append((protocol, address, port, match[1], f"container:{name}" if name else unit[1] if unit else ""))
     # Another program may have the same TCP port for IPv6 only. What we listen on already works.
     works = {(protocol, address, port) for protocol, address, port, _, unit in found if protocol == "tcp" and unit in own}
     return {
@@ -1018,7 +1432,7 @@ def port_names(holders: dict[tuple[str, int], tuple[str, str]]) -> str:
 
 def foreign_holders(name: str, sockets: set[tuple[str, str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
     own = {ENGINES[name]["unit"], ENGINES[live_engine()]["unit"], COMPANION_UNIT}
-    return port_holders(sockets, own)
+    return {**port_holders(sockets, own), **containers_on(sockets)}
 
 
 def engine_conflicts() -> None:
@@ -1027,7 +1441,7 @@ def engine_conflicts() -> None:
     holders = foreign_holders(request["engine"], needed_sockets(request["engine"], request["config"]))
     # A web server of the distribution that is not ours may be stopped, nothing else.
     print(json.dumps([
-        {"port": port, "protocol": protocol, "process": process, "unit": unit, "can_stop": unit in WEB_SERVERS}
+        {"port": port, "protocol": protocol, "process": process, "unit": unit, "can_stop": may_stop(unit)}
         for (protocol, port), (process, unit) in sorted(holders.items())
     ]))
 
@@ -1068,14 +1482,28 @@ def put_back(name: str, before: dict[Path, bytes | None]) -> None:
 
 
 def is_active(unit: str) -> bool:
+    if match := CONTAINER_RE.fullmatch(unit):
+        return bool((container_details(match[1]).get("State") or {}).get("Running"))
     return run([SYSTEMCTL, "is-active", "--quiet", unit], timeout=10).returncode == 0
 
 
 def is_enabled(unit: str) -> bool:
+    if match := CONTAINER_RE.fullmatch(unit):
+        policy = restart_policy(match[1])
+        if policy.get("Name") not in {"", "no", None}:
+            policies[match[1]] = policy
+            return True
+        return False
     return run([SYSTEMCTL, "is-enabled", "--quiet", unit], timeout=10).returncode == 0
 
 
 def start_with_machine(action: str, units: list[str]) -> None:
+    units, names = split_units(units)
+    for name in names:
+        policy = policies.get(name, {"Name": "unless-stopped"}) if action == "enable" else {"Name": "no"}
+        docker("POST", f"/containers/{name}/update", {"RestartPolicy": policy})
+    if not units:
+        return
     # Units with an old init script are switched by a tool that writes to /etc
     # itself, which the sandbox of the manager service does not allow.
     require_success(run([
@@ -1107,9 +1535,11 @@ def engine_apply() -> None:
         old_unit = ENGINES[previous]["unit"]
         foreign = foreign_holders(name, needed_sockets(name, config))
         strangers = sorted({holder[1] or holder[0] for holder in foreign.values()})
-        if strangers and (not request.get("take_over") or any(item not in WEB_SERVERS for item in strangers)):
+        if strangers and (not request.get("take_over") or not all(map(may_stop, strangers))):
             raise HelperError(f"{port_names(foreign)} is used by {', '.join(strangers)}")
         backup = make_backup()
+        if strangers and previous == "haproxy" and not is_active(old_unit) and HAPROXY_CONFIG.exists():
+            os.replace(secure_temp_config(HAPROXY_CONFIG.read_bytes()), file_of_the_owner())
         before = install_engine_files(name, config, active)
         if previous == name and not strangers:
             note = ""
@@ -1127,7 +1557,7 @@ def engine_apply() -> None:
         mark = {
             "old": previous, "new": name, "strangers": strangers, "was_running": is_active(old_unit),
             "enabled": [item for item in sorted({unit, old_unit, *strangers}) if is_enabled(item)],
-            "backup": backup.name if backup else "",
+            "backup": backup.name if backup else "", "policies": policies,
         }
         write_root_file(SWITCH_MARK, json.dumps(mark).encode("utf-8"), 0o600)
         if strangers:
@@ -1137,7 +1567,7 @@ def engine_apply() -> None:
             if stopped:
                 # The nginx beside HAProxy belongs to it and has to let go of its ports too.
                 beside = [COMPANION_UNIT] if name != "haproxy" else []
-                run([SYSTEMCTL, "stop", *stopped, *beside], timeout=40)
+                stop_servers([*stopped, *beside])
             result = run([SYSTEMCTL, "restart", unit], timeout=40)
             if result.returncode or not is_active(unit):
                 raise HelperError(start_problem(unit) or result.stderr.strip() or "no reason given")
@@ -1173,14 +1603,15 @@ def read_switch(path: Path) -> dict:
     """What engine_apply wrote down before the servers changed places."""
     mark = json.loads(path.read_text(encoding="utf-8"))
     old, new = engine_name(mark["old"]), engine_name(mark["new"])
-    strangers = [item for item in mark["strangers"] if item in WEB_SERVERS]
+    strangers = [item for item in mark["strangers"] if item in WEB_SERVERS or CONTAINER_RE.fullmatch(item)]
+    policies.update(mark.get("policies") or {})
     was_running = bool(mark["was_running"])
     units = {ENGINES[old]["unit"], ENGINES[new]["unit"], *strangers}
     # Marks of older versions do not say what started with the machine.
     enabled = mark.get("enabled", [ENGINES[old]["unit"]] if was_running else [])
     return {
         "old": old, "new": new, "strangers": strangers, "was_running": was_running,
-        "enabled": [item for item in enabled if item in units], "backup": str(mark.get("backup", "")),
+        "enabled": [item for item in enabled if item in units], "backup": str(mark.get("backup", "")), "policies": policies,
     }
 
 
@@ -1189,7 +1620,7 @@ def give_back(mark: dict) -> str:
     old_unit = ENGINES[mark["old"]]["unit"]
     back = [*mark["strangers"], *([old_unit] if mark["was_running"] else [])]
     if back:
-        run([SYSTEMCTL, "start", *back], timeout=95)  # systemd itself gives up after 90 seconds
+        start_servers(back)
     down = [item for item in back if not is_active(item)]
     if down:
         return f"{', '.join(down)} could not be started again: {start_problem(down[0])}"
@@ -1220,20 +1651,30 @@ def give_ports_back() -> None:
     """After an undo: servers of others that were stopped for their ports run again.
 
     ``backup`` is the file the undo went back to. It was made when the ports were taken, so
-    nothing happens for any other change."""
-    backup = read_json().get("backup")
+    nothing happens for any other change. With ``idle`` this is all of the undo: HAProxy did not
+    work before, so its file only returns to its place. It may not even be able to start, like
+    the file that comes with the package, which listens nowhere."""
+    request = read_json()
+    backup, idle = request.get("backup"), bool(request.get("idle"))
     returned: list[str] = []
     with exclusive_lock():
         try:
             mark = read_switch(TAKEN_OVER)
         except (OSError, ValueError, KeyError, TypeError, HelperError):
             mark = None
+        if mark and idle and (mark["was_running"] or mark["old"] != "haproxy" or not file_of_the_owner().exists()):
+            mark = None
         if mark and backup and mark["backup"] == backup:
             unit = ENGINES[live_engine()]["unit"]
+            current = HAPROXY_CONFIG.read_bytes() if HAPROXY_CONFIG.exists() else None
+            if idle:
+                restore_previous(file_of_the_owner().read_bytes())
             if not mark["was_running"]:  # it cannot share the ports with them
                 run([SYSTEMCTL, "stop", unit, *([COMPANION_UNIT] if unit == "haproxy.service" else [])], timeout=40)
             trouble = give_back(mark)
             if trouble:
+                if idle:
+                    restore_previous(current)
                 if not mark["was_running"] and not all(map(is_active, mark["strangers"])):
                     run([SYSTEMCTL, "start", unit], timeout=40)
                 raise HelperError(trouble)
@@ -1263,7 +1704,7 @@ def recover() -> None:
         if is_active(new_unit):
             stopped = [item for item in {old_unit, *mark["strangers"]} if item != new_unit]
             if stopped:
-                run([SYSTEMCTL, "stop", *stopped], timeout=40)
+                stop_servers(stopped)
             note = ""
             if new == "haproxy":
                 try:
@@ -2344,6 +2785,10 @@ def main() -> None:
         engine_check()
     elif command == "engine-conflicts":
         engine_conflicts()
+    elif command == "foreign-servers":
+        foreign_servers()
+    elif command == "foreign-certificates":
+        foreign_certificates()
     elif command == "engine-apply":
         engine_apply()
     elif command == "recover":

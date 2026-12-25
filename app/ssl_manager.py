@@ -189,6 +189,14 @@ def get_cert_expiry(cert_path: str) -> datetime | None:
     return None
 
 
+def is_lets_encrypt(cert_path: str) -> bool:
+    try:
+        result = _openssl("x509", "-noout", "-issuer", "-in", cert_path)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and "Let's Encrypt" in result.stdout
+
+
 def certificate_hosts(cert_path: str) -> list[str]:
     """Every host name written into the certificate itself."""
     try:

@@ -74,6 +74,10 @@ a phone.
 - **Containers.** Applications in Docker are offered by themselves, are followed
   when their address changes, and can [publish themselves](docs/CONTAINERS.md)
   with a label in the Compose file.
+- **Moving in.** An nginx, Caddy or HAProxy that is here already is found and read
+  with all its included files. Its sites come over with one click, from a
+  container (Nginx Proxy Manager too) or from the system.
+  [How it works](docs/MOVING.md)
 - **Servers**: load balancing, health checks, sticky visitors, draining and
   stopping a server at once.
 - **Entry points**: HTTP, TCP and UDP, HTTP/3, ordered rules by host, path, host
@@ -202,7 +206,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.8.1 bash
+  | sudo RPM_REF=v4.9.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -230,8 +234,9 @@ root. Set `HOST` and `PORT` explicitly when needed.
 ## First steps
 
 1. Open `https://<server-ip>:8888` and sign in.
-2. If HAProxy already has a configuration, open **Settings, Import**, take it
-   from the server, look through the warnings and import it.
+2. If a web server works on this machine already, its sites are waiting on the
+   map: [take them over](docs/MOVING.md). A `haproxy.cfg` from somewhere else goes
+   into **Settings, Moving in**.
 3. Edit or publish services. The web server does not know about edits yet.
 4. Open **Changes**, review them and press **Apply**.
 
@@ -243,6 +248,7 @@ statistics socket.
 
 - [HAProxy, nginx and Caddy: changing, updating, differences](docs/SERVERS.md)
 - [Containers of Docker: following and publishing them](docs/CONTAINERS.md)
+- [Moving in from another nginx, Caddy or HAProxy](docs/MOVING.md)
 - [Protection, sign-in page and status page](docs/ACCESS.md)
 - [AI assistants: connecting Claude, permissions, safety](docs/ASSISTANTS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
@@ -450,6 +456,7 @@ An AI assistant you give a key to receives what it asks for, see
 | `app/watch.py`, `app/discovery.py` | Opening sites like a visitor, finding applications |
 | `app/bot.py`, `app/offsite.py` | Telegram bot, encrypted copies |
 | `app/config_parser.py` | Import of an existing configuration |
+| `app/moving/` | Reading other web servers and moving their sites here |
 | `app/routes/` | HTTP API, one module per area |
 | `scripts/reverse-proxy-manager-privileged` | Root-owned helper with a fixed list of commands |
 | `static/js/pages/` | One file per page of the interface |

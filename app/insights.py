@@ -1,10 +1,11 @@
 """Finds mistakes and risks in the saved configuration and the running service."""
 
+import json
 from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import engines, models, protection, restore, runtime, trace
+from . import containers, engines, models, moving, protection, restore, runtime, trace
 from .engines import haproxy
 from .metrics import collector
 from .accesslog import access_log
@@ -55,6 +56,9 @@ def collect(db: Session) -> list[dict]:
     backends = db.query(models.Backend).all()
     settings = {row.key: row.value for row in db.query(models.GlobalConfig).all()}
     snapshot = collector.snapshot
+
+    if arrived := containers.setting(db, moving.MOVED):
+        add("moved_in", "info", "changes", **json.loads(arrived))
 
     untouched = not snapshot["ok"] and _never_applied()
     if untouched:
