@@ -1,7 +1,7 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
 import { useState, useEffect, useRef, Icon, Lamp, Action, Toasts, ConfirmHost, Text, Field, Form, Submit } from './ui.js';
-import { SOURCE, t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied } from './core.js';
+import { SOURCE, t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied, applyChanges } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
@@ -92,7 +92,11 @@ function ChangeStatus() {
   if (changes.pending) return html`<a class="change-status warn" href="#/changes"><${Lamp} state="warn" />${t('Waiting for confirmation')}</a>`;
   if (!changes.dirty) return html`<a class="change-status" href="#/changes"><${Lamp} state="ok" />${t('Everything is applied')}</a>`;
   const count = changes.items?.length;
-  return html`<a class="change-status dirty" href="#/changes">${count ? tn('{n} change to apply|{n} changes to apply', count) : t('Changes to apply')}</a>`;
+  const words = count ? tn('{n} change to apply|{n} changes to apply', count) : t('Changes to apply');
+  // Something to decide or to read first: that is what the page is for.
+  if (!store.applying && (changes.error || changes.engine || changes.conflicts?.length || !changes.known || neverApplied())) return html`<a class="change-status dirty" href="#/changes">${words}</a>`;
+  return html`<div class="apply-now"><button type="button" class="change-status dirty" disabled=${store.applying} aria-busy=${Boolean(store.applying)} onClick=${() => applyChanges()}>${store.applying ? t('Applying and checking…') : words}</button>
+    <a href="#/changes">${t('See what changes')}</a></div>`;
 }
 
 function Palette({ onClose }) {

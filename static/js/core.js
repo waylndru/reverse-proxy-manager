@@ -66,7 +66,7 @@ export const store = {
   ready: false, user: null, configured: true,
   frontends: [], backends: [], passthrough: [], certificates: [], certificateSets: [],
   changes: null, insights: [], live: null, requests: [], events: [],
-  connected: true, toasts: [],
+  connected: true, toasts: [], applying: false, applied: null,
 };
 export function update(values) {
   Object.assign(store, values);
@@ -145,6 +145,24 @@ export async function attempt(action, success) {
     toast(error.message, 'bad');
     return undefined;
   }
+}
+
+const CONFIRM = 'rpm.confirm';
+/** How many seconds the owner wants for a second thought; "0" is none. */
+export const confirmSeconds = () => localStorage.getItem(CONFIRM) || '120';
+export const rememberConfirm = value => localStorage.setItem(CONFIRM, value);
+/** Apply what is saved, from any page. What came of it is in `store.applied`; a refusal by the sites opens the page of changes. */
+export async function applyChanges(options = {}) {
+  if (store.applying) return;
+  update({ applying: true, applied: null });
+  const answer = await attempt(() => api('/changes/apply', 'POST', { confirm_seconds: Number(confirmSeconds()), check_sites: true, take_over: false, ...options }));
+  await refresh().catch(() => {});
+  update({ applying: false, applied: answer || null });
+  if (!answer) return;
+  if (answer.rolled_back) { toast(t('The previous configuration was put back'), 'bad'); location.hash = '#/changes'; return; }
+  toast(t('{engine} is running the new configuration'));
+  const failed = answer.dns.filter(item => item.result === 'failed').map(item => item.name);
+  if (failed.length) toast(t('DNS was not updated: {names}', { names: failed.join(', ') }), 'bad');
 }
 
 let writing = Promise.resolve();

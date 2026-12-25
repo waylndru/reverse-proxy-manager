@@ -41,7 +41,7 @@ from .routes import (
 from .containers import watch as container_watch
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.8.0")
+app = FastAPI(title="Reverse Proxy Manager", version="4.8.1")
 mcp.SERVER["version"] = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
