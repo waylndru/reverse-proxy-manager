@@ -338,6 +338,8 @@ frontend ft_mail
 
 ## Security model
 
+Found a vulnerability? Report it privately: [SECURITY.md](SECURITY.md).
+
 - Every administrative page and `/api/` endpoint requires an authenticated
   owner session. Only login state, login, static assets and `/healthz` are
   available without a session; `/mcp` asks AI assistants for an access key instead.
