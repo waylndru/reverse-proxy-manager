@@ -184,6 +184,11 @@ The installer will:
 
 ### Updating
 
+The manager looks for a new release twice a day, shows it in the menu and tells
+you in Telegram or through the webhook, once per version. It only asks GitHub for
+the number of the newest release, sends nothing about your server and installs
+nothing by itself. **Settings, Updates** has the command and the switch.
+
 Run the same one-line command again, or `git pull` and `install.sh` in a clone
 kept outside `/opt/reverse-proxy-manager`. The port, HTTPS mode, accounts,
 services, certificates and history stay as they are.
@@ -206,7 +211,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.9.0 bash
+  | sudo RPM_REF=v4.10.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -456,6 +461,7 @@ An AI assistant you give a key to receives what it asks for, see
 | `app/watch.py`, `app/discovery.py` | Opening sites like a visitor, finding applications |
 | `app/bot.py`, `app/offsite.py` | Telegram bot, encrypted copies |
 | `app/config_parser.py` | Import of an existing configuration |
+| `app/release.py` | Telling that a newer version of the manager is out |
 | `app/moving/` | Reading other web servers and moving their sites here |
 | `app/routes/` | HTTP API, one module per area |
 | `scripts/reverse-proxy-manager-privileged` | Root-owned helper with a fixed list of commands |

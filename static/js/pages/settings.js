@@ -1,4 +1,4 @@
-import { html, useState, useEffect, Lamp, Action, Field, Text, Num, Area, Switch, Segmented, Note, useLoad, confirmAction, Failed, Form, Submit } from '../ui.js';
+import { html, useState, useEffect, Lamp, Action, Field, Text, Num, Area, Switch, Segmented, Note, useLoad, confirmAction, Failed, Form, Submit, Copy } from '../ui.js';
 import { SOURCE, t, store, update, api, attempt, refresh, language, dateTime, duration, number } from '../core.js';
 import { setTheme, signOut } from '../app.js';
 import { Copies } from './copies.js';
@@ -6,7 +6,7 @@ import { Engines } from './engines.js';
 import { MovingIn } from './moving.js';
 import { SecondFactor } from './second-factor.js';
 
-const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Moving in'], ['account', 'Account'], ['look', 'Appearance']];
+const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Moving in'], ['account', 'Account'], ['look', 'Appearance'], ['updates', 'Updates']];
 
 function Server() {
   const settings = useLoad(() => api('/settings'), []);
@@ -52,7 +52,7 @@ function Notifications() {
   useEffect(() => { if (data) setForm({ telegram_token: '', telegram_chat: data.telegram_chat, webhook: data.webhook, bot: data.bot, weekly: data.weekly, set: data.telegram_token_set }); }, [data]);
   if (!form) return html`<${Failed} load=${load} />`;
   const save = () => api('/notifications', 'PUT', { telegram_chat: form.telegram_chat, webhook: form.webhook, bot: form.bot, weekly: form.weekly, language, ...(form.telegram_token ? { telegram_token: form.telegram_token } : !form.set ? { telegram_token: '' } : {}) });
-  return html`<${Form} class="plate stack" onSubmit=${() => attempt(save, t('Saved'))}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when {engine} itself stops, when a certificate is about to expire, when a change is undone and when a copy could not be sent.')}</p>
+  return html`<${Form} class="plate stack" onSubmit=${() => attempt(save, t('Saved'))}><h2>${t('Where to report problems')}</h2><p>${t('You will hear when a server or a site stops and returns, when {engine} itself stops, when a certificate is about to expire, when a change is undone, when a copy could not be sent and when a new version is out.')}</p>
     <div class="form-grid"><${Field} label=${t('Telegram bot token')} hint=${t('Create a bot with @BotFather')}><${Text} type="password" autocomplete="off" placeholder=${form.set ? t('Token is set') : '123456:ABC…'} value=${form.telegram_token} onInput=${telegram_token => setForm({ ...form, telegram_token })} /><//>
       <${Field} label=${t('Telegram chat ID')}><${Text} class="mono" value=${form.telegram_chat} onInput=${telegram_chat => setForm({ ...form, telegram_chat })} /><//></div>
     ${form.set && html`<${Switch} checked=${false} onChange=${() => setForm({ ...form, set: false, telegram_token: '' })} label=${t('Forget the saved token')} />`}
@@ -109,8 +109,21 @@ function Look() {
     <${Field} group label="Language / Язык"><${Segmented} label="Language" value=${language} onChange=${value => { localStorage.setItem('rpm.language', value); location.reload(); }} options=${[['ru', 'Русский'], ['en', 'English']]} /><//></section>`;
 }
 
+function Updates() {
+  const { release } = store;
+  if (!release) return null;
+  const { installed, latest, available, checked, notes, command, watch } = release;
+  const change = async (path, method, body) => { const result = await attempt(() => api(path, method, body)); if (result) update({ release: result }); };
+  return html`<section class="plate stack"><h2><${Lamp} state=${available ? 'warn' : checked ? 'ok' : 'idle'} />${available ? t('Version {version} is out', { version: latest }) : checked ? t('You have the newest version') : t('Not checked yet')}</h2>
+    <dl class="facts"><div><dt>${t('Installed')}</dt><dd>${installed}</dd></div>${latest && html`<div><dt>${t('Newest')}</dt><dd>${latest}</dd></div>`}</dl>
+    ${available && html`<p><a href=${notes} target="_blank" rel="noreferrer">${t('What is new')}</a></p><p>${t('Run this on the server. Your sites keep working, only the manager is away for a few seconds.')}</p>
+      <div class="copy-line"><pre>${command}</pre><${Copy} text=${command} /></div>`}
+    <${Switch} checked=${watch} onChange=${value => change('/release', 'PUT', { watch: value })} label=${t('Look for new versions by itself')} hint=${t('Twice a day. A new one is announced here and in the channels under Notifications. Nothing is installed without you.')} />
+    <footer class="form-foot"><span class="muted">${checked ? t('Checked {date}', { date: dateTime(checked) }) : ''}</span><${Action} onClick=${() => change('/release/check', 'POST')}>${t('Check now')}<//></footer></section>`;
+}
+
 export function Settings({ target }) {
   const current = SECTIONS.some(([id]) => id === target) ? target : 'server';
-  const Part = { server: Server, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look }[current];
+  const Part = { server: Server, notifications: Notifications, copies: Copies, import: Import, account: Account, look: Look, updates: Updates }[current];
   return html`<header class="page-head"><h1>${t('Settings')}</h1></header><nav class="tabs" aria-label=${t('Settings')}>${SECTIONS.map(([id, name]) => html`<a key=${id} href="#/settings/${id}" aria-current=${id === current ? 'page' : undefined}>${t(name)}</a>`)}</nav><div class="stack narrow"><${Part} /><p class="muted">Reverse Proxy Manager, AGPL-3.0. <a href=${SOURCE} target="_blank" rel="noreferrer">${t('Source code')}</a></p></div>`;
 }

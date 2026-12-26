@@ -1257,6 +1257,10 @@ class OffsiteSettings(StrictModel):
         return value
 
 
+class ReleaseSettings(StrictModel):
+    watch: bool
+
+
 class NotificationSettings(StrictModel):
     telegram_token: Optional[str] = Field(default=None, max_length=200)
     telegram_chat: str = Field(default="", max_length=100)

@@ -99,6 +99,11 @@ function ChangeStatus() {
     <a href="#/changes">${t('See what changes')}</a></div>`;
 }
 
+function NewVersion() {
+  const { release } = store;
+  return release?.available && html`<a class="new-version" href="#/settings/updates" title=${t('Version {version} is out', { version: release.latest })}><${Icon} name="up" /><span>${t('Version {version} is out', { version: release.latest })}</span></a>`;
+}
+
 function Palette({ onClose }) {
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -113,7 +118,7 @@ function Palette({ onClose }) {
     { kind: t('Action'), name: t('Open a port'), run: go('#/services/port') },
     { kind: t('Action'), name: t('Add a remote desktop'), run: go('#/services/rdp') },
     { kind: t('Action'), name: dark ? t('Day colours') : t('Night colours'), run: () => setTheme(dark ? 'light' : 'dark') },
-    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
+    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['updates', 'Updates'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
     ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),
     ...store.frontends.map(frontend => ({ kind: t('Entry point'), name: frontend.name, extra: `:${frontend.bind_port}`, run: go(`#/entries/${frontend.id}`) })),
     ...store.certificates.map(certificate => ({ kind: t('Certificate'), name: certificate.domain, extra: certificate.san_domains, run: go('#/certificates') })),
@@ -165,7 +170,7 @@ function Shell() {
   const Page = PAGES.find(([id]) => id === route.page)[2];
   return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>Reverse Proxy Manager</span></a>
       <nav aria-label=${t('Main')}>${PAGES.map(([id, name]) => html`<a key=${id} href="#/${id}" aria-current=${id === route.page ? 'page' : undefined}><i></i><span>${t(name)}</span></a>`)}</nav>
-      <div class="rail-foot"><button type="button" class="search-button" onClick=${() => setPalette(true)}><${Icon} name="search" /><span>${t('Search')}</span><kbd>Ctrl K</kbd></button><${ChangeStatus} /></div></aside>
+      <div class="rail-foot"><button type="button" class="search-button" onClick=${() => setPalette(true)}><${Icon} name="search" /><span>${t('Search')}</span><kbd>Ctrl K</kbd></button><${NewVersion} /><${ChangeStatus} /></div></aside>
     <div class="content">
     <${PendingBanner} />
     <main class="page page-${route.page}"><${Page} key=${route.page} target=${route.target} query=${route.query} /></main></div></div>
