@@ -55,6 +55,25 @@ difference.
 certificate covers the name and the manager may
 [create DNS records](CERTIFICATES.md#dns-records).
 
+## Other servers
+
+If this manager looks after other servers too, an assistant connected here can
+use them as well: "why is the shop on beta slow?" It needs no key there.
+
+- `list_servers` names this and the other servers and tells how each one does.
+  Every other tool takes the name as `server` (`set_server` as `on_server`);
+  without it the tool works on this server.
+- The level of the key counts on all servers. Give **Apply changes** only if the
+  assistant may do that everywhere.
+- Every server has waiting changes and a trial of its own. Press **Keep it**
+  for the server where the changes were applied. Whether an assistant may keep
+  them is decided by the switch on that server.
+- What an assistant did there is listed on both servers.
+- Programs read the list of tools when they connect. Connect again after adding
+  the first server or removing the last one.
+
+Both managers need a version that knows this.
+
 ## Safety
 
 - The public address leads to a small separate program. Neither the pages nor the

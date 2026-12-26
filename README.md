@@ -78,6 +78,9 @@ a phone.
   with all its included files. Its sites come over with one click, from a
   container (Nginx Proxy Manager too) or from the system.
   [How it works](docs/MOVING.md)
+- **Several servers in one manager.** Connect another server with a one-time code
+  and work with all of them in one place. Each keeps running by itself.
+  [How it works](docs/NODES.md)
 - **Servers**: load balancing, health checks, sticky visitors, draining and
   stopping a server at once.
 - **Entry points**: HTTP, TCP and UDP, HTTP/3, ordered rules by host, path, host
@@ -211,7 +214,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.10.0 bash
+  | sudo RPM_REF=v4.11.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -251,6 +254,7 @@ statistics socket.
 
 ## Documentation
 
+- [Several servers in one manager](docs/NODES.md)
 - [HAProxy, nginx and Caddy: changing, updating, differences](docs/SERVERS.md)
 - [Containers of Docker: following and publishing them](docs/CONTAINERS.md)
 - [Moving in from another nginx, Caddy or HAProxy](docs/MOVING.md)
@@ -461,6 +465,7 @@ An AI assistant you give a key to receives what it asks for, see
 | `app/watch.py`, `app/discovery.py` | Opening sites like a visitor, finding applications |
 | `app/bot.py`, `app/offsite.py` | Telegram bot, encrypted copies |
 | `app/config_parser.py` | Import of an existing configuration |
+| `app/nodes.py`, `app/link.py` | Several servers in one manager, and the protected way between them |
 | `app/release.py` | Telling that a newer version of the manager is out |
 | `app/moving/` | Reading other web servers and moving their sites here |
 | `app/routes/` | HTTP API, one module per area |

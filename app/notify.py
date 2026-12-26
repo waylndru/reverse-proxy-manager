@@ -15,7 +15,7 @@ KEYS = ("notify_telegram_token", "notify_telegram_chat", "notify_webhook", "noti
 EVENTS = {
     "server_down", "server_up", "proxy_down", "proxy_up",
     "certificate_expiring", "certificate_expired", "rolled_back", "rollback_failed", "site_down", "site_up", "copy_failed", "applied",
-    "container_published", "container_refused", "container_lost",
+    "container_published", "container_refused", "container_lost", "node_lost", "node_back",
 }
 TEXT = {
     "en": {
@@ -38,6 +38,8 @@ TEXT = {
         "container_refused": "🟡 The container {subject} asks for an address and cannot get it: {message}",
         "release_available": "🔵 Reverse Proxy Manager {subject} is out, you have {installed}.\n"
                              "What is new: {notes}\n\nTo update, run on the server:\n{command}",
+        "node_lost": "🔴 The server {subject} cannot be reached: {error}",
+        "node_back": "🟢 The server {subject} answers again.",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager can reach this chat.",
     },
@@ -61,6 +63,8 @@ TEXT = {
         "container_refused": "🟡 Контейнер {subject} просит адрес, но получить его не может: {message}",
         "release_available": "🔵 Вышел Reverse Proxy Manager {subject}, у вас стоит {installed}.\n"
                              "Что нового: {notes}\n\nЧтобы обновить, выполните на сервере:\n{command}",
+        "node_lost": "🔴 Нет связи с сервером {subject}: {error}",
+        "node_back": "🟢 Сервер {subject} снова на связи.",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager может писать в этот чат.",
     },
@@ -94,7 +98,9 @@ def message(event: dict, language: str) -> str:
     if language == "ru" and event["kind"] == "rolled_back":
         for english, russian in REASONS_RU.items():
             data["reason"] = str(data.get("reason", "")).replace(english, russian)
-    return template.format_map(_Values(data, subject=event["subject"], engine=engines.LABELS[engines.live()])).strip()
+    engine = engines.LABELS.get(event.get("engine") or engines.live(), "")
+    text = template.format_map(_Values(data, subject=event["subject"], engine=engine)).strip()
+    return f"[{event['node']}] {text}" if event.get("node") else text
 
 
 def _post(url: str, payload: dict) -> None:
@@ -151,6 +157,11 @@ def _enqueue(event: dict) -> None:
             _queue.put_nowait(event)
         except queue.Full:
             pass
+
+
+def pass_on(event: dict) -> None:
+    """News of another server, which has no channel of its own."""
+    _enqueue(event)
 
 
 def _worker() -> None:

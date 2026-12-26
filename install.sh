@@ -13,6 +13,7 @@ SERVER_ARG=""
 WAS_ACTIVE=false
 ENV_TMP=""
 TLS_ARG=""
+MANAGED=false
 BACKUP_DIR=""
 CHANGED=false
 FINISHED=false
@@ -52,6 +53,8 @@ Options:
   --no-tls             Serve the Web UI over plain HTTP
   --server NAME        Web server to manage: haproxy, nginx or caddy (default:
                        haproxy; can be changed later in the Web UI)
+  --managed            Manage this server from another one: asks nothing, uses HTTPS,
+                       needs no owner account and prints a joining code at the end
   --non-interactive    Do not read from the terminal
   --yes, -y            Confirm installation/update
   --help, -h           Show this help
@@ -87,6 +90,10 @@ while (($#)); do
             SERVER_ARG="$2"
             shift 2
             ;;
+        --managed)
+            MANAGED=true
+            shift
+            ;;
         --non-interactive)
             NON_INTERACTIVE=true
             shift
@@ -109,6 +116,12 @@ while (($#)); do
             ;;
     esac
 done
+if [[ "$MANAGED" == true ]]; then
+    [[ "$TLS_ARG" != false ]] || die "--managed needs HTTPS and cannot be used together with --no-tls"
+    NON_INTERACTIVE=true
+    ASSUME_YES=true
+    TLS_ARG=true
+fi
 
 (( EUID == 0 )) || die "run this installer as root (for example: sudo bash install.sh)"
 
@@ -124,7 +137,7 @@ required_files=(
     scripts/reverse-proxy-managerctl
     deploy/reverse-proxy-manager.service deploy/reverse-proxy-manager.sudoers
     LICENSE README.md docs/AUTHENTICATION.md docs/CLI.md docs/LOGGING.md docs/CERTIFICATES.md
-    docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md docs/MOVING.md
+    docs/STORAGE.md docs/SERVERS.md docs/MONITORING.md docs/ACCESS.md docs/MOVING.md docs/NODES.md app/nodes.py app/link.py
 )
 for file in "${required_files[@]}"; do
     [[ -f "$SOURCE_DIR/$file" ]] || die "installation source is incomplete: missing $SOURCE_DIR/$file"
@@ -816,7 +829,12 @@ if [[ "$ACTION" == "Update" ]]; then
     echo "The web server still runs its previous configuration. Open Changes in the Web UI:"
     echo "if this version generates something new, it is shown there and waits for Apply."
 fi
-if [[ "$AUTH_CONFIGURED" == false ]]; then
+if [[ "$AUTH_CONFIGURED" == false && "$MANAGED" == true ]]; then
+    echo
+    echo "There is no owner account here, and the other manager does not need one."
+    echo "To sign in on this server as well, create it:"
+    echo "  sudo reverse-proxy-managerctl user create"
+elif [[ "$AUTH_CONFIGURED" == false ]]; then
     echo
     echo "Authentication is not configured; Web UI access is locked."
     echo "Create the owner account on the server:"
@@ -830,3 +848,15 @@ echo "  journalctl -u reverse-proxy-manager -f"
 echo "  sudo reverse-proxy-managerctl --help"
 echo
 echo "Documentation: $INSTALL_DIR/README.md and $INSTALL_DIR/docs/"
+if [[ "$MANAGED" == true ]]; then
+    echo
+    echo "=== Joining code ==="
+    # The command explains the code by itself, outside of what is caught here.
+    if JOIN_CODE="$(/usr/local/sbin/reverse-proxy-managerctl join-code)"; then
+        echo "The other server must be able to reach port $PORT of this one."
+        printf '\n%s\n\n' "$JOIN_CODE"
+    else
+        echo "WARNING: the manager is installed, but there is no joining code yet. Make one with:" >&2
+        echo "  sudo reverse-proxy-managerctl join-code" >&2
+    fi
+fi

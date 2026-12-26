@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import acme_server, auth, auth_routes, changes, mcp, models, moving, notify, offsite, portal, release, restore, ssl_manager
+from . import acme_server, auth, auth_routes, changes, mcp, models, moving, nodes, notify, offsite, portal, release, restore, ssl_manager
 from .accesslog import access_log
 from .bot import bot
 from .database import SessionLocal, get_db, init_db
@@ -31,6 +31,7 @@ from .routes import (
     engines,
     frontends,
     imports,
+    node_assistant,
     observability,
     passthrough,
     review,
@@ -38,12 +39,13 @@ from .routes import (
     settings,
     tools,
 )
+from .routes import nodes as node_routes
 from .routes import release as release_routes
 from .containers import watch as container_watch
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.10.0")
-mcp.SERVER["version"] = release.installed = app.version
+app = FastAPI(title="Reverse Proxy Manager", version="4.11.0")
+mcp.SERVER["version"] = release.installed = nodes.version = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.include_router(auth_routes.router)
@@ -60,8 +62,10 @@ for module in (
     engines,
     frontends,
     imports,
+    node_assistant,
     observability,
     passthrough,
+    node_routes,
     release_routes,
     review,
     services,
@@ -73,6 +77,9 @@ for module in (
 PUBLIC_API_PATHS = {
     "/api/auth/login",
     "/api/auth/state",
+    # These two take a joining code or tell nothing without a key.
+    "/api/node/pair",
+    "/api/node/proof",
 }
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -120,13 +127,15 @@ async def authentication_and_security(request: Request, call_next):
         response = await _authenticated(request, call_next)
     except OperationalError as exc:
         response = _storage_problem(exc)
-    _security_headers(response, request.url.path)
+    _security_headers(response, request.scope["path"])
     return response
 
 
 def _refused(request: Request) -> JSONResponse | None:
     """Looks at the session, which may have to wait for the database."""
     with SessionLocal() as db:
+        if request.headers.get("authorization", "").lower().startswith(f"bearer {nodes.PREFIX}"):
+            return _another_manager(db, request)
         session = auth.get_valid_session(db, request.cookies.get(auth.SESSION_COOKIE))
         if not session:
             return JSONResponse({"detail": "Authentication required"}, status_code=401)
@@ -139,8 +148,25 @@ def _refused(request: Request) -> JSONResponse | None:
     return None
 
 
+def _another_manager(db, request: Request) -> JSONResponse | None:
+    """A key instead of a session. Browsers do not add it by themselves, so no CSRF token is needed."""
+    controller = nodes.controller_of(db, request.headers["authorization"])
+    if not controller:
+        return JSONResponse({"detail": "Authentication required"}, status_code=401)
+    if not nodes.may_use(request.scope["path"]):
+        return JSONResponse({"detail": "Another manager may not do this"}, status_code=403)
+    client, now = request.client.host if request.client else "", auth.utcnow()
+    if controller.last_ip != client or not controller.last_used_at or (now - controller.last_used_at).total_seconds() > 60:
+        controller.last_ip, controller.last_used_at = client[:64], now
+        db.commit()
+    request.state.user_id = 0  # nobody of the accounts here
+    request.state.controller_id = controller.id
+    request.state.person = nodes.person_at(db, request.headers.get("x-rpm-person", ""))
+    return None
+
+
 async def _authenticated(request: Request, call_next):
-    path = request.url.path
+    path = request.scope["path"]
     protected = (
         (path.startswith("/api/") and path not in PUBLIC_API_PATHS)
         or path.startswith("/docs")
@@ -193,6 +219,7 @@ def startup():
         container_watch.start()
         moving.start()
         release.release_watch.start()
+        nodes.node_watch.start()
 
 
 @app.get("/")

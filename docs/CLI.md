@@ -1,8 +1,8 @@
 # Command-line reference
 
 `reverse-proxy-managerctl` is the root-console administration tool for owner
-accounts, sessions, encrypted copies, the web server and the authentication
-security-event log.
+accounts, sessions, encrypted copies, the web server, joining codes and the
+authentication security-event log.
 
 The installer places it at:
 
@@ -142,6 +142,30 @@ server does not start, the previous one returns and the command fails.
 `--take-over` also stops an nginx, Caddy, Apache or HAProxy service that is not
 run by the manager and holds the ports. See
 [HAProxy, nginx and Caddy](SERVERS.md).
+
+## Joining code
+
+### `join-code`
+
+```bash
+sudo reverse-proxy-managerctl join-code
+```
+
+Prints a code that lets another manager manage this server. Paste it there under
+Servers. It works once and for one hour; a new code replaces the one before.
+Treat it like a password: whoever has it first gets in.
+
+Only the code goes to standard output, the explanation goes to standard error. The
+manager has to run and to be served over HTTPS, and the other server must be able
+to reach its port. An owner account is not needed.
+
+The installer prints such a code at the end when it is started with `--managed`. It
+then asks nothing and switches an installation with plain HTTP to HTTPS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
+  | sudo bash -s -- --managed
+```
 
 ## Session commands
 

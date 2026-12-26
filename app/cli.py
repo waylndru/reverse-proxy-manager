@@ -1,10 +1,13 @@
 import argparse
 import getpass
 import json
+import os
 import sys
 
 from . import auth, models
 from .database import SessionLocal, init_db
+
+SETTINGS = "/etc/default/reverse-proxy-manager"
 
 
 def _visible(text: str) -> str:
@@ -328,6 +331,43 @@ def server_use(args) -> int:
     return 0
 
 
+def _use_service_settings() -> None:
+    """systemd reads the settings for the service only; this process has to do it itself."""
+    try:
+        with open(SETTINGS, encoding="utf-8") as file:
+            lines = [line.strip().partition("=") for line in file]
+    except OSError:
+        return
+    found = {name: value.strip().strip("\"'") for name, _, value in lines}
+    for name in ("PORT", "RPM_HOST", "RPM_TLS"):
+        os.environ.pop(name, None)  # what the shell of root calls PORT is something else
+        if found.get(name):
+            os.environ[name] = found[name]
+
+
+def join_code(_args) -> int:
+    from . import nodes
+
+    _use_service_settings()
+    host = os.environ.get("RPM_HOST", "").strip()
+    address = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    try:
+        nodes.own_fingerprint = nodes._fingerprint_at(address, int(os.environ.get("PORT", "8888")))
+    except (OSError, ValueError):
+        if os.environ.get("RPM_TLS", "").lower() in {"", "1", "true", "yes", "on"}:
+            print("The manager does not answer. Look at: systemctl status reverse-proxy-manager", file=sys.stderr)
+            return 1
+    try:
+        with SessionLocal() as db:
+            code = nodes.invite(db)["code"]
+    except nodes.NodeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(code, flush=True)
+    print("Paste this code in the other manager under Servers. It works once and for one hour.", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reverse-proxy-managerctl",
@@ -343,7 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
     groups = parser.add_subparsers(
         dest="group",
         required=True,
-        metavar="{user,sessions,copy,server,audit}",
+        metavar="{user,sessions,copy,server,join-code,audit}",
     )
 
     user = groups.add_parser(
@@ -446,6 +486,15 @@ def build_parser() -> argparse.ArgumentParser:
     use.add_argument("name", choices=("haproxy", "nginx", "caddy"))
     use.add_argument("--take-over", action="store_true", help="Stop another web server that holds the ports")
     use.set_defaults(handler=server_use)
+
+    groups.add_parser(
+        "join-code",
+        help="Make a code that lets another manager manage this server",
+        description=(
+            "Print a joining code for the other manager, where it is pasted under Servers. "
+            "It works once and for one hour; a new code replaces the one before."
+        ),
+    ).set_defaults(handler=join_code)
 
     audit = groups.add_parser(
         "audit",

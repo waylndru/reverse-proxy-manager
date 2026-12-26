@@ -1,7 +1,7 @@
 // Application shell: sign-in, navigation, change status, command palette.
 import { html, render } from '/static/vendor/preact-htm.js';
 import { useState, useEffect, useRef, Icon, Lamp, Action, Toasts, ConfirmHost, Text, Field, Form, Submit } from './ui.js';
-import { SOURCE, t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied, applyChanges } from './core.js';
+import { SOURCE, t, tn, api, attempt, store, update, useStore, refresh, refreshReview, serverNow, connect, disconnect, addressesOf, ruleLabel, serviceState, lampOf, titleOf, lineStyle, neverApplied, applyChanges, node, openNode } from './core.js';
 import { Overview } from './pages/overview.js';
 import { Services } from './pages/services.js';
 import { Entries } from './pages/entries.js';
@@ -12,13 +12,14 @@ import { Assistants } from './pages/assistants.js';
 import { Certificates } from './pages/certificates.js';
 import { Changes } from './pages/changes.js';
 import { Trace } from './pages/trace.js';
+import { Servers } from './pages/servers.js';
 import { Settings } from './pages/settings.js';
 
 const PAGES = [
   ['overview', 'Map', Overview], ['services', 'Services', Services], ['entries', 'Entry points', Entries],
   ['requests', 'Requests', Requests], ['guard', 'Protection', Guard], ['people', 'People', People], ['assistants', 'Assistants', Assistants],
   ['trace', 'Route check', Trace], ['certificates', 'Certificates', Certificates],
-  ['changes', 'Changes', Changes], ['settings', 'Settings', Settings],
+  ['changes', 'Changes', Changes], ['servers', 'Servers', Servers], ['settings', 'Settings', Settings],
 ];
 
 const readRoute = () => {
@@ -42,7 +43,7 @@ function Login() {
       const { code, ...rest } = form;
       const { user } = await api('/auth/login', 'POST', step === 'code' ? { ...rest, code } : rest);
       update({ user });
-      await start();
+      try { await start(); } catch (problem) { update({ ready: false, failed: problem.message }); setTimeout(boot, 3000); }
     } catch (problem) {
       if (problem.detail?.code === 'second_factor') { if (step === 'code') setError(t('This code does not fit')); setStep('code'); setForm({ ...form, code: '' }); }
       else { setError(problem.status === 401 ? t('Wrong user name or password') : problem.message); if (problem.status === 401) setStep('password'); }
@@ -104,6 +105,15 @@ function NewVersion() {
   return release?.available && html`<a class="new-version" href="#/settings/updates" title=${t('Version {version} is out', { version: release.latest })}><${Icon} name="up" /><span>${t('Version {version} is out', { version: release.latest })}</span></a>`;
 }
 
+/** Which server this tab shows. Not there while there is only one. */
+function Whose() {
+  const { nodes } = store;
+  if (!nodes.length && !node) return null;
+  const list = node && !nodes.some(item => item.id === node.id) ? [node, ...nodes] : nodes;
+  return html`<label class="whose ${node ? 'elsewhere' : ''}"><span class="sr">${t('Server')}</span><select value=${node?.id ?? ''} onChange=${event => openNode(list.find(item => item.id === Number(event.target.value)))}>
+    <option value="">${t('This server')}</option>${list.map(item => html`<option key=${item.id} value=${item.id}>${item.name}${item.ok === false ? ` (${t('no connection')})` : ''}</option>`)}</select><${Icon} name="down" /></label>`;
+}
+
 function Palette({ onClose }) {
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -118,7 +128,9 @@ function Palette({ onClose }) {
     { kind: t('Action'), name: t('Open a port'), run: go('#/services/port') },
     { kind: t('Action'), name: t('Add a remote desktop'), run: go('#/services/rdp') },
     { kind: t('Action'), name: dark ? t('Day colours') : t('Night colours'), run: () => setTheme(dark ? 'light' : 'dark') },
-    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['updates', 'Updates'], ['account', 'Account']].map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
+    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['updates', 'Updates'], ['account', 'Account']].filter(([id]) => !node || !['copies', 'account'].includes(id)).map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
+    ...(node ? [{ kind: t('Server'), name: t('This server'), run: () => openNode(null) }] : []),
+    ...store.nodes.filter(item => item.id !== node?.id).map(item => ({ kind: t('Server'), name: item.name, extra: item.address, run: () => openNode(item) })),
     ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),
     ...store.frontends.map(frontend => ({ kind: t('Entry point'), name: frontend.name, extra: `:${frontend.bind_port}`, run: go(`#/entries/${frontend.id}`) })),
     ...store.certificates.map(certificate => ({ kind: t('Certificate'), name: certificate.domain, extra: certificate.san_domains, run: go('#/certificates') })),
@@ -158,17 +170,17 @@ function Shell() {
   }, []);
   useEffect(() => {
     if (store.user) connect(['requests', 'overview'].includes(route.page));
-    document.title = `${t(PAGES.find(([id]) => id === route.page)[1])} · Reverse Proxy Manager`;
+    document.title = `${t(PAGES.find(([id]) => id === route.page)[1])} · ${node ? node.name : 'Reverse Proxy Manager'}`;
     scrollTo(0, 0);
     const nav = document.querySelector('.rail-side nav');
     const stop = nav?.querySelector('[aria-current]');
     if (stop) nav.scrollLeft = stop.offsetLeft - nav.clientWidth / 2 + stop.offsetWidth / 2;
   }, [route.page, store.user]);
 
-  if (!store.ready) return html`<main class="login">${store.failed && html`<p role="alert">${store.failed}</p>`}</main>`;
+  if (!store.ready) return html`<main class="login">${store.failed && html`<div class="stack"><p role="alert">${store.failed}</p>${node && html`<p><button type="button" class="button" onClick=${() => openNode(null)}>${t('Back to this server')}</button></p>`}</div>`}</main>`;
   if (!store.user) return html`<${Login} /><${Toasts} />`;
   const Page = PAGES.find(([id]) => id === route.page)[2];
-  return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>Reverse Proxy Manager</span></a>
+  return html`<div class="shell"><aside class="rail-side"><a class="brand" href="#/overview"><img src="/static/icon.svg" width="34" height="34" alt="" /><span>Reverse Proxy Manager</span></a><${Whose} />
       <nav aria-label=${t('Main')}>${PAGES.map(([id, name]) => html`<a key=${id} href="#/${id}" aria-current=${id === route.page ? 'page' : undefined}><i></i><span>${t(name)}</span></a>`)}</nav>
       <div class="rail-foot"><button type="button" class="search-button" onClick=${() => setPalette(true)}><${Icon} name="search" /><span>${t('Search')}</span><kbd>Ctrl K</kbd></button><${NewVersion} /><${ChangeStatus} /></div></aside>
     <div class="content">

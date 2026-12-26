@@ -6,9 +6,10 @@ from unittest.mock import patch
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
-from app import assistant, auth, changes, guard, mcp, models, portal, protection, restore, schemas, sitecheck, trace
+from app import assistant, auth, changes, guard, link, main, mcp, models, nodes, portal, protection, restore, schemas, sitecheck, trace
 from app.main import app
 from app.routes import assistants as routes
+from app.routes import node_assistant
 from tests.test_access import DatabaseFixture
 
 META = "io.modelcontextprotocol/"
@@ -425,6 +426,226 @@ class ToolTests(AssistantFixture):
         with patch.object(assistant.metrics, "collector", None):
             answer = self.use(self.key(), "overview")
         self.assertEqual(answer, "The manager could not do this because of an internal error.")
+
+
+class OtherServerTests(AssistantFixture):
+    def setUp(self):
+        super().setUp()
+        for module in (main, node_assistant):
+            patcher = patch.object(module, "SessionLocal", sessionmaker(bind=self.engine))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, name, value in ((assistant.socket, "gethostname", lambda: "alpha"), (nodes.node_watch, "states", {})):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def connect(self, name="beta"):
+        node = models.Node(name=name, address="192.0.2.7", port=8888, fingerprint="f" * 64, token="rpmn_x", created_at=auth.utcnow())
+        self.db.add(node)
+        self.db.commit()
+        return node
+
+    def answering(self, **answer):
+        return patch.object(nodes, "call", return_value={"text": "{}", "failed": False, **answer})
+
+    def ask_as_manager(self, tool, level="apply", token="rpmn_secret", **arguments):
+        """What the other side gets, sent to the real address."""
+        if not self.db.query(models.Controller).count():
+            self.db.add(models.Controller(name="alpha", token_hash=link.digest("rpmn_secret"), created_at=auth.utcnow()))
+            self.db.commit()
+        return self.client.post("/api/node/assistant", headers={"Authorization": f"Bearer {token}"}, json={
+            "tool": tool, "arguments": arguments, "level": level, "name": "Claude",
+        })
+
+    def test_nothing_changes_without_other_servers(self):
+        token = self.key("apply")
+        tools = {tool["name"]: tool for tool in self.post(token, "tools/list").json()["result"]["tools"]}
+        self.assertEqual(set(tools), set(assistant.TOOLS) - {"list_servers"})
+        for name, tool in tools.items():
+            self.assertEqual(tool["inputSchema"], assistant._schema(assistant.TOOLS[name].arguments))
+        self.assertNotIn("other servers", assistant.instructions("apply"))
+        self.assertNotIn("other_servers", self.use(token, "overview"))
+        self.assertIn("Known: none", self.use(token, "list_services", server="beta"))
+
+    def test_every_tool_can_be_used_on_another_server(self):
+        self.connect()
+        tools = {tool["name"]: tool["inputSchema"] for tool in self.post(self.key("apply"), "tools/list").json()["result"]["tools"]}
+        self.assertEqual(tools.pop("list_servers")["properties"], {})
+        for name, schema in tools.items():
+            field = "on_server" if name == "set_server" else "server"
+            self.assertEqual(schema["properties"][field]["type"], "string", name)
+            self.assertNotIn(field, schema.get("required", []))
+        self.assertIn("server", tools["set_server"]["required"])
+        self.assertIn("`list_servers`", assistant.instructions("read"))
+
+    def test_a_call_is_carried_out_there(self):
+        self.connect()
+        token = self.key("apply")
+        with self.answering(text='{"service":"photos"}') as call:
+            self.assertEqual(self.use(token, "publish_site", server=" Beta ", hostname="photos.example.com", target="10.0.0.6:80"), {"service": "photos"})
+            node, method, path, data, wait = call.call_args.args
+            self.assertEqual((node.name, method, path, wait), ("beta", "POST", "/api/node/assistant", assistant.ACT_SECONDS))
+            self.assertEqual(data, {
+                "tool": "publish_site", "level": "apply", "name": "Claude", "arguments": {"hostname": "photos.example.com", "target": "10.0.0.6:80"},
+            })
+            self.use(token, "undo_changes", server="beta")
+            self.use(token, "set_server", on_server="beta", service="wiki", server="main", state="drain")
+            self.assertEqual(call.call_args.args[3]["arguments"], {"service": "wiki", "server": "main", "state": "drain"})
+            self.use(token, "list_services", server="beta")
+            self.assertEqual(call.call_args.args[4], assistant.LOOK_SECONDS)
+        self.assertEqual([event[3]["target"] for event in self.events], ["photos.example.com (beta)", "beta", "wiki (beta)"])
+        self.assertEqual(self.db.query(models.Backend).count(), 1)
+
+    def test_no_session_is_open_while_the_other_server_works(self):
+        self.connect()
+        open_now = []
+
+        class Counted(sessionmaker(bind=self.engine).class_):
+            def __enter__(self):
+                open_now.append(self)
+                return super().__enter__()
+
+            def __exit__(self, *values):
+                open_now.remove(self)
+                return super().__exit__(*values)
+
+        def call(*_values):
+            self.assertEqual(open_now, [])
+            return {"text": "{}", "failed": False}
+
+        with patch.object(assistant, "SessionLocal", lambda: Counted(self.engine)), patch.object(nodes, "call", side_effect=call) as asked:
+            assistant.call(assistant.TOOLS["overview"], {"server": "beta"}, assistant.Caller(1, "Claude", "read", "10.1.1.1"))
+            asked.assert_called_once()
+
+    def test_this_server_is_meant_by_its_name_or_by_none(self):
+        self.connect()
+        with self.answering() as call:
+            for name in ("", None, "alpha", "ALPHA"):
+                self.assertEqual(self.use(self.key(), "list_services", server=name)["services"][0]["name"], "wiki")
+            self.assertIn("Known: beta", self.use(self.key(), "list_services", server="gamma"))
+            self.assertIn("as text", self.use(self.key(), "list_services", server=["beta"]))
+            self.connect("alpha")
+            self.assertIn("both called", self.use(self.key(), "list_services", server="alpha"))
+            call.assert_not_called()
+
+    def test_a_server_that_does_not_answer(self):
+        self.connect()
+
+        def silent(*_values):
+            raise nodes.NodeError("beta: no answer in time") from link.LinkError("no answer in time")
+
+        with patch.object(nodes, "call", side_effect=silent):
+            self.assertEqual(self.use(self.key(), "overview", server="beta"), "beta: no answer in time")
+            self.assertIn("may have been carried out", self.use(self.key("apply"), "undo_changes", server="beta"))
+        with patch.object(nodes, "call", side_effect=nodes.NodeError("beta: error 422")) as call:
+            self.assertEqual(self.use(self.key("apply"), "undo_changes", server="beta"), "beta: error 422")
+            refused = link.LinkError("the connection was refused")
+            refused.__cause__ = ConnectionRefusedError()
+            call.side_effect.__cause__ = refused
+            self.assertEqual(self.use(self.key("apply"), "undo_changes", server="beta"), "beta: error 422")
+        self.assertEqual(self.events, [])
+
+    def test_odd_answers_are_not_passed_on(self):
+        self.connect()
+        for answer in (None, [], {}, {"text": 5, "failed": False}, {"text": "x", "failed": "no"}):
+            with patch.object(nodes, "call", return_value=answer):
+                self.assertIn("cannot be understood", self.use(self.key("apply"), "undo_changes", server="beta"))
+        with self.answering(text="x" * (assistant.MAX_ANSWER + 1)):
+            self.assertIn("too long", self.use(self.key(), "overview", server="beta"))
+        with self.answering(text="bad \ud800", failed=True):
+            self.assertEqual(self.use(self.key(), "overview", server="beta"), "bad ?")
+        self.assertEqual(self.events, [])
+
+    def test_the_level_counts_on_both_sides(self):
+        self.connect()
+        with self.answering() as call:
+            self.assertIn("needs the level", self.use(self.key("read"), "delete_service", server="beta", service="wiki"))
+            call.assert_not_called()
+        answer = self.ask_as_manager("delete_service", "read", service="wiki").json()
+        self.assertTrue(answer["failed"])
+        self.assertIn("needs the level", answer["text"])
+        self.assertEqual(self.ask_as_manager("overview", "owner").status_code, 422)
+        self.assertEqual(self.db.query(models.Backend).count(), 1)
+
+    def test_only_another_manager_may_ask(self):
+        self.assertEqual(self.ask_as_manager("overview", token="rpmn_wrong").status_code, 401)
+        self.assertEqual(self.ask_as_manager("overview", token=self.key("apply")).status_code, 401)
+        request = type("Request", (), {"state": type("State", (), {})()})()
+        with self.assertRaises(routes.HTTPException) as refused:
+            node_assistant.use_tool(schemas.NodeAssistant(tool="overview", arguments={}, level="read", name="x"), request)
+        self.assertEqual(refused.exception.status_code, 403)
+
+    def test_the_other_side_checks_and_notes_by_itself(self):
+        answer = self.ask_as_manager("list_services", service="wiki").json()
+        self.assertEqual((answer["failed"], json.loads(answer["text"])["name"]), (False, "wiki"))
+        self.assertIn("Extra inputs", self.ask_as_manager("change_service", service="wiki", extra_config="x").json()["text"])
+        unknown = self.ask_as_manager("format_disk")
+        self.assertEqual(unknown.status_code, 400)
+        self.assertIn("format_disk", unknown.json()["detail"])
+        with patch.object(assistant, "_review", return_value={"problem": None, "changes": []}):
+            self.assertFalse(self.ask_as_manager("change_service", service="wiki", compression=False).json()["failed"])
+        self.assertEqual(self.events, [("assistant", "info", "Claude (alpha)", {"tool": "change_service", "target": "wiki"})])
+
+    def test_a_call_is_never_passed_on(self):
+        self.connect("gamma")
+        with self.answering() as call:
+            for name in ("gamma", ""):
+                answer = self.ask_as_manager("list_services", server=name).json()
+                self.assertTrue(answer["failed"])
+                self.assertIn("Extra inputs", answer["text"])
+            self.assertTrue(self.ask_as_manager("set_server", on_server="gamma", service="wiki", server="main", state="drain").json()["failed"])
+            self.assertTrue(self.ask_as_manager("list_servers").json()["failed"])
+            self.assertNotIn("gamma", self.ask_as_manager("overview").json()["text"])
+            call.assert_not_called()
+
+    def test_the_owner_there_decides_who_keeps_changes(self):
+        self.connect()
+        with self.answering(text="The owner has to press Keep it.", failed=True) as call:
+            routes.let_assistants_keep(schemas.AssistantsMayKeep(allowed=True), self.db)
+            self.assertIn("The owner has to press", self.use(self.key("apply"), "keep_changes", server="beta"))
+            call.assert_called_once()
+        routes.let_assistants_keep(schemas.AssistantsMayKeep(allowed=False), self.db)
+        self.assertIn("The owner has to press", self.ask_as_manager("keep_changes").json()["text"])
+
+    def test_nobody_of_both_sides_is_blocked(self):
+        self.connect()
+        caller = assistant.Caller(1, "Claude", "apply", "8.8.8.8")
+        self.db.add(models.UserSession(
+            user_id=1, token_hash="x", csrf_token_hash="x", ip_address="9.9.9.9", user_agent="", created_at=auth.utcnow(),
+            last_seen_at=auth.utcnow(), expires_at=auth.utcnow() + timedelta(days=1),
+        ))
+        self.db.commit()
+        with self.answering() as call:
+            for address in ("8.8.8.8", "9.9.9.9"):
+                text, failed = assistant.call(assistant.TOOLS["block_client"], {"server": "beta", "client": address}, caller)
+                self.assertTrue(failed)
+                self.assertIn("belongs to the owner", text)
+            call.assert_not_called()
+            assistant.call(assistant.TOOLS["block_client"], {"server": "beta", "client": "8.8.4.4"}, caller)
+            call.assert_called_once()
+        manager = TestClient(app, base_url="https://testserver", client=("1.1.1.1", 5))
+        with patch.object(self, "client", manager), patch.object(assistant.guard, "block") as block:
+            self.assertIn("belongs to the owner", self.ask_as_manager("block_client", client="1.1.1.1").json()["text"])
+            block.assert_not_called()
+
+    def test_the_servers_and_how_they_do(self):
+        beta, gamma = self.connect(), self.connect("gamma")
+        self.connect("new")
+        nodes.node_watch.states.update({
+            beta.id: {"ok": True, "error": "", "summary": {
+                "version": "4.10.0", "engine": "nginx", "engine_ok": True, "services": 3, "down": ["Shop"], "dirty": True, "pending": False,
+            }},
+            gamma.id: {"ok": False, "error": "no answer in time", "summary": {"down": 5, "engine": {"odd": 1}}},
+        })
+        with patch.object(nodes, "summary", return_value={"engine": "haproxy", "services": 1, "down": [], "version": "4.10.0"}):
+            seen = self.use(self.key(), "list_servers")
+        self.assertEqual((seen["this_server"]["name"], seen["this_server"]["services"]), ("alpha", 1))
+        first, second, third = seen["other_servers"]
+        self.assertEqual((first["name"], first["reachable"], first["down"], first["changes_waiting"]), ("beta", True, ["Shop"], True))
+        self.assertEqual((second["reachable"], second["error"], second["down"], second["engine"]), (False, "no answer in time", [], "{'odd': 1}"))
+        self.assertIsNone(third["reachable"])
+        self.assertEqual([row["name"] for row in self.use(self.key(), "overview")["other_servers"]], ["beta", "gamma", "new"])
 
 
 if __name__ == "__main__":
