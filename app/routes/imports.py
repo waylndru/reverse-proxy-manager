@@ -1,11 +1,11 @@
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from .. import models, schemas, storage
+from .. import changes, models, schemas, storage
 from ..config_parser import parse_haproxy_config, read_current_config, rename_service
 from ..database import get_db
 from ..locks import FRONTEND_WRITE_LOCK
@@ -17,11 +17,12 @@ router = APIRouter()
 
 
 @router.get("/api/import/current")
-def get_current_config():
+def get_current_config(request: Request):
     config = read_current_config()
     if not config:
         raise HTTPException(404, "No existing HAProxy config found at /etc/haproxy/haproxy.cfg")
-    return {"config": config}
+    # The owner may need the passwords for the import, another manager may not see them.
+    return {"config": changes._mask(config) if getattr(request.state, "controller_id", 0) else config}
 
 
 @router.post("/api/import/parse")

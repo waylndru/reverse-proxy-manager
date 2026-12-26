@@ -46,7 +46,7 @@ def _finalize_storage(db: Session, config: str) -> str:
 @router.get("/api/config/generate")
 def generate_config(db: Session = Depends(get_db)):
     config, _state = _generate(db)
-    return {"config": config}
+    return {"config": changes._mask(config)}
 
 
 @router.post("/api/config/validate")
@@ -58,7 +58,7 @@ def validate_config(db: Session = Depends(get_db)):
         valid, policy_message = engines.check_policy(name, config)
         if not valid:
             message = policy_message
-    return {"valid": valid, "message": message, "config": config}
+    return {"valid": valid, "message": message, "config": changes._mask(config)}
 
 
 def _refuse_during_trial() -> None:

@@ -153,7 +153,7 @@ def entry_headers(site: Site, service: Service) -> list[HeaderChange]:
     """Directives of the entry point run before the service, which has the last word on who signed in."""
     own: set[str] = set()
     if service.backend.sso:
-        own |= {name.lower() for name in ("Remote-User", *protection.lookalikes("Remote-User"))}
+        own |= {name.lower() for name in protection.CLAIMS}
     if service.backend.auth_credentials:
         own.add("authorization")
     return [change for change in site.extras.headers if change.side == "response" or change.name.lower() not in own]

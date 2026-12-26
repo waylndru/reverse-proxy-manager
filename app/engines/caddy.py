@@ -252,7 +252,7 @@ class Writer:
         """Ask the manager about every request, the way ``forward_auth`` does."""
         host, port = protection.PORTAL_ADDRESS
         remember = [
-            _route([{"handler": "headers", "request": {"delete": ["Remote-User", *protection.lookalikes("Remote-User")]}}]),
+            _route([{"handler": "headers", "request": {"delete": list(protection.CLAIMS)}}]),
             _route(
                 [{"handler": "headers", "request": {"set": {"Remote-User": ["{http.reverse_proxy.header.Remote-User}"]}}}],
                 [{"not": [{"vars": {"{http.reverse_proxy.header.Remote-User}": [""]}}]}],
@@ -297,6 +297,11 @@ class Writer:
             }}}]))
         if service.asks:
             routes.append(_route(self._check(service)))
+        # Inside such a connection further requests would come past every rule. Browsers do not use it.
+        routes.append(_route(
+            [{"handler": "headers", "request": {"delete": ["Upgrade", "Connection", "Http2-Settings"]}}],
+            [{"header_regexp": {"Upgrade": {"pattern": "(?i)h2c"}}}],
+        ))
         page = service.page
         if page or not in_use(service) and not service.native:
             return [*routes, _route([answer_handler(page or Answer(ALWAYS, 503))])]

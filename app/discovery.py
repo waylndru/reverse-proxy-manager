@@ -109,7 +109,8 @@ def identify(address: str, port: int) -> dict | None:
         try:
             connection = socket.create_connection((address, port), timeout=2)
             if tls:
-                connection = sitecheck._tls_context().wrap_socket(connection)
+                with sitecheck.deadline(connection, 4):
+                    connection = sitecheck._tls_context().wrap_socket(connection)
             client = http.client.HTTPConnection(address, port)
             client.sock = connection
             client.request("GET", "/", headers={"User-Agent": sitecheck.USER_AGENT, "Accept": "text/html"})

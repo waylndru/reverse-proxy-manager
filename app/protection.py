@@ -113,6 +113,17 @@ def lookalikes(*names: str) -> list[str]:
 FORWARDED = ("X-Real-IP", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto")
 
 
+# What other sign-in pages tell an application about its visitor. Here only Remote-User is true.
+IDENTITY = (
+    *(f"Remote-{name}" for name in ("User", "Groups", "Email", "Name")),
+    *(f"X-Forwarded-{name}" for name in ("User", "Email", "Groups", "Preferred-Username", "Access-Token")),
+    *(f"X-Auth-Request-{name}" for name in ("User", "Email", "Groups", "Preferred-Username", "Access-Token")),
+    "X-WebAuth-User", "X-Remote-User",
+)
+CLAIMS = tuple(dict.fromkeys(name for item in IDENTITY for name in (item, *lookalikes(item))))
+CLAIMS_LINE = f"http-request del-header ^({'|'.join(name.lower().replace('-', '[-_]') for name in IDENTITY)})$ -m reg"
+
+
 def _del_lookalikes(*names: str) -> str:
     return f"    http-request del-header ^({'|'.join(lookalikes(*names)).lower()})$ -m reg"
 
@@ -152,8 +163,7 @@ def _sign_in_lines(backend: models.Backend, portal: Portal) -> list[str]:
             f"!{{ var(txn.rpm_user) -m str {backend.sso_users} }}"
         )
     lines += [
-        "    http-request del-header Remote-User",
-        _del_lookalikes("Remote-User"),
+        f"    {CLAIMS_LINE}",
         f"    http-request set-header Remote-User %[var(txn.rpm_user)] if {signed_in}",
     ]
     return lines
@@ -220,8 +230,9 @@ def argument(value: str) -> str:
 
 
 # The path the way applications read it: "%61" is "a", and several slashes are one. A percent
-# sign without a number would make url_dec give up.
+# sign without a number would make url_dec give up, and so would a text that no longer fits its buffer.
 CLEAN_PATH = "var(txn.rpm_path)"
+LONGEST_PATH = 4096
 _ODD_SEGMENT = _quoted(r"(^|[/\\])\.\.?([/\\]|$)")
 
 
@@ -235,8 +246,11 @@ def path_lines(paths: list[str]) -> list[str]:
     return [
         "    http-request set-var(txn.rpm_path) "
         """path,'regsub("%(?![0-9A-Fa-f]{2})",%25,g)',url_dec,'regsub("//+",/,g)'""",
+        # Without a cleaned path no rule would match, and the visitor would end up at a service with fewer checks.
+        f"    http-request deny deny_status 414 if {{ path -m len gt {LONGEST_PATH} }}",
         *([f"    http-request deny deny_status 400 if {{ {CLEAN_PATH} -m reg {_ODD_SEGMENT} }} "
            f"{{ {CLEAN_PATH} -m sub -i -- {parts} }}"] if parts else []),
+        f"    http-request deny deny_status 400 if {{ path -m found }} !{{ {CLEAN_PATH} -m len gt 0 }}",
     ]
 
 

@@ -408,7 +408,7 @@ class UserSession(Base):
 
 
 class LoginThrottle(Base):
-    """Failed logins per client network, never per account."""
+    """Failed logins per client network; wrong codes after a right password also per account."""
 
     __tablename__ = "login_throttles"
 

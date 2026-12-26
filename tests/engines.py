@@ -567,6 +567,7 @@ def raw(lines: list[str], sni: str = "sso.example.com", source: str = "127.0.0.1
     for part in re.findall(rb'\{"server".*?"padding"', data):
         value = json.loads(part.rpartition(b",")[0] + b"}")
         names = {key: item for key, item in value["headers"].items() if key.replace("_", "-") in {"remote-user", "x-real-ip"} and item != "127.0.0.1"}
+        names |= {key: item for key, item in value["headers"].items() if item == "root"}  # claimed by the visitor
         if passes.COOKIE in value["headers"].get("cookie", ""):
             names["cookie"] = passes.COOKIE  # whoever has it could sign in as the visitor
         reached.append(f"{value['server']} {value['path']} {names or ''}".strip())
@@ -588,6 +589,7 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
         tries[f"host {name}"] = ["GET /x HTTP/1.1", f"Host: {value}", end]
     address = ["X-Real-IP: 6.6.6.6", "X_Real_IP: 6.6.6.6", "x_real-ip: 6.6.6.6", "X-Real_IP: 6.6.6.6"]
     spoof = ["Remote-User: root", "REMOTE-USER: root", "Remote_User: root", "remote_user: root", "Remote-User : root"]
+    claims = ["Remote-Groups: root", "remote_email: root", "X-Forwarded-User: root", "X-Auth-Request_Groups: root"]
     tries |= {
         "two hosts": ["GET /x HTTP/1.1", "Host: plain.example.com", host, end],
         "two hosts turned": ["GET /x HTTP/1.1", host, "Host: plain.example.com", end],
@@ -605,7 +607,7 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
             ))
         },
         **{f"rule {path}": [f"GET {path} HTTP/1.1", "Host: app.example.com", end] for path in (
-            "/%61pi/x", "//api/x", "/x/../api/x", "/x/%2e%2e/API/x", "/./api/x", "/api%2fx", "/%2561pi/../api/x", "/%41PI/x", "/%zz/../api/x",
+            "/%61pi/x", "//api/x", "/x/../api/x", "/x/%2e%2e/API/x", "/./api/x", "/api%2fx", "/%2561pi/../api/x", "/%41PI/x", "/%zz/../api/x", "/%61pi/x" + "%" * 5600,
         )},
         **{f"moved into {path}": [f"GET {path} HTTP/1.1", "Host: folder.example.com", end] for path in (
             "/fol.der/a/b?c=/fol.der/", "/fol.der/", "/folxder/a", "/x/fol.der/a",
@@ -614,7 +616,7 @@ def attacks(pass_cookie: str, other_cookie: str) -> dict:
         "two passes turned": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}; {other_cookie}", end],
         "two cookie lines": ["GET /x HTTP/1.1", host, f"Cookie: {other_cookie}", f"Cookie: {pass_cookie}", end],
         "open path as root": ["GET /public/ok HTTP/1.1", host, *spoof[:4], end],
-        "signed in as root": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", *spoof[:4], end],
+        "signed in as root": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", *spoof[:4], *claims, end],
         "header with a blank": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", spoof[4], end],
         "name dropped on the way": ["GET /x HTTP/1.1", host, f"Cookie: {pass_cookie}", "Remote-User: root", "Connection: close, Remote-User"],
         "address made up": ["GET /x HTTP/1.1", "Host: app.example.com", *address, end],

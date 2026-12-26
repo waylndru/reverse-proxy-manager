@@ -587,6 +587,21 @@ class DiscoveryTests(unittest.TestCase):
         threading.Thread(target=loop, daemon=True).start()
         return listener.getsockname()[1]
 
+    def test_a_server_that_sends_a_byte_now_and_then_holds_nobody_up(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def drip():
+                connection, _ = listener.accept()
+                with connection, contextlib.suppress(OSError):
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nX: ")
+                    for _ in range(60):
+                        connection.sendall(b"a")
+                        time.sleep(0.1)
+            threading.Thread(target=drip, daemon=True).start()
+            started = time.monotonic()
+            result = sitecheck.probe("127.0.0.1", listener.getsockname()[1], tls=False, host="a.example.com", timeout=0.4)
+        self.assertEqual(result["error"], "timeout")
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_a_page_is_recognised(self):
         port = self.serve(lambda connection: connection.sendall(
             b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 61\r\n\r\n<html><TITLE lang=en>\n My &amp; home </Title></html>".ljust(110)

@@ -42,6 +42,7 @@ TEXT = {
         "sign_in": "Sign in", "sign_out": "Sign out", "user": "User name", "password": "Password",
         "to": "to open {host}", "wrong": "Wrong user name or password.",
         "locked": "Too many attempts. Try again in {minutes} min.",
+        "busy": "Too many people are signing in at this moment. Try again in a few seconds.",
         "hello": "Hello, {name}", "services": "Your services",
         "nothing": "No service is open to you yet. Ask the owner of this server.",
         "loop": "The service did not accept your sign-in. Open it again or sign out and back in.",
@@ -55,6 +56,7 @@ TEXT = {
         "sign_in": "Войти", "sign_out": "Выйти", "user": "Имя пользователя", "password": "Пароль",
         "to": "чтобы открыть {host}", "wrong": "Неверное имя или пароль.",
         "locked": "Слишком много попыток. Попробуйте через {minutes} мин.",
+        "busy": "Сейчас входит слишком много людей. Попробуйте через несколько секунд.",
         "hello": "Здравствуйте, {name}", "services": "Ваши сервисы",
         "nothing": "Вам пока не открыт ни один сервис. Обратитесь к владельцу сервера.",
         "loop": "Сервис не принял ваш вход. Откройте его ещё раз или выйдите и войдите заново.",
@@ -258,7 +260,10 @@ def _login(request: Request, form: dict[str, str]) -> Response:
         target = _target(portal, form.get("to", ""))
         username, address = form.get("username", "").strip().lower()[:64], _client(request)
         agent = request.headers.get("user-agent", "")
-        user = auth.authenticate_portal_user(db, username, form.get("password", "")[:128], address, agent)
+        try:
+            user = auth.authenticate_portal_user(db, username, form.get("password", "")[:128], address, agent)
+        except auth.Busy:
+            return _login_page(request, portal, target, text["busy"], username, 503)
         if user is None:
             until = auth.active_lock_until(db, address, "portal ")
             if until:
@@ -304,26 +309,28 @@ def _logout(request: Request) -> Response:
 
 
 _passwords: dict[bytes, float] = {}
-_password_lock = threading.Lock()
+_password_turn = auth.Turn(waiting=16)
+_NOBODY = {"username": "", "hash": "$6$nobody$" + "." * 86}
 
 
-def _password_matches(credentials: list[dict], header: str) -> bool:
+def _password_matches(credentials: list[dict], header: str, client: str = "") -> bool:
     """HTTP Basic. Hashing is slow on purpose, so a correct answer is remembered."""
     try:
         scheme, _, value = header.partition(" ")
         username, separator, password = base64.b64decode(value, validate=True).decode("utf-8").partition(":")
     except ValueError:
         return False
-    item = next((entry for entry in credentials if entry["username"] == username), None)
-    if scheme.lower() != "basic" or not separator or item is None:
+    item = next((entry for entry in credentials if entry["username"] == username), _NOBODY)
+    if scheme.lower() != "basic" or not separator:
         return False
     key = hashlib.sha256(f"{item['hash']}\0{username}\0{password}".encode()).digest()
     if _passwords.get(key, 0) > time.monotonic():  # must not wait for the wrong ones of strangers
         return True
-    with _password_lock:
+    with _password_turn.of(client):
         if _passwords.get(key, 0) > time.monotonic():
             return True
-        if not protection.verify_password(password, item["hash"]):
+        # A name nobody has takes as long as one that exists.
+        if not protection.verify_password(password, item["hash"]) or item is _NOBODY:
             return False
         if len(_passwords) > 1000:
             _passwords.clear()
@@ -363,7 +370,11 @@ def _check(request: Request) -> Response:
         if username:
             answer["Remote-User"] = username
     credentials = json.loads(backend.get("auth_users") or "[]")
-    if credentials and not _password_matches(credentials, headers.get("authorization", "")):
+    try:
+        entered = not credentials or _password_matches(credentials, headers.get("authorization", ""), _client(request))
+    except auth.Busy:  # "wrong" would make programs forget a good password
+        return Response(status_code=503, headers={"Retry-After": "2"})
+    if not entered:
         return Response(status_code=401, headers={"WWW-Authenticate": f'Basic realm="{backend["name"]}"'})
     return Response(status_code=204, headers=answer)
 

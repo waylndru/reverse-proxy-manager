@@ -23,6 +23,7 @@ backend app
     http-request set-var(txn.rpm_pass) req.cook(rpm_pass)
     http-request deny deny_status 401 if !{{ var(txn.rpm_ok) -m bool }}
     http-request del-header Remote-User
+    {protection.CLAIMS_LINE}
     http-request set-header X-Kept 1
     server one 10.0.0.1:80
 """)

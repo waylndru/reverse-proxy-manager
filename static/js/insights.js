@@ -15,6 +15,7 @@ const FINDINGS = {
   service_silent: ['{service} opens with an error', 'The server is reachable, but visitors get no answer.'],
   service_slow: ['{service} is slower than usual', 'It answers in {now}, usually in {before}.'],
   portal_without_entry: ['{host} cannot open', 'It needs an entry point with HTTPS.'],
+  pass_goes_through: ['{domain} receives the passes of your people', 'Its traffic goes to {service} undecrypted, and browsers send the pass to every name inside {portal}. Whoever runs that server could sign in as them.'],
   blocking_inactive: ['Blocking is not active yet', 'Apply the configuration once so that {engine} learns to turn clients away.'],
   service_unused: ['Nothing leads to {service}', 'Add an address to it or delete it.'],
   maintenance_on: ['{service} is closed for maintenance', 'Visitors see the maintenance page.'],

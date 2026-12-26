@@ -7,7 +7,10 @@ from sqlalchemy.orm import sessionmaker, DeclarativeBase
 
 from .migrations import run_migrations
 
-engine = create_engine("sqlite:///data/reverse_proxy_manager.db", connect_args={"check_same_thread": False})
+engine = create_engine(
+    "sqlite:///data/reverse_proxy_manager.db", connect_args={"check_same_thread": False},
+    max_overflow=60,  # more than there are threads, so nobody waits for those who ask the network
+)
 SessionLocal = sessionmaker(bind=engine)
 
 

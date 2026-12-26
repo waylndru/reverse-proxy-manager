@@ -80,6 +80,9 @@ def place(container: dict, port: int) -> tuple[str, int] | None:
     return (own, port) if own else None
 
 
+refused: set[tuple[str, int]] = set()  # addresses that turned out to be the manager itself
+
+
 def resolve(link: str, found: list[dict] | None = None, current: tuple[str, int] | None = None) -> tuple[str, int] | None:
     """Where ``name:port`` is now. None when it does not run, and then nothing should change.
 
@@ -91,7 +94,8 @@ def resolve(link: str, found: list[dict] | None = None, current: tuple[str, int]
         return None
     for container in (listed() if found is None else found) or []:
         if container["name"] == name and container["running"]:
-            return place(container, int(port))
+            now = place(container, int(port))
+            return NOWHERE if now in refused and now != current else now
     for container in (listed() if found is None else found) or []:
         if current and container["running"] and (
             current[0] in container["networks"].values() or current in places(container).values()

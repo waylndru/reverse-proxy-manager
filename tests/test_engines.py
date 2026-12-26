@@ -162,6 +162,30 @@ class GeneratedConfigTests(ServiceFixture):
         self.assertIn("proxy_set_header Remote-User $rpm_user;", self.text("nginx"))
         self.assertNotIn("root", self.text("nginx").replace("root /var/empty", ""))
         self.assertNotIn('"root"', self.text("caddy"))
+        # Nor may a visitor claim what other sign-in pages tell about people.
+        self.assertIn('proxy_set_header Remote_Groups "";', self.text("nginx"))
+        self.assertIn('"X-Auth-Request-Email"', self.text("caddy"))
+        line = next(line for line in self.text("haproxy").splitlines() if "remote[-_]groups" in line)
+        found = re.search(r"del-header (\S+) -m reg", line)[1]
+        for name in protection.CLAIMS:
+            self.assertTrue(re.fullmatch(found, name.lower()), name)
+        self.assertFalse(re.fullmatch(found, "x-forwarded-for"))
+
+    def test_nginx_goes_by_one_name_and_opens_no_second_way_in(self):
+        self.settings(portal_host="login.example.com", portal_domain="example.com")
+        self.web.ssl_enabled, self.web.ssl_cert = True, models.Certificate(
+            domain="*.example.com", san_domains="example.com", cert_type="custom", cert_path="", key_path="",
+            combined_path=f"{helper.CERT_DIR}/one/combined.pem",
+        )
+        self.db.commit()
+        text = engines.generate(self.db, "nginx")
+        self.assertIn("proxy_set_header Host $host;", text)  # the page for signing in never sees a name made up
+        self.assertEqual(text.count("if ($rpm_two_names)"), text.count("server_name "))
+        self.assertIn("~*h2c '';", text)
+        self.assertIn('"(?i)h2c"', engines.generate(self.db, "caddy"))
+        pattern = re.search(r'"(~\*\^\(.*?)" 0;', text)[1][2:]
+        for names, same in {"a.example.com a.example.com:443": True, "a.example.com A.example.com.": True, "a.example.com b.example.com": False, "a.example.com a.example.com.evil": False}.items():
+            self.assertEqual(bool(re.search(pattern, names, re.I)), same, names)
 
     def test_the_last_change_of_a_response_header_wins_on_caddy(self):
         changes_ = extras.translate(
@@ -188,6 +212,12 @@ class GeneratedConfigTests(ServiceFixture):
             self.assertEqual(bool(odd.search(path)), expected, path)
         self.assertIn('location ~* "^/+api/+п"', self.text("nginx"))
         self.assertIn('"/api/п*"', self.text("caddy"))
+
+    def test_a_path_too_long_to_be_cleaned_is_refused(self):
+        self.rule(self.api, "/admin", "path_prefix", "shop.example.com")
+        text = self.text("haproxy")
+        self.assertIn("deny_status 414 if { path -m len gt 4096 }", text)
+        self.assertIn("deny_status 400 if { path -m found } !{ var(txn.rpm_path) -m len gt 0 }", text)
 
     def test_without_rules_by_path_nothing_is_added(self):
         self.assertNotIn("rpm_path", self.text("haproxy"))
