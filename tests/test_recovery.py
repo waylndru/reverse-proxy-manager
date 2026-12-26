@@ -347,7 +347,7 @@ class InstallationTests(InstallationFixture):
 class EventLoopTests(unittest.TestCase):
     def test_the_session_is_not_looked_up_on_the_event_loop(self):
         threads = []
-        request = Mock(url=Mock(path="/api/services"), cookies={}, method="GET")
+        request = Mock(scope={"path": "/api/services"}, headers={}, cookies={}, method="GET")
 
         async def ask():
             with patch.object(main.auth, "get_valid_session", side_effect=lambda *_: threads.append(threading.get_ident())):

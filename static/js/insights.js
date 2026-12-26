@@ -55,6 +55,8 @@ const EVENTS = {
   container_moved: '{subject} follows its container {container} to {address}', container_published: '{subject} published for the container {container}: {address}',
   container_lost: '{subject} answers with an error: container {container} does not run, and another one has its address',
   container_changed: '{subject} changed after its container {container}', container_refused: 'Container {subject} cannot get its address: {message}',
+  node_added: 'Server {subject} connected', node_removed: 'Server {subject} disconnected', node_lost: 'No connection to the server {subject}: {error}', node_back: 'The server {subject} answers again',
+  controller_added: 'The manager {subject} may manage this server now', controller_removed: 'The manager {subject} may no longer manage this server',
   release_available: 'Version {subject} of the manager is out',
   key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
 };
@@ -67,7 +69,11 @@ const DONE = {
 const STATES = { ready: 'work', drain: 'draining', maint: 'maintenance' };
 export function describeEvent(event) {
   const values = { ...event.data, subject: event.subject };
-  if (event.kind === 'assistant') return t(DONE[values.tool] || values.tool, values);
+  if (event.kind === 'assistant') {
+    const text = DONE[values.tool] || values.tool;
+    // Without a place in the text the target is the other server on which it was done.
+    return t(text, values) + (values.target && !text.includes('{target}') ? ` (${values.target})` : '');
+  }
   // The server that ran then, not the one of today.
   if (event.kind === 'proxy_down' || event.kind === 'proxy_up') values.engine = engineName(event.subject);
   if (values.state) values.state = t(STATES[values.state] || values.state);

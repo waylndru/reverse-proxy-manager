@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
-from app import auth, bot, discovery, engines, guard, journal, models, notify, offsite, passes, portal, protection, qr, storage, totp, watch
+from app import auth, bot, discovery, engines, guard, journal, models, nodes, notify, offsite, passes, portal, protection, qr, storage, totp, watch
 
 
 class DatabaseFixture(unittest.TestCase):
@@ -306,6 +306,24 @@ class BotTests(DatabaseFixture):
             call.assert_not_called()
             bot.Bot().handle({"update_id": 2, "message": {"chat": {"id": 42}, "text": "/help"}}, settings)
             self.assertIn("/status", call.call_args.args[2]["text"])
+
+    def test_the_other_servers_have_a_line_each(self):
+        with patch.object(bot, "status_text", return_value="fine"), patch.object(nodes.node_watch, "states", {}) as states:
+            self.assertEqual(bot.answer(self.db, "/status", bot.TEXT["en"])[0], "fine")
+            for number, name in enumerate(("a", "b", "c", "d", "e"), 1):
+                self.db.add(models.Node(id=number, name=name, address="192.0.2.7", port=8888, fingerprint="f", token="t", created_at=auth.utcnow()))
+            self.db.commit()
+            states.update({
+                1: {"ok": True, "summary": {"engine_ok": True, "down": []}},
+                2: {"ok": True, "summary": {"engine_ok": True, "down": ["Wiki", "Shop", "Mail", "Chat"]}},
+                3: {"ok": True, "summary": {"engine_ok": False, "down": 5}},
+                4: {"ok": False, "summary": None, "error": "no answer in time"},
+            })
+            self.assertEqual(bot.answer(self.db, "/status", bot.TEXT["en"])[0].splitlines(), [
+                "fine", "", "🟢 a: works", "🔴 b: not working: Wiki, Shop, Mail +1", "🔴 c: the web server does not respond",
+                "🔴 d: cannot be reached", "⚪ e: not asked yet",
+            ])
+            self.assertIn("🔴 d: нет связи", bot.answer(self.db, "/status", bot.TEXT["ru"])[0])
 
     def test_maintenance_refuses_to_apply_foreign_changes(self):
         self.db.add(models.Backend(id=1, name="shop", mode="http", enabled=True))

@@ -46,7 +46,8 @@ def update_guard(body: schemas.GuardSettings, db: Session = Depends(get_db)):
 def block_client(body: schemas.BlockRequest, request: Request, db: Session = Depends(get_db)):
     try:
         address = guard.client_key(body.address)
-        own = guard.client_key(request.client.host) if request.client else ""
+        own = getattr(request.state, "person", "") or (request.client.host if request.client else "")
+        own = guard.client_key(own) if own else ""
     except ValueError as exc:
         raise HTTPException(400, "This is not an IP address") from exc
     value = ipaddress.ip_address(address)

@@ -1,5 +1,5 @@
 import { html, useState, useEffect, Icon, Button, Field, Text, Select, Switch, Segmented, Dialog, Note, Copy, useLoad, confirmAction, Failed, Form, Submit } from '../ui.js';
-import { t, api, attempt, refresh, dateTime, dateOnly } from '../core.js';
+import { t, api, attempt, refresh, dateTime, dateOnly, node } from '../core.js';
 import { describeEvent } from '../insights.js';
 
 const LEVELS = () => [
@@ -13,7 +13,7 @@ const TOOLS = {
   probe_application: 'try an application in your network', publish_site: 'publish a web site', publish_port: 'open a port', publish_remote_desktop: 'add a remote desktop', add_address: 'add an address',
   remove_address: 'remove an address', change_service: 'change a service', delete_service: 'delete a service', change_entry_point: 'change an entry point', discard_changes: 'discard what is prepared',
   apply_changes: 'apply on trial', keep_changes: 'keep the changes, if you allow it', undo_changes: 'undo the trial', block_client: 'block a visitor', unblock_client: 'let a visitor in', set_server: 'pause a server',
-  list_containers: 'containers on this server', list_dns_records: 'DNS records', create_dns_record: 'create a DNS record', delete_dns_record: 'delete a DNS record',
+  list_servers: 'other servers', list_containers: 'containers on this server', list_dns_records: 'DNS records', create_dns_record: 'create a DNS record', delete_dns_record: 'delete a DNS record',
 };
 const quote = text => `"${text}"`;
 
@@ -62,6 +62,11 @@ export function Assistants() {
   };
   const letKeep = async allowed => { await attempt(() => api('/assistants/keep', 'PUT', { allowed }), t('Saved')); reload(); };
   const remove = async key => { if (await confirmAction({ title: t('Delete {name}?', { name: key.name }), text: t('The program that uses this key loses access at once.'), action: t('Delete') }) && await attempt(() => api(`/assistants/keys/${key.id}`, 'DELETE'), t('Deleted'))) reload(); };
+  // Keys stay where they were made: one made here from outside would outlive the right to manage this server.
+  if (node) return html`${head}
+    <section class="plate stack"><p>${t('Assistants connect to your main manager and name this server when they mean it. Keys and the public address are set up there.')}</p>
+      <${Switch} checked=${data.may_keep} onChange=${letKeep} label=${t('May keep changes without you')} hint=${t('Then a key that applies changes can also press Keep it. If the assistant is wrong, nothing returns by itself.')} /></section>
+    <section class="plate"><h2>${t('What it did')}</h2>${data.actions.length ? html`<ul class="rows">${data.actions.map(event => html`<li key=${event.id}><div><b>${describeEvent(event)}</b><span>${event.subject}</span></div><span class="when">${dateTime(event.ts)}</span></li>`)}</ul>` : html`<p class="muted">${t('Everything an assistant prepares or applies appears here.')}</p>`}</section>`;
   return html`${head}
     <div class="columns even"><section class="plate"><div class="plate-head"><h2>${t('Keys')}</h2><${Button} icon="plus" onClick=${() => setDialog(true)}>${t('New key')}<//></div>
         ${data.keys.length ? html`<ul class="rows">${data.keys.map(key => html`<li key=${key.id}><div><b>${key.name}</b><span>${names[key.level]}, ${key.expired ? t('expired') : key.expires_at ? t('until {date}', { date: dateOnly(key.expires_at) }) : t('until I delete it')}</span>

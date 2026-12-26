@@ -479,6 +479,36 @@ class RevokedPortalSession(Base):
     expires_at = Column(DateTime, nullable=False)
 
 
+class Node(Base):
+    """Another server whose manager is used from here."""
+
+    __tablename__ = "nodes"
+    __table_args__ = {"sqlite_autoincrement": True}  # an open page must never mean a later server
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(80), nullable=False)
+    address = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    token = Column(String(100), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    last_event = Column(Integer, nullable=True)
+
+
+class Controller(Base):
+    """Another manager that may use this one. Only a digest of its key is stored."""
+
+    __tablename__ = "controllers"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(80), nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False)
+    last_used_at = Column(DateTime, nullable=True)
+    last_ip = Column(String(64), nullable=False, default="")
+
+
 class AccessKey(Base):
     """Lets an AI assistant in. Only a digest is stored, so a key is shown once."""
 

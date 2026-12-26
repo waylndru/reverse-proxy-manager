@@ -65,6 +65,37 @@ class InstallerTests(ScriptFixture):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.log.read_text().strip(), f"{address}healthz")
 
+    def options(self, *options: str) -> subprocess.CompletedProcess:
+        return self.bash(
+            f"set -- {' '.join(options)}\n" + between('PORT_ARG=""\n', "BACKUP_DIR=") + function("die")
+            + between("while (($#)); do", "(( EUID == 0 ))") + 'echo "$NON_INTERACTIVE $ASSUME_YES $TLS_ARG $MANAGED"'
+        )
+
+    def test_a_managed_server_asks_nothing_and_uses_https(self):
+        self.assertEqual(self.options("--port", "9000").stdout, "false false  false\n")
+        for options in (("--managed",), ("--tls", "--managed", "--yes")):
+            self.assertEqual(self.options(*options).stdout, "true true true true\n")
+        for options in (("--managed", "--no-tls"), ("--no-tls", "--managed")):
+            result = self.options(*options)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("--no-tls", result.stderr)
+
+    def test_the_joining_code_comes_last_and_may_fail(self):
+        block = INSTALL[INSTALL.index('if [[ "$MANAGED" == true ]]; then\n    echo\n'):]
+        command = self.root / "ctl"
+        command.touch(mode=0o755)
+        block = block.replace("/usr/local/sbin/reverse-proxy-managerctl", str(command))
+        for managed, body, end in (
+            ("true", "echo rpm1.abc; echo why >&2", "\n\nrpm1.abc\n\n"),
+            ("true", "echo reason >&2; exit 1", "=== Joining code ===\n"),
+            ("false", "echo rpm1.abc", ""),
+        ):
+            command.write_text(f"#!/bin/bash\n{body}\n")
+            result = self.bash(f"PORT=8888\nMANAGED={managed}\n{block}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.endswith(end) if end else not result.stdout, result.stdout)
+            self.assertEqual("sudo reverse-proxy-managerctl join-code" in result.stderr, "reason" in body)
+
     def test_what_counts_as_an_update(self):
         block = between('ACTION="Install"\n', 'EXISTING_TLS=""').replace(
             "/etc/systemd/system/", f"{self.root}/units/"
@@ -205,6 +236,18 @@ class BootstrapTests(ScriptFixture):
             (f"200 {page}/tag/v9.8.7", "v9.8.7"), (f"200 {page}", "main"), (f"404 {page}/latest", "main"),
         ):
             self.assertIn(f"({ref})...", self.run_with(answer).stdout)
+
+    def test_the_options_reach_the_installer(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "install.sh").write_text('echo "options: $*"\n')
+        self.bash("tar -czf archive.tar.gz source")
+        script = (ROOT / "bootstrap.sh").read_text(encoding="utf-8").replace("(( EUID == 0 ))", "true")
+        result = self.bash(
+            "unset GH_TOKEN RPM_REPO\nRPM_REF=main\nset -- --managed --port 9000\n"
+            f'curl() {{ cp {self.root}/archive.tar.gz "${{@: -1}}"; }}\n{script}'
+        )
+        self.assertIn("options: --managed --port 9000\n", result.stdout, result.stderr)
 
     def test_a_failure_does_not_lead_to_unreleased_code(self):
         for answer in ("000 https://github.com/", "503 https://github.com/", ""):

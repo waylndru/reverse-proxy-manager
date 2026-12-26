@@ -65,7 +65,7 @@ const listeners = new Set();
 export const store = {
   ready: false, user: null, configured: true,
   frontends: [], backends: [], passthrough: [], certificates: [], certificateSets: [],
-  changes: null, insights: [], release: null, live: null, requests: [], events: [],
+  changes: null, insights: [], release: null, nodes: [], live: null, requests: [], events: [],
   connected: true, toasts: [], applying: false, applied: null,
 };
 export function update(values) {
@@ -90,6 +90,19 @@ export function toast(message, kind = 'ok') {
 export const dismissToast = id => update({ toasts: store.toasts.filter(item => item.id !== id) });
 
 // ---- API ----
+const NODE = 'rpm.node';
+/** The server whose manager this tab shows; null is the one the page came from. Each tab has its own. */
+export const node = (() => { try { return JSON.parse(sessionStorage.getItem(NODE)); } catch { return null; } })();
+/** Everything on the page belongs to one server, so another one begins with a fresh page. */
+export function openNode(server) {
+  if (server) sessionStorage.setItem(NODE, JSON.stringify({ id: server.id, name: server.name, address: server.address, port: server.port }));
+  else sessionStorage.removeItem(NODE);
+  location.hash = '#/overview';
+  location.reload();
+}
+// The person, and the list of servers, belong to the manager that was opened.
+const HERE = /^\/(auth|account|nodes|controllers)([/?]|$)/;
+export const apiPath = path => (node && !HERE.test(path) ? `/api/at/${node.id}${path}` : `/api${path}`);
 const cookie = name => document.cookie.split('; ').find(item => item.startsWith(`${name}=`))?.slice(name.length + 1) || '';
 function readableError(detail, status) {
   if (typeof detail === 'string') return detail;
@@ -116,11 +129,12 @@ export async function api(path, method = 'GET', body) {
   }
   let response;
   try {
-    response = await fetch(`/api${path}`, options);
+    response = await fetch(apiPath(path), options);
   } catch {
     throw new Error(t('The manager does not answer. Check that its service is running.'));
   }
-  const date = Date.parse(response.headers.get('Date'));
+  // Of the server that is shown: its deadlines are told by its own clock.
+  const date = Date.parse(response.headers.get(node ? 'X-Server-Date' : 'Date'));
   // The header knows whole seconds only, so a small difference means nothing.
   if (date) clockError = Math.abs(date - Date.now()) < 2000 ? 0 : date - Date.now();
   const data = await response.json().catch(() => null);
@@ -197,8 +211,8 @@ const loadSaved = async () => {
   return { frontends, backends, passthrough, certificates, certificateSets };
 };
 const loadReview = async () => {
-  const [changes, insights, release] = await Promise.all([api('/changes'), api('/insights'), api('/release')]);
-  return { changes, insights, release };
+  const [changes, insights, release, { nodes }] = await Promise.all([api('/changes'), api('/insights'), api('/release'), api('/nodes').catch(() => ({ nodes: store.nodes }))]);
+  return { changes, insights, release, nodes };
 };
 export const refreshReview = () => latest('review', loadReview);
 export async function refresh() {
@@ -256,7 +270,7 @@ export function connect(requests = streamRequests) {
   if (stream && stream.readyState !== EventSource.CLOSED && requests === streamRequests) return;
   stream?.close();
   streamRequests = requests;
-  const source = stream = new EventSource(`/api/live/stream?requests=${requests}`);
+  const source = stream = new EventSource(apiPath(`/live/stream?requests=${requests}`));
   stream.onopen = () => {
     clearTimeout(silence); silence = null;
     update({ connected: true });

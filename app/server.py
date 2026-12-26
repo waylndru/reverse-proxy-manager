@@ -11,10 +11,12 @@ Environment (see /etc/default/reverse-proxy-manager):
                        throttling relies on the client address
 """
 
+import hashlib
 import ipaddress
 import os
 import re
 import socket
+import ssl
 import subprocess
 import tempfile
 from datetime import timedelta
@@ -22,7 +24,7 @@ from pathlib import Path
 
 import uvicorn
 
-from . import auth, ssl_manager
+from . import auth, nodes, ssl_manager
 from .routes import observability
 
 TLS_DIR = ssl_manager.DATA_DIR / "tls"
@@ -96,6 +98,11 @@ def server_options() -> dict:
         if not cert:
             cert, key = map(str, ensure_certificate())
         options.update(ssl_certfile=cert, ssl_keyfile=key)
+        # The first certificate of the file is the one that is shown.
+        first = ssl.PEM_cert_to_DER_cert(re.search(
+            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", Path(cert).read_text(encoding="utf-8"), re.DOTALL,
+        )[0])
+        nodes.own_fingerprint = hashlib.sha256(first).hexdigest()
     return options
 
 

@@ -8,7 +8,7 @@ import urllib.request
 
 from sqlalchemy.orm import Session
 
-from . import changes, journal, models, notify, portal, runtime
+from . import changes, journal, models, nodes, notify, portal, runtime
 from .database import SessionLocal
 from .locks import FRONTEND_WRITE_LOCK
 from .metrics import collector
@@ -20,6 +20,8 @@ TEXT = {
     "en": {
         "help": "What I can do:\n/status – what works and what does not\n/services – close a service for maintenance or open it\n/blocked – who is turned away\n/undo – bring the previous configuration back",
         "all_good": "🟢 All {n} services work.", "bad": "🔴 Not working:", "traffic": "{rps} requests per second, {sessions} connections.",
+        "node_good": "🟢 {name}: works", "node_bad": "🔴 {name}: not working: {down}", "node_silent": "🔴 {name}: the web server does not respond",
+        "node_lost": "🔴 {name}: cannot be reached", "node_new": "⚪ {name}: not asked yet",
         "no_server": "🔴 The web server does not respond.", "pick": "Choose a service:", "closed": "closed",
         "blocked": "Turned away now: {n}.", "nobody": "Nobody is blocked.",
         "kept": "The new configuration stays.", "undone": "The previous configuration is back.",
@@ -34,6 +36,8 @@ TEXT = {
     "ru": {
         "help": "Что я умею:\n/status – что работает, а что нет\n/services – закрыть сервис на обслуживание или открыть\n/blocked – кого не пускаем\n/undo – вернуть прежнюю конфигурацию",
         "all_good": "🟢 Работают все сервисы: {n}.", "bad": "🔴 Не работает:", "traffic": "{rps} запросов в секунду, {sessions} подключений.",
+        "node_good": "🟢 {name}: работает", "node_bad": "🔴 {name}: не работает: {down}", "node_silent": "🔴 {name}: веб-сервер не отвечает",
+        "node_lost": "🔴 {name}: нет связи", "node_new": "⚪ {name}: ещё не опрошен",
         "no_server": "🔴 Веб-сервер не отвечает.", "pick": "Выберите сервис:", "closed": "закрыт",
         "blocked": "Сейчас заблокировано: {n}.", "nobody": "Никто не заблокирован.",
         "kept": "Новая конфигурация остаётся.", "undone": "Прежняя конфигурация возвращена.",
@@ -91,6 +95,24 @@ def status_text(db: Session, text: dict) -> str:
     return f"{head}\n{traffic}"
 
 
+def nodes_text(db: Session, text: dict) -> str:
+    """A line for each of the other servers."""
+    lines = []
+    for node in db.query(models.Node).order_by(models.Node.name):
+        state = nodes.describe(node)
+        seen = state["summary"] if isinstance(state["summary"], dict) else {}
+        down = seen.get("down") if isinstance(seen.get("down"), list) else []
+        if not state["ok"]:
+            kind = "node_new" if state["ok"] is None else "node_lost"
+        elif not seen.get("engine_ok"):
+            kind = "node_silent"
+        else:
+            kind = "node_bad" if down else "node_good"
+        names = ", ".join(str(name)[:40] for name in down[:3]) + (f" +{len(down) - 3}" if len(down) > 3 else "")
+        lines.append(text[kind].format(name=node.name, down=names))
+    return "\n".join(lines)
+
+
 def set_maintenance(db: Session, backend: models.Backend, closed: bool, text: dict) -> str:
     # Nobody may prepare anything between the look and the apply.
     with FRONTEND_WRITE_LOCK:
@@ -115,7 +137,9 @@ def answer(db: Session, words: str, text: dict) -> tuple[str, dict | None]:
     command, _, argument = words.strip().partition(" ")
     command = command.lstrip("/").partition("@")[0].lower()
     if command == "status":
-        return status_text(db, text), None
+        others = nodes_text(db, text)
+        # Telegram refuses messages of more than 4096 characters.
+        return f"{status_text(db, text)}\n\n{others}"[:4000] if others else status_text(db, text), None
     if command == "services":
         rows = [
             [(f"{'⏸ ' if backend.maintenance else ''}{_name(backend)}", f"service {backend.id}")]

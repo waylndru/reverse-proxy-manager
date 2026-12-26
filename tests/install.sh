@@ -235,9 +235,16 @@ bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
 healthy http
 data_kept http
 
+step "A server for another manager gets HTTPS and a joining code"
+bash "$SOURCE/install.sh" --managed > "$WORK/log"
+healthy https
+data_kept https
+grep -q '^rpm1\.' "$WORK/log"
+[[ "$(reverse-proxy-managerctl join-code)" == rpm1.* ]]
+
 step "A listen address of its own is not mistaken for a failure"
 echo 'RPM_HOST=127.0.0.2' >> /etc/default/reverse-proxy-manager
-bash "$SOURCE/install.sh" --non-interactive --yes > /dev/null
+bash "$SOURCE/install.sh" --non-interactive --yes --no-tls > /dev/null
 curl -fsS http://127.0.0.2:8888/healthz
 sysctl -qw net.ipv6.conf.lo.disable_ipv6=0 || true
 if ip -6 address show dev lo | grep -q '::1/128'; then
@@ -255,8 +262,9 @@ until [[ -e $APP/app/main.py ]]; do sleep 0.05; done
 kill -9 $!
 wait $! || true
 sleep 1
-bash "$SOURCE/install.sh" --non-interactive --yes --server haproxy > /dev/null
+bash "$SOURCE/install.sh" --managed --server haproxy > "$WORK/log"
 healthy https
+grep -q '^rpm1\.' "$WORK/log"
 [[ ! -e $APP/.installing ]]
 
 step "A new installation of this version, answering its questions"

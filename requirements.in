@@ -1,4 +1,5 @@
 fastapi
+h11
 uvicorn
 sqlalchemy
 pydantic

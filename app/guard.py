@@ -69,7 +69,7 @@ def exempt_reason(db: Session, address: str) -> str | None:
     ] + [
         # Signing out or a pass that ends removes the session, while open pages go on asking.
         address for address, in db.query(models.SecurityEvent.ip_address).filter(
-            models.SecurityEvent.event_type.in_(("login_success", "portal_login")),
+            models.SecurityEvent.event_type.in_(("login_success", "portal_login", "managed_from")),
             models.SecurityEvent.created_at > now - SIGN_IN_COUNTS,
         ).distinct()
     ]

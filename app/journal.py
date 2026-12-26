@@ -141,6 +141,29 @@ def list_events(limit: int = 100, before: int | None = None, subject: str = "", 
     return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
 
 
+def newest_id() -> int:
+    connection = _connect()
+    try:
+        return connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+    finally:
+        connection.close()
+
+
+@_healing
+def events_after(number: int, kinds: list[str], limit: int = 100) -> list[dict]:
+    """The latest of the given kinds, oldest first."""
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            f"SELECT * FROM events WHERE id > ? AND kind IN ({','.join('?' * len(kinds))}) ORDER BY id DESC LIMIT ?",
+            (number, *kinds, limit),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [{**dict(row), "data": json.loads(row["data"])} for row in reversed(rows)]
+
+
+@_healing
 def last_kind(kinds: tuple[str, ...], subject: str = "", **data) -> str | None:
     """Which of these events came last, to go on after a restart where the manager stopped."""
     if not DB_PATH.exists():

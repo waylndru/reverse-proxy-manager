@@ -1,6 +1,6 @@
 import re
 import ipaddress
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from datetime import datetime
@@ -1167,6 +1167,55 @@ class AssistantSettings(StrictModel):
 
 class AssistantsMayKeep(StrictModel):
     allowed: bool
+
+
+class NodeJoin(StrictModel):
+    code: str = Field(min_length=10, max_length=4000)
+    name: str = Field(default="", max_length=80)
+    address: str = Field(default="", max_length=260)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 80) if value.strip() else ""
+
+
+class NodeChange(StrictModel):
+    name: str
+    address: str = Field(min_length=1, max_length=260)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 80)
+
+
+class NodePair(StrictModel):
+    secret: str = Field(min_length=20, max_length=100)
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 80)
+
+
+class NodeProof(StrictModel):
+    nonce: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NodeAssistant(StrictModel):
+    """A call of an assistant that is connected to another manager."""
+
+    tool: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, Any]
+    level: Literal["read", "draft", "apply"]
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _single_line(value, "name", 80)
 
 
 class AccessKeyCreate(StrictModel):
