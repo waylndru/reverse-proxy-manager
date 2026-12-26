@@ -3,7 +3,9 @@ import os
 import sqlite3
 import threading
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import OperationalError
@@ -44,7 +46,7 @@ from .routes import release as release_routes
 from .containers import watch as container_watch
 from .watch import site_watch
 
-app = FastAPI(title="Reverse Proxy Manager", version="4.11.0")
+app = FastAPI(title="Reverse Proxy Manager", version="4.11.1")
 mcp.SERVER["version"] = release.installed = nodes.version = app.version
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -153,7 +155,7 @@ def _another_manager(db, request: Request) -> JSONResponse | None:
     controller = nodes.controller_of(db, request.headers["authorization"])
     if not controller:
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
-    if not nodes.may_use(request.scope["path"]):
+    if not nodes.may_use(request.scope["path"], request.method):
         return JSONResponse({"detail": "Another manager may not do this"}, status_code=403)
     client, now = request.client.host if request.client else "", auth.utcnow()
     if controller.last_ip != client or not controller.last_used_at or (now - controller.last_used_at).total_seconds() > 60:
@@ -161,7 +163,7 @@ def _another_manager(db, request: Request) -> JSONResponse | None:
         db.commit()
     request.state.user_id = 0  # nobody of the accounts here
     request.state.controller_id = controller.id
-    request.state.person = nodes.person_at(db, request.headers.get("x-rpm-person", ""))
+    request.state.person = nodes.person_at(db, request.headers.get("x-rpm-person", ""), controller.id)
     return None
 
 
@@ -177,6 +179,55 @@ async def _authenticated(request: Request, call_next):
     return response or await call_next(request)
 
 
+class BodyLimit:
+    """Python needs many times the size of a JSON text to take it apart, and three paths are open to everybody."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        answered = False
+        limit, seen = 16 * 1024 if scope["path"] in PUBLIC_API_PATHS else node_routes.MAX_BODY, 0
+
+        async def counted():
+            nonlocal seen
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > limit:
+                raise HTTPException(413)
+            return message
+
+        async def corrected(message):
+            """Whoever reads the body turns the exception into an answer of its own."""
+            nonlocal answered
+            if seen <= limit:
+                await send(message)
+            elif not answered:
+                answered = True
+                await JSONResponse({"detail": "The request is too large"}, 413, {"Connection": "close"})(scope, receive, send)
+        await self.app(scope, counted, corrected)
+
+
+@app.exception_handler(auth.Busy)
+async def too_many_sign_ins(_request: Request, _exc: Exception):
+    return JSONResponse({"detail": "Too many sign-ins at this moment. Try again in a few seconds"}, 503, {"Retry-After": "5"})
+
+
+@app.exception_handler(auth.Locked)
+async def too_many_guesses(_request: Request, _exc: Exception):
+    return JSONResponse({"detail": "Too many wrong passwords. Try again later"}, 429, {"Retry-After": "300"})
+
+
+@app.exception_handler(RequestValidationError)
+async def not_valid(_request: Request, exc: RequestValidationError):
+    """Without what was sent: it may hold a password, and it may be long."""
+    return JSONResponse({"detail": jsonable_encoder([
+        {key: value for key, value in error.items() if key != "input"} for error in exc.errors()[:50]
+    ])}, 422)
+
+
 class Compression(GZipMiddleware):
     """Fonts are compressed already; everything else shrinks three to ten times."""
 
@@ -188,6 +239,7 @@ class Compression(GZipMiddleware):
 
 
 app.add_middleware(Compression, minimum_size=1000, compresslevel=5)
+app.add_middleware(BodyLimit)
 
 
 @app.on_event("startup")

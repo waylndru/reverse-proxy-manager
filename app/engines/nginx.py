@@ -281,11 +281,11 @@ class Writer:
         if page or not service.servers and not service.native:
             page = page or Answer(ALWAYS, 503)
             return [*lines, f"try_files /.rpm-none {self.page_path(page, service.name)};"]
-        headers = {"Host": "$http_host", "Upgrade": "$http_upgrade", "Connection": "$rpm_connection"}
+        headers = {"Host": "$http_host", "Upgrade": "$rpm_upgrade", "Connection": "$rpm_connection"}
         if plan.portal and plan.portal.host:
             headers["Cookie"] = "$rpm_cookie"
         if backend.sso:
-            headers |= {"Remote-User": "$rpm_user", **dict.fromkeys(protection.lookalikes("Remote-User"), '""')}
+            headers |= {**dict.fromkeys(protection.CLAIMS, '""'), "Remote-User": "$rpm_user"}
         if backend.auth_credentials:
             headers["Authorization"] = '""'
         # As in HAProxy the entry point has the last word on responses. The order of the lines is only a habit.
@@ -373,7 +373,7 @@ class Writer:
             address, port = protection.PORTAL_ADDRESS
             return [
                 *lines, "location / {", f'    set $rpm_be "{protection.PORTAL_BACKEND}";',
-                "    proxy_set_header Host $http_host;", "    proxy_set_header X-Real-IP $remote_addr;",
+                "    proxy_set_header Host $host;", "    proxy_set_header X-Real-IP $remote_addr;",
                 f"    proxy_pass http://{address}:{port};", "}",
             ]
         used: list[Service] = []
@@ -435,6 +435,7 @@ class Writer:
         lines += [
             f"set $rpm_fe {quote(frontend.name)};", 'set $rpm_be "";',
             "if ($rpm_blocked) {", "    return 444;", "}",
+            "if ($rpm_two_names) {", "    return 400;", "}",
         ]
         known = host and not host.startswith("*.")
         answers = [for_host(answer, host) for answer in site.answers] if known else site.answers
@@ -726,7 +727,11 @@ def generate(plan: Plan) -> str:
         "",
         "geo $rpm_dollar {", '    default "$";', "}",
         "geo $rpm_blocked {", "    default 0;", f"    {BLOCKED_HTTP}", "}",
-        "map $http_upgrade $rpm_connection {", "    default upgrade;", "    '' '';", "}",
+        # Inside "h2c" further requests would come past every rule. Browsers do not use it.
+        "map $http_upgrade $rpm_upgrade {", "    default $http_upgrade;", "    ~*h2c '';", "}",
+        "map $rpm_upgrade $rpm_connection {", "    default upgrade;", "    '' '';", "}",
+        # "GET https://one/ HTTP/1.1" with "Host: two": the rules go by the first name, applications by the second.
+        'map "$host $http_host" $rpm_two_names {', "    default 1;", r'    "~*^(\S+) \1\.?(:\d*)?$" 0;', r'    "~^\S+ $" 0;', "}",
     ]
     if plan.portal and plan.portal.host:
         # Applications must never see the pass that opens all the others.

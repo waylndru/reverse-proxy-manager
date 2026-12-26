@@ -8,8 +8,8 @@ import { SecondFactor } from './second-factor.js';
 
 const SECTIONS = [['server', 'Web server'], ['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Moving in'], ['account', 'Account'], ['look', 'Appearance'], ['updates', 'Updates']];
 
-// Accounts are of the manager that was opened, and a copy holds more than one server may give another.
-const OWN = ['account', 'copies'];
+// What a manager may not touch on another server, see nodes.CLOSED.
+const OWN = ['account', 'copies', 'notifications'];
 
 function Server() {
   const settings = useLoad(() => api('/settings'), []);

@@ -1,6 +1,7 @@
 """Versions of the web servers: what is installed, what is offered and how to get it."""
 
 import gzip
+import io
 import json
 import re
 import subprocess
@@ -20,6 +21,7 @@ FIRST_BRANCH = (3, 2)  # the oldest long-term branch of HAProxy that is offered 
 MAX_AGE = 86400
 RETRY_AGE = 600  # after a look that failed
 MAX_LIST = 30_000_000
+MAX_UNPACKED = 128 * 1024 * 1024
 PACKAGE_STATE = tuple(map(Path, (
     "/var/lib/dpkg/status", "/var/lib/apt/lists", "/etc/apt/sources.list", "/etc/apt/sources.list.d", "/etc/apt/preferences.d",
 )))
@@ -52,6 +54,14 @@ def _release() -> tuple[str, str, str]:
         ["dpkg", "--print-architecture"], capture_output=True, text=True, check=False
     ).stdout.strip()
     return values.get("ID", ""), values.get("VERSION_CODENAME", ""), machine
+
+
+def _unpacked(data: bytes) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as file:
+        text = file.read(MAX_UNPACKED + 1)
+    if len(text) > MAX_UNPACKED:
+        raise OSError("the list of packages is too long")
+    return text
 
 
 def _download(url: str) -> bytes:
@@ -133,7 +143,7 @@ def _from_project(name: str, branch: str = "") -> str:
         base = f"https://ppa.launchpadcontent.net/vbernat/haproxy-{branch}/ubuntu/dists/{codename}/main"
     else:
         base = f"https://haproxy.debian.net/dists/{codename}-backports-{branch}/main"
-    text = gzip.decompress(_download(f"{base}/binary-{machine}/Packages.gz")).decode("utf-8", "replace")
+    text = _unpacked(_download(f"{base}/binary-{machine}/Packages.gz")).decode("utf-8", "replace")
     found = [
         _short(match[1]) for block in text.split("\n\n") if re.search(rf"^Package: {name}$", block, re.MULTILINE)
         if (match := re.search(r"^Version: (\S+)", block, re.MULTILINE))

@@ -50,13 +50,14 @@ copied between them.
 - When the certificate is renewed, the managed server has to prove that it knows
   the key and that the new certificate is its own. Nobody in between can do that.
 - A managing server can do everything you can, except for the accounts, the
-  sessions, the list of servers, access keys for assistants and encrypted
-  copies. It cannot go through one server to another. Set up copies on each
-  server itself: they hold its accounts and keys.
+  sessions, the list of servers, notifications, changing the settings of assistants and
+  encrypted copies. It cannot go through one server to another. Set those up on each
+  server itself.
 - **Whoever gets into the managing server gets into all of them.** Give it a
   strong password and a [second factor](AUTHENTICATION.md).
 - Both sides can end it at any time: **Disconnect** here, or delete the manager
-  from the list on the managed server.
+  from the list on the managed server. What it changed before stays, so look
+  through services, people and blocked clients if you no longer trust it.
 
 Plain HTTP is not enough for this. An installation without HTTPS is switched to
 it by `--managed`.

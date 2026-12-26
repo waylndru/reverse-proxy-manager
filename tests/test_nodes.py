@@ -301,6 +301,30 @@ class NodeTests(unittest.TestCase):
             status, body = asyncio.run(block("8.8.4.4"))
         self.assertEqual(status, 400, body)
         self.assertEqual(guard.exempt_reason(self.db, "8.8.4.4"), "signed_in")
+        number = self.db.query(models.Controller).one().id
+        for last in range(1, 40):
+            nodes.person_at(self.db, f"8.8.8.{last}", number)
+        self.assertEqual(len(nodes.people(self.db)[str(number)]), nodes.MAX_PEOPLE)
+        self.db.query(models.Controller).delete()
+        self.db.commit()
+        self.assertIsNone(guard.exempt_reason(self.db, "8.8.8.39"))
+
+    def test_what_would_outlive_the_other_manager_is_closed_to_it(self):
+        for path in ("/api/notifications", "/api/notifications/test", "/api/offsite/run", "/api/assistants/keys"):
+            self.assertFalse(nodes.may_use(path), path)
+        self.assertTrue(nodes.may_use("/api/assistants"))
+        self.assertFalse(nodes.may_use("/api/assistants/keep", "PUT"))
+
+    def test_old_and_endless_news_are_not_passed_on(self):
+        watch, now = nodes.NodeWatch(), time.time()
+        def answer(number):
+            return {"event": number, "events": [{"kind": "site_down", "subject": "x", "ts": now, "data": {}}] * 20}
+        with mock.patch.object(nodes.notify, "pass_on") as told, mock.patch.object(nodes, "SessionLocal"):
+            watch._take(1, "far", 5, answer(5))
+            self.assertEqual(told.call_count, 0)
+            for number in range(6, 16):
+                watch._take(1, "far", number - 1, answer(number))
+        self.assertEqual(told.call_count, nodes.FORWARDED_PER_HOUR)
 
     def test_loss_and_return_are_told_once(self):
         with self.serve() as port:

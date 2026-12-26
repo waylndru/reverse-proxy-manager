@@ -470,7 +470,9 @@ def _parse_frontend(
     for line in lines:
         if line.startswith(("bind ", "mode ", "maxconn ", "default_backend ", "acl ")):
             continue
-        if line.startswith("http-request ") and "(txn.rpm_path)" in line:
+        if line.startswith("http-request ") and (
+            "(txn.rpm_path)" in line or line == f"http-request deny deny_status 414 if {{ path -m len gt {protection.LONGEST_PATH} }}"
+        ):
             continue
         if line.startswith("use_backend "):
             match = re.fullmatch(r"use_backend (\S+) if (.+)", line)
@@ -611,6 +613,7 @@ def _parse_backend(
             line for line in lines
             if "rpm_" not in line and line not in {
                 "http-request del-header Remote-User", "http-request del-header ^(remote_user)$ -m reg",
+                protection.CLAIMS_LINE,
             }
         ]
     lines = [

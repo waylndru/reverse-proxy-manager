@@ -56,6 +56,11 @@ Good to know:
 
 - All protected services must be inside one domain, for example
   `photos.example.com` and `wiki.example.com` inside `example.com`.
+- Browsers send the pass to **every** name inside this domain. The web server
+  takes it away before it passes a request on, but it cannot do so for names it
+  does not decrypt (passthrough) or that lead to other machines. Whoever runs
+  those could use the pass. Keep names you do not trust outside this domain; the
+  overview warns about passthrough names inside it.
 - Signing out, deleting a person, changing their password or pressing
   **Sign out** next to their name cancels passes at once.
 - Taking a service away from a person is a configuration change, so it works

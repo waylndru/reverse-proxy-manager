@@ -9,13 +9,14 @@ from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
-from . import auth, journal, mcp, models, protection, runtime
+from . import auth, journal, mcp, models, nodes, protection, runtime
 from .accesslog import access_log
 from .database import SessionLocal
 
 WINDOW = 600
-MAX_CLIENTS = 5000
-MAX_EVENTS = 400
+MAX_CLIENTS = 4000
+MAX_EVENTS = 200
+MAX_GUESSES, SENT_GUESSES = 400, 120
 # Things only asked for by somebody looking for a way in.
 PROBE_RE = re.compile(
     r"(?i)(^/\.(env|git|aws|ssh|svn|vscode|DS_Store)|/wp-(login|admin|config|includes)|/xmlrpc\.php"
@@ -69,7 +70,7 @@ def exempt_reason(db: Session, address: str) -> str | None:
     ] + [
         # Signing out or a pass that ends removes the session, while open pages go on asking.
         address for address, in db.query(models.SecurityEvent.ip_address).filter(
-            models.SecurityEvent.event_type.in_(("login_success", "portal_login", "managed_from")),
+            models.SecurityEvent.event_type.in_(("login_success", "portal_login")),
             models.SecurityEvent.created_at > now - SIGN_IN_COUNTS,
         ).distinct()
     ]
@@ -79,7 +80,7 @@ def exempt_reason(db: Session, address: str) -> str | None:
                 return "signed_in"
         except ValueError:
             continue
-    return None
+    return "signed_in" if nodes.is_person(db, address, client_key) else None
 
 
 class Guard:
@@ -87,6 +88,7 @@ class Guard:
         self._clients: dict[str, deque] = {}
         self._lock = threading.Lock()
         self._handled: dict[str, float] = {}
+        self._denied: dict[str, deque] = {}  # paths that never opened for this client
 
     def start(self) -> None:
         access_log.subscribe(self.observe)
@@ -109,17 +111,37 @@ class Guard:
                     self._forget(entry["ts"])
                 events = self._clients.setdefault(key, deque(maxlen=MAX_EVENTS))
             probe = refused and bool(PROBE_RE.search(entry["path"]))
-            events.append((entry["ts"], refused, status, f"{entry['host']}{entry['path']}", probe))
+            place = f"{entry['host']}{entry['path']}"[:200] if refused or key in self._denied else ""
+            events.append((entry["ts"], refused, status, place, probe))
             verdict = self._judge(events, entry["ts"]) if refused else None
+            verdict = verdict or self._guesses(key, f"{entry['method']} {entry['fe']} {place}", status, entry["ts"])
             if verdict is None or self._handled.get(key, 0) > entry["ts"] - 60:
                 return
             self._handled[key] = entry["ts"]
         threading.Thread(target=self._act, args=(key, *verdict), daemon=True).start()
 
+    def _guesses(self, key: str, place: str, status: int, now: float) -> tuple[str, str] | None:
+        """Wrong passwords among good requests elsewhere. Programs that are asked first and then get in do not count."""
+        denied = self._denied.get(key)
+        if status != 401:
+            # An odd request, or one that is only led to HTTPS, is no sign that somebody got in.
+            opened = 200 <= status < 300 or status == 101 or status in {304, 404, 409, 412}
+            if opened and denied and any(path == place for _ts, path in denied):
+                self._denied[key] = deque((item for item in denied if item[1] != place), maxlen=MAX_GUESSES)
+            return None
+        if denied is None:
+            denied = self._denied[key] = deque(maxlen=MAX_GUESSES)
+        denied.append((now, place))
+        recent = [path for ts, path in denied if ts > now - WINDOW]
+        # An open page whose session has ended asks again and again, but it only looks.
+        sent = sum(not path.startswith(("GET ", "HEAD ")) for path in recent)
+        return ("passwords", place.split(" ", 2)[2]) if sent >= SENT_GUESSES or len(recent) >= MAX_GUESSES else None
+
     def _forget(self, now: float) -> None:
         stale = [key for key, events in self._clients.items() if events[-1][0] < now - WINDOW]
         for key in stale or list(self._clients)[: MAX_CLIENTS // 10]:
             del self._clients[key]
+        self._denied = {key: denied for key, denied in self._denied.items() if key in self._clients}
         self._handled = {key: ts for key, ts in self._handled.items() if ts > now - WINDOW}
 
     @staticmethod
@@ -148,6 +170,7 @@ class Guard:
             print(f"guard: {type(exc).__name__}: {exc}", flush=True)
         with self._lock:
             self._clients.pop(address, None)
+            self._denied.pop(address, None)
 
     def suspects(self) -> list[dict]:
         """Clients with many refused requests that are not blocked yet."""

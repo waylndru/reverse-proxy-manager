@@ -1,11 +1,13 @@
 """Requests to published sites through the local web server."""
 
+import contextlib
 import functools
 import http.client
 import secrets
 import socket
 import ssl
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -58,6 +60,34 @@ def describe_certificate(der: bytes) -> dict:
     return details
 
 
+@contextlib.contextmanager
+def deadline(connection: socket.socket, seconds: float):
+    """Ends the whole conversation in time, also with somebody who sends a byte now and then.
+
+    The timeout of a socket is for each byte. Ours would hold up whoever waits for the answer, an apply included."""
+    over, handle = threading.Event(), connection.dup()  # stays valid when TLS takes the socket over
+
+    def end() -> None:
+        over.set()
+        with contextlib.suppress(OSError):
+            handle.shutdown(socket.SHUT_RDWR)
+    timer = threading.Timer(seconds, end)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+        if over.is_set():  # headers that were cut off look complete
+            raise TimeoutError("timed out")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if over.is_set():
+            raise TimeoutError("timed out") from exc
+        raise
+    finally:
+        timer.cancel()
+        timer.join()
+        handle.close()
+
+
 def probe(
     address: str,
     port: int,
@@ -74,23 +104,24 @@ def probe(
     connection = None
     try:
         connection = socket.create_connection((address, port), timeout=timeout)
-        if tls:
-            is_name = not host.replace(".", "").isdigit() and ":" not in host
-            connection = _tls_context().wrap_socket(
-                connection, server_hostname=host if is_name else None
+        with deadline(connection, 2 * timeout):
+            if tls:
+                is_name = not host.replace(".", "").isdigit() and ":" not in host
+                connection = _tls_context().wrap_socket(
+                    connection, server_hostname=host if is_name else None
+                )
+                if certificate:
+                    der = connection.getpeercert(binary_form=True)
+                    result["certificate"] = describe_certificate(der) if der else None
+            client = http.client.HTTPConnection(host, port, timeout=timeout)
+            client.sock = connection
+            client.request(method, path, headers={"Host": host, "User-Agent": USER_AGENT})
+            response = client.getresponse()
+            result.update(
+                status=response.status,
+                location=response.getheader("Location"),
+                server=response.getheader("Server"),
             )
-            if certificate:
-                der = connection.getpeercert(binary_form=True)
-                result["certificate"] = describe_certificate(der) if der else None
-        client = http.client.HTTPConnection(host, port, timeout=timeout)
-        client.sock = connection
-        client.request(method, path, headers={"Host": host, "User-Agent": USER_AGENT})
-        response = client.getresponse()
-        result.update(
-            status=response.status,
-            location=response.getheader("Location"),
-            server=response.getheader("Server"),
-        )
     except (OSError, http.client.HTTPException, ValueError) as exc:
         result["error"] = "timeout" if isinstance(exc, TimeoutError) else (str(exc) or type(exc).__name__)
     finally:
@@ -107,14 +138,15 @@ def probe_computer(address: str, port: int, host: str, timeout: float = 8.0) -> 
     connection = None
     try:
         connection = socket.create_connection((address, port), timeout=timeout)
-        connection.sendall(rdp.request(rdp.EVERYTHING))
-        found = rdp.read_answer(connection.recv(100))
-        if not found:
-            raise OSError("the answer is not RDP")
-        connection = _tls_context().wrap_socket(connection, server_hostname=host)
-        result.update(computer=True, nla=found[0] != rdp.TLS)
-        der = connection.getpeercert(binary_form=True)
-        result["certificate"] = describe_certificate(der) if der else None
+        with deadline(connection, 2 * timeout):
+            connection.sendall(rdp.request(rdp.EVERYTHING))
+            found = rdp.read_answer(connection.recv(100))
+            if not found:
+                raise OSError("the answer is not RDP")
+            connection = _tls_context().wrap_socket(connection, server_hostname=host)
+            result.update(computer=True, nla=found[0] != rdp.TLS)
+            der = connection.getpeercert(binary_form=True)
+            result["certificate"] = describe_certificate(der) if der else None
     except (OSError, ValueError) as exc:
         result["error"] = "timeout" if isinstance(exc, TimeoutError) else (str(exc) or type(exc).__name__)
     finally:

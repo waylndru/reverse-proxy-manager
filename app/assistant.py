@@ -6,12 +6,16 @@ page. Applying always asks a person: without an answer the previous configuratio
 returns by itself. Secrets are never part of an answer.
 """
 
+import contextlib
 import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Callable, Literal
@@ -175,7 +179,7 @@ def call(item: Tool, arguments: dict, caller: Caller) -> tuple[str, bool]:
         if node:
             return _elsewhere(node, item, arguments, caller)
         values = item.arguments(**arguments)
-        with SessionLocal() as db:
+        with _asking(item), SessionLocal() as db:
             result = item.run(db, values, caller)
     except ValidationError as exc:
         return "; ".join(
@@ -200,6 +204,23 @@ def call(item: Tool, arguments: dict, caller: Caller) -> tuple[str, bool]:
 TOO_LONG = "The answer is too long. Ask for less, for example with a filter or a smaller limit."
 # Looking is quick. Anything else may wait for an apply that is under way, or be one.
 LOOK_SECONDS, ACT_SECONDS = 60, 900
+
+
+# These wait for somebody else's server, and everyone who waits holds a thread the manager needs.
+ASKING, _places = {"check_address", "probe_application", "publish_site"}, threading.BoundedSemaphore(5)
+
+
+@contextlib.contextmanager
+def _asking(item: Tool):
+    if item.name not in ASKING:
+        yield
+        return
+    if not _places.acquire(blocking=False):
+        raise Problem("Several addresses are being checked at this moment. Ask for one after another.")
+    try:
+        yield
+    finally:
+        _places.release()
 
 
 def _addressed(item: Tool, arguments: dict, caller: Caller) -> tuple[models.Node | None, dict]:
@@ -229,9 +250,14 @@ def _addressed(item: Tool, arguments: dict, caller: Caller) -> tuple[models.Node
     return node, rest
 
 
+_elsewhere_places: dict[int, threading.BoundedSemaphore] = {}
+
+
 def _elsewhere(node: models.Node, item: Tool, arguments: dict, caller: Caller) -> tuple[str, bool]:
     """The same call at the manager of another server, which checks everything once more."""
-    looks = item.level == "read"
+    looks, places = item.level == "read", _elsewhere_places.setdefault(node.id, threading.BoundedSemaphore(5))
+    if not places.acquire(blocking=False):
+        return f"{node.name} is still busy with earlier questions. Ask for one after another.", True
     try:
         answer = nodes.call(node, "POST", "/api/node/assistant", {
             "tool": item.name, "arguments": arguments, "level": caller.level, "name": caller.name,
@@ -243,6 +269,8 @@ def _elsewhere(node: models.Node, item: Tool, arguments: dict, caller: Caller) -
         if not looks and isinstance(cause, link.LinkError) and not never_sent:
             text = text.rstrip(".") + ". It may have been carried out all the same: look there before you try again."
         return _readable(text), True
+    finally:
+        places.release()
     text, failed = (answer.get("text"), answer.get("failed")) if isinstance(answer, dict) else (None, None)
     if not isinstance(text, str) or not isinstance(failed, bool):
         return f"{node.name}: the answer cannot be understood.", True
@@ -326,9 +354,38 @@ def _find_entry(db: Session, wanted: str) -> models.Frontend:
     raise Problem(f"Say which entry point to use: {', '.join(row.name for row in rows) or 'there is none yet'}.")
 
 
+def _places_of(address: str) -> set[str]:
+    """The name itself and every address it leads to."""
+    name = address.strip("[]").rstrip(".").lower()
+    try:
+        plain = ipaddress.ip_address(name)
+        return {str(getattr(plain, "ipv4_mapped", None) or plain)}
+    except ValueError:
+        pass
+    try:
+        return {name} | {item[4][0] for item in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        return {name}
+
+
+_lookups = ThreadPoolExecutor(4, thread_name_prefix="names")
+
+
+def _leads_to(addresses: list[str]) -> set[str]:
+    """All at once and for a short time: changes wait meanwhile."""
+    done, _late = wait([_lookups.submit(_places_of, address) for address in addresses], timeout=2)
+    return {address.strip("[]").rstrip(".").lower() for address in addresses}.union(*(item.result() for item in done))
+
+
 def _keep_out(db: Session, address: str, port: int) -> None:
     """The manager's own doors must never be published by somebody who was talked into it."""
-    if any(row.port == port and row.address == address.strip("[]").lower() for row in db.query(models.Node)):
+    if "@" in address:
+        raise Problem("Give a plain address or name, without a sign in front of it.")
+    address = address.strip().lower().strip("[]").rstrip(".")
+    others = [row.address for row in db.query(models.Node).filter_by(port=port)]
+    if port == int(os.environ.get("PORT", "8888")):
+        others += [row.last_ip for row in db.query(models.Controller)]  # managers that look after this server
+    if others and _leads_to([address]) & _leads_to(others):
         raise Problem("This is the manager of another server, which cannot be published this way.")
     stats = db.query(models.GlobalConfig.value).filter_by(key="stats_port").scalar() or models.DEFAULT_SETTINGS["stats_port"]
     if port not in {int(os.environ.get("PORT", "8888")), int(stats), *range(8402, 8407)}:

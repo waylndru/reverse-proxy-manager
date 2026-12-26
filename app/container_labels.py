@@ -59,7 +59,11 @@ def wishes(found: list[dict]) -> dict[str, dict]:
 
 def read(wish: dict) -> dict:
     """The labels in the words of the manager."""
-    labels = wish["labels"]
+    labels, first = wish["labels"], wish["containers"][0]
+    for other in wish["containers"][1:]:
+        # Anybody who starts a container may call it part of a service. It must not get in or change the rules.
+        if other["labels"] != labels or other["image"] != first["image"]:
+            raise Wrong(f"{first['name']} and {other['name']} are one service but differ in their labels or image")
     unknown = sorted(set(labels) - KNOWN)
     if unknown:
         raise Wrong(f"unknown label rpm.{unknown[0]}")
@@ -242,6 +246,23 @@ def _tell(group: str, problem: str) -> None:
         journal.add_event("container_refused", "warning", group, message=problem)
 
 
+def _known_ones(backend: models.Backend | None, record: dict) -> set[str]:
+    return set(record.get("names", ())) | {
+        (server.container or "").rpartition(":")[0] for server in (backend.servers if backend else ()) if server.container
+    }
+
+
+def _refuse_strangers(backend: models.Backend | None, record: dict, wish: dict, spec: dict) -> None:
+    """Anybody who starts a container can call it part of a service, also while the real one is away.
+
+    ``read`` compares those that run together; alone, a new one has to be like those that were published."""
+    if any(container["name"] in _known_ones(backend, record) for container in wish["containers"]):
+        return
+    first = wish["containers"][0]
+    if spec != record["spec"] or record.get("image") not in (None, first["image"]):
+        raise Wrong(f"{first['name']} is new and differs from the containers of this service; publish it again if it is yours")
+
+
 def _attempt(db: Session, group: str, wish: dict, found: list[dict], record: dict | None) -> dict | None:
     """The new record, or None when there was nothing to do or it is not the time."""
     spec = read(wish)
@@ -249,6 +270,8 @@ def _attempt(db: Session, group: str, wish: dict, found: list[dict], record: dic
     before = record.get("spec") if record else None
     if record and record.get("failed") == spec:
         return None  # it did not work with these labels
+    if record and backend and before and not record.get("anyone"):
+        _refuse_strangers(backend, record, wish, spec)
     if record and before == spec:
         if backend is None:
             return None  # the owner has deleted the service
@@ -291,7 +314,10 @@ def _attempt(db: Session, group: str, wish: dict, found: list[dict], record: dic
         return {**(record or {}), "failed": spec, "problem": problem}
     _told.pop(group, None)
     journal.add_event(done, "good", name, container=group, address=", ".join(spec["hosts"]))
-    return {"spec": spec, "service": number, "made": made, "problem": ""}
+    return {
+        "spec": spec, "service": number, "made": made, "problem": "",
+        "names": [container["name"] for container in wish["containers"]], "image": wish["containers"][0]["image"],
+    }
 
 
 def publish(db: Session, found: list[dict]) -> None:
@@ -313,6 +339,10 @@ def publish(db: Session, found: list[dict]) -> None:
                 waiting[group] = problem
                 _tell(group, problem)
                 continue
+            record = _records(db).get(group)
+            if not made and record and record.get("image") and not record.get("problem") and wish["containers"][0]["name"] in record["names"]:
+                now = {"image": wish["containers"][0]["image"], "names": [item["name"] for item in wish["containers"]]}
+                made = record | now if any(record[key] != value for key, value in now.items()) else None
             if made:
                 containers.remember(db, RECORDS, json.dumps(_records(db) | {group: made}))
         _forget(db, found)
@@ -341,7 +371,7 @@ def again(db: Session, group: str) -> None:
     records = _records(db)
     record = records.pop(group, {})
     if _service(db, record):
-        records[group] = {key: record[key] for key in ("spec", "service", "made")}
+        records[group] = {key: record[key] for key in ("spec", "service", "made")} | {"anyone": True}
     containers.remember(db, RECORDS, json.dumps(records))
     _told.pop(group, None)
     containers.watch.wake.set()

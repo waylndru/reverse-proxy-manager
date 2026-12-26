@@ -207,8 +207,57 @@ class AuthenticatedApiTests(unittest.TestCase):
         self.assertEqual(secret(), new)
         self.assertEqual(send("/disable", password="WrongPass1!"), 400)
         self.assertEqual(secret(), new)
-        self.assertEqual(send("/disable", password=VALID_PASSWORD), 200)
+        self.assertEqual(send("", secret=new, code=code, password=VALID_PASSWORD), 409)
+        self.assertEqual(send("/disable", password=VALID_PASSWORD), 400)
+        self.assertEqual(send("/disable", password=VALID_PASSWORD, code=totp.code_at(new, step + 1)), 200)
         self.assertFalse(secret())
+
+    def test_wrong_codes_are_counted_for_the_account_and_the_right_password_is_noted(self):
+        new, step = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", int(time.time()) // 30
+        with self.factory() as db:
+            db.query(models.User).one().totp_secret = new
+            db.commit()
+            ask = lambda address, code="": auth.authenticate_password(db, "admin", VALID_PASSWORD, address, "", code)
+            for _ in range(2):
+                with self.assertRaises(auth.SecondFactorRequired):
+                    ask("192.0.2.1")
+            self.assertEqual(db.query(models.SecurityEvent).filter_by(event_type="second_factor_asked").count(), 1)
+            for number in range(20):
+                with self.assertRaises(auth.SecondFactorRequired):
+                    ask(f"192.0.2.{number + 10}", "zzzzzz")
+            with self.assertRaises(auth.SecondFactorRequired) as problem:
+                ask("192.0.2.99", totp.code_at(new, step))
+            self.assertEqual(problem.exception.args, (True, "locked"))
+            db.query(models.LoginThrottle).delete()
+            self.assertTrue(ask("192.0.2.99", totp.code_at(new, step)))
+
+    def test_a_borrowed_session_cannot_guess_the_password(self):
+        with self.factory() as db:
+            user = db.query(models.User).one()
+            for _ in range(5):
+                self.assertFalse(auth.own_password_matches(db, user, "WrongPass1!"))
+            with self.assertRaises(auth.Locked):
+                auth.own_password_matches(db, user, VALID_PASSWORD)
+
+    def test_one_client_does_not_get_every_place(self):
+        turn = auth.Turn()
+        with patch.object(auth, "PLACES_PER_CLIENT", 0), self.assertRaises(auth.Busy), turn.of("192.0.2.1"):
+            pass
+        self.assertEqual((turn._free, dict(turn._clients)), (10, {}))
+
+    def test_a_flood_of_sign_ins_is_turned_away_instead_of_queued(self):
+        turn = auth.Turn(waiting=1)
+        with patch.object(auth, "MANAGER_TURN", turn), turn.of("192.0.2.1"):
+            answer = self.client.post("/api/auth/login", json={"username": "admin", "password": VALID_PASSWORD})
+        self.assertEqual((answer.status_code, answer.headers["retry-after"]), (503, "5"))
+        self.assertEqual(self.client.post("/api/auth/login", json={"username": "admin", "password": VALID_PASSWORD}).status_code, 200)
+
+    def test_strangers_cannot_send_long_requests_and_nothing_sent_comes_back(self):
+        for path in main.PUBLIC_API_PATHS - {"/api/auth/state"}:
+            self.assertEqual(self.client.post(path, json={"x": [[]] * 9000}).status_code, 413, path)
+        answer = self.client.post("/api/auth/login", json={"username": "admin", "password": {"secret": "Hidden1!"}})
+        self.assertEqual(answer.status_code, 422)
+        self.assertNotIn("Hidden1!", answer.text)
 
     def test_login_requires_csrf_for_mutation_and_logout_revokes_session(self):
         login = self.client.post(

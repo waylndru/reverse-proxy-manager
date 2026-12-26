@@ -1,3 +1,5 @@
+import collections
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -31,7 +33,45 @@ COMMON_PASSWORDS = {
 THROTTLE_RESET_AFTER = timedelta(hours=24)
 # Argon2 is deliberately expensive: verifying one password at a time bounds the
 # memory an unauthenticated client can use and keeps the failure count exact.
-_LOGIN_LOCK = threading.Lock()
+class Turn:
+    """One at a time, and a short queue: whoever waits holds a thread everybody else needs."""
+
+    def __init__(self, waiting: int = 10) -> None:
+        self._lock, self._count = threading.Lock(), threading.Lock()
+        self._free, self._clients = waiting, collections.Counter()
+
+    @contextlib.contextmanager
+    def of(self, address: str):
+        """One client gets only some of the places, or it could keep all others out."""
+        client = client_key(address)
+        with self._count:
+            if not self._free or self._clients[client] >= PLACES_PER_CLIENT:
+                raise Busy
+            self._free -= 1
+            self._clients[client] += 1
+        try:
+            with self._lock:
+                yield
+        finally:
+            with self._count:
+                self._free += 1
+                self._clients[client] -= 1
+                if not self._clients[client]:
+                    del self._clients[client]
+
+
+class Busy(Exception):
+    """Too many sign-ins at once; nothing was checked."""
+
+
+class Locked(Exception):
+    """Too many wrong answers; nothing was checked."""
+
+
+PLACES_PER_CLIENT = 3
+# The page for visitors is public, the manager is not: a flood there must not keep the owner out.
+MANAGER_TURN, PORTAL_TURN = Turn(), Turn()
+ASKED_AGAIN_AFTER = timedelta(minutes=10)
 _DUMMY_HASH = PASSWORD_HASHER.hash("NotARealPassword-4!eQv7")
 
 
@@ -195,7 +235,9 @@ def authenticate_password(
     except ValueError:
         normalized = username.strip().lower()[:64]
 
-    with _LOGIN_LOCK:
+    if active_lock_until(db, ip_address):
+        return None  # without taking a place in the queue
+    with MANAGER_TURN.of(ip_address):
         if active_lock_until(db, ip_address):
             return None
         user = db.query(models.User).filter(models.User.username == normalized).first()
@@ -220,8 +262,20 @@ def authenticate_password(
 
         if user.totp_secret:
             if not code:
+                # Somebody knows the password. The owner should be able to see who.
+                if not db.query(models.SecurityEvent.id).filter(
+                    models.SecurityEvent.event_type == "second_factor_asked",
+                    models.SecurityEvent.ip_address == _client_value(ip_address, 64),
+                    models.SecurityEvent.created_at > utcnow() - ASKED_AGAIN_AFTER,
+                ).first():
+                    add_security_event(db, "second_factor_asked", user=user, ip_address=ip_address, user_agent=user_agent)
+                    db.commit()
                 raise SecondFactorRequired
+            # Also per account: this far come only those who know the password, so no stranger can lock the owner out.
+            if codes_locked(db, user, ip_address):
+                raise SecondFactorRequired(True, "locked")
             if totp.verify(user, code) is None:
+                _record_failure(db, "", f"code {user.id} ")
                 attempt, locked_minutes = _record_failure(db, ip_address)
                 add_security_event(
                     db, "second_factor_failed", user=user, ip_address=ip_address,
@@ -231,9 +285,10 @@ def authenticate_password(
                 raise SecondFactorRequired(True)
 
         now = utcnow()
-        throttle = db.get(models.LoginThrottle, client_key(ip_address))
-        if throttle:
-            db.delete(throttle)
+        for key in (client_key(ip_address), f"code {user.id} {client_key('')}"):
+            throttle = db.get(models.LoginThrottle, key)
+            if throttle:
+                db.delete(throttle)
         user.last_login_at = now
         user.updated_at = now
         add_security_event(
@@ -248,12 +303,45 @@ def authenticate_password(
         return user
 
 
+def codes_locked(db: Session, user: models.User, ip_address: str) -> bool:
+    """Later than the limit per address, which stops everybody who has only one. Known addresses of the owner stay free."""
+    if db.query(models.SecurityEvent.id).filter_by(
+        event_type="login_success", user_id=user.id, ip_address=_client_value(ip_address, 64) or None,
+    ).first():
+        return False
+    counted = db.get(models.LoginThrottle, f"code {user.id} " + client_key(""))
+    return bool(counted and counted.failures >= 20 and active_lock_until(db, "", f"code {user.id} "))
+
+
+def count_wrong_code(db: Session, user: models.User) -> None:
+    _record_failure(db, "", f"code {user.id} ")
+    db.commit()
+
+
+def own_password_matches(db: Session, user: models.User, password: str) -> bool:
+    """Asked again before something important. A borrowed session must not be a way to guess it."""
+    scope = f"own {user.id} "
+    with MANAGER_TURN.of(scope):
+        if active_lock_until(db, "", scope):
+            raise Locked
+        if verify_password(password, user.password_hash):
+            throttle = db.get(models.LoginThrottle, scope + client_key(""))
+            if throttle:
+                db.delete(throttle)
+            return True
+        _record_failure(db, "", scope)
+        db.commit()
+        return False
+
+
 def authenticate_portal_user(
     db: Session, username: str, password: str, ip_address: str, user_agent: str
 ) -> models.PortalUser | None:
     """Sign-in to published services, throttled apart from the manager."""
     scope = "portal "
-    with _LOGIN_LOCK:
+    if active_lock_until(db, ip_address, scope):
+        return None
+    with PORTAL_TURN.of(ip_address):
         if active_lock_until(db, ip_address, scope):
             return None
         user = db.query(models.PortalUser).filter_by(username=username).first()

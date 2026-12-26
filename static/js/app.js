@@ -128,7 +128,7 @@ function Palette({ onClose }) {
     { kind: t('Action'), name: t('Open a port'), run: go('#/services/port') },
     { kind: t('Action'), name: t('Add a remote desktop'), run: go('#/services/rdp') },
     { kind: t('Action'), name: dark ? t('Day colours') : t('Night colours'), run: () => setTheme(dark ? 'light' : 'dark') },
-    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['updates', 'Updates'], ['account', 'Account']].filter(([id]) => !node || !['copies', 'account'].includes(id)).map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
+    ...[['notifications', 'Notifications'], ['copies', 'Copies'], ['import', 'Import a configuration'], ['updates', 'Updates'], ['account', 'Account']].filter(([id]) => !node || !['copies', 'account', 'notifications'].includes(id)).map(([id, name]) => ({ kind: t('Settings'), name: t(name), run: go(`#/settings/${id}`) })),
     ...(node ? [{ kind: t('Server'), name: t('This server'), run: () => openNode(null) }] : []),
     ...store.nodes.filter(item => item.id !== node?.id).map(item => ({ kind: t('Server'), name: item.name, extra: item.address, run: () => openNode(item) })),
     ...store.backends.map(backend => ({ kind: t('Service'), name: titleOf(backend), style: lineStyle(backend), extra: addressesOf(backend).map(item => item.rule && ruleLabel(item.rule)).filter(Boolean).join(', '), lamp: lampOf[serviceState(backend)], run: go(`#/services/${backend.id}`) })),

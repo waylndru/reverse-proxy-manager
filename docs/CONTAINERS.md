@@ -77,11 +77,15 @@ How it behaves:
   between the service is yours: what you change stays, and what you delete does
   not come back unless you press **Publish again**.
 - Several containers of one Compose service (`--scale photos=3`) become servers
-  of one service and share the visitors.
+  of one service and share the visitors. Their image and their `rpm.` labels have
+  to be the same; otherwise nothing changes and the page says so. The same holds
+  for a new container that takes the place of a published one: if it is yours,
+  press **Publish again**.
 - When a container goes away, its service stays. Delete it yourself.
 
-**Whoever may start containers can publish names** when this is switched on. It
-is off by default.
+**Whoever may start containers can publish names** when this is switched on, and
+with `rpm.path` also paths below the names of your other sites. With the image and
+labels of a published service they can also join it. It is off by default.
 
 ## How the manager looks into Docker
 

@@ -629,7 +629,7 @@ if cmp -s "$SOURCE_DIR/requirements.lock" "$VENV/requirements.lock" &&
 else
     # Built beside the current one, so the manager keeps running meanwhile.
     python3 -m venv "$VENV.new"
-    "$VENV.new/bin/python" -m pip install -q --disable-pip-version-check -r "$SOURCE_DIR/requirements.lock"
+    "$VENV.new/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r "$SOURCE_DIR/requirements.lock"
     cp "$SOURCE_DIR/requirements.lock" "$VENV.new/requirements.lock"
     chmod -R go+rX "$VENV.new"
 fi

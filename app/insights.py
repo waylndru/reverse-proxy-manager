@@ -132,6 +132,12 @@ def collect(db: Session) -> list[dict]:
                 if not trace.covering_certificate(frontend, name):
                     add("host_without_certificate", "warning", "certificates", frontend.id,
                         host=name, frontend=frontend.name)
+    if portal and any(backend.enabled and backend.sso for backend in backends):
+        for route in db.query(models.PassthroughRoute).filter_by(enabled=True):
+            inside = [name for name in route.domains if f".{name}".endswith(f".{portal.domain}")]
+            if inside:
+                add("pass_goes_through", "warning", "entries", route.frontend_id,
+                    domain=inside[0], service=route.name, portal=portal.domain)
     if runtime.enforced is False and snapshot.get("ok"):
         add("blocking_inactive", "info", "changes")
 

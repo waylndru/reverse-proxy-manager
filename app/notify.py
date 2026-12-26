@@ -103,12 +103,21 @@ def message(event: dict, language: str) -> str:
     return f"[{event['node']}] {text}" if event.get("node") else text
 
 
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        """Wherever a receiver points us could be a door inside this network."""
+        return None
+
+
+_direct = urllib.request.build_opener(_Stay)
+
+
 def _post(url: str, payload: dict) -> None:
     request = urllib.request.Request(
         url, data=json.dumps(payload, ensure_ascii=False).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "reverse-proxy-manager"},
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with _direct.open(request, timeout=10) as response:
         response.read(10_000)
 
 

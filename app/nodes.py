@@ -10,6 +10,7 @@ accounts and the list of servers.
 import asyncio
 import base64
 import binascii
+import collections
 import hmac
 import ipaddress
 import json
@@ -33,10 +34,13 @@ MAX_NODES = 100
 MAX_CONTROLLERS = 50
 INTERVAL = 30
 FAILURES_BEFORE_EVENT = 3
+FORWARDED_PER_HOUR = 40
 # Accounts and other servers stay the business of the person who signed in here.
 CLOSED = ("/api/auth", "/api/account", "/api/nodes", "/api/controllers", "/api/at",
     # A copy holds the accounts and the keys of other servers; an access key would outlive its maker.
-    "/api/offsite", "/api/assistants/keys", "/docs", "/redoc", "/openapi.json")
+    "/api/offsite", "/api/assistants/keys",
+    # The bot obeys whoever writes in its chat, and a webhook address is often a secret itself.
+    "/api/notifications", "/docs", "/redoc", "/openapi.json")
 # What is worth a message although it happened somewhere else.
 FORWARDED = notify.EVENTS - {"applied"}
 
@@ -144,27 +148,46 @@ def controller_of(db: Session, authorization: str) -> models.Controller | None:
     return db.query(models.Controller).filter_by(token_hash=link.digest(token.strip())).first()
 
 
-_visitors: dict[str, float] = {}
+PEOPLE, MAX_PEOPLE, PERSON_COUNTS = "controller_people", 20, 60 * 86400
+_visitors: dict[tuple[int, str], float] = {}
 
 
-def person_at(db: Session, value: str) -> str:
+def people(db: Session) -> dict[str, dict[str, float]]:
+    """Who works here through which other manager, and when last. It ends with that manager."""
+    row = db.get(models.AppSetting, PEOPLE)
+    known = {str(number) for number, in db.query(models.Controller.id)}
+    return {number: seen for number, seen in json.loads(row.value if row else "{}").items() if number in known}
+
+
+def is_person(db: Session, key: str, client_key) -> bool:
+    return any(
+        client_key(address) == key for seen in people(db).values()
+        for address, when in seen.items() if when > time.time() - PERSON_COUNTS
+    )
+
+
+def person_at(db: Session, value: str, controller: int = 0) -> str:
     """The address of the person at the other manager. The guard here must not turn them away."""
     try:
         address = str(ipaddress.ip_address(value.strip()))
     except ValueError:
         return ""
     now = time.monotonic()
-    if now - _visitors.get(address, -1e9) > 6 * 3600:
+    if now - _visitors.get((controller, address), -1e9) > 6 * 3600:
         if len(_visitors) > 1000:
             _visitors.clear()
-        _visitors[address] = now
-        auth.add_security_event(db, "managed_from", ip_address=address)
+        _visitors[controller, address] = now
+        known = people(db)
+        seen = {**known.get(str(controller), {}), address: time.time()}
+        known[str(controller)] = dict(sorted(seen.items(), key=lambda item: item[1])[-MAX_PEOPLE:])
+        db.merge(models.AppSetting(key=PEOPLE, value=json.dumps(known)))
         db.commit()
     return address
 
 
-def may_use(path: str) -> bool:
-    return not any(path == closed or path.startswith(f"{closed}/") for closed in CLOSED)
+def may_use(path: str, method: str = "GET") -> bool:
+    closed = CLOSED if method in {"GET", "HEAD"} else (*CLOSED, "/api/assistants")
+    return not any(path == item or path.startswith(f"{item}/") for item in closed)
 
 
 def proofs(db: Session, nonce: str) -> list[str]:
@@ -392,6 +415,7 @@ class NodeWatch:
 
     def __init__(self) -> None:
         self.states: dict[int, dict] = {}
+        self._told: dict[int, collections.deque] = {}
         self._wake = threading.Event()
 
     def start(self) -> None:
@@ -471,8 +495,12 @@ class NodeWatch:
                 row.last_event = newest
                 db.commit()
         # A server with channels of its own has told already. After a long gap old news is no news.
-        if last is not None and not answer.get("notifies"):
+        if last is not None and newest > last and not answer.get("notifies"):
+            told = self._told.setdefault(number, collections.deque(maxlen=FORWARDED_PER_HOUR))
             for event in events[-20:]:
+                if len(told) == FORWARDED_PER_HOUR and told[0] > now - 3600:
+                    break  # its noise must not drown what this server has to say
+                told.append(now)
                 self._forward(name, answer.get("engine"), event, now)
 
     @staticmethod

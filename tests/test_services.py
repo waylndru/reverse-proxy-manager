@@ -112,6 +112,16 @@ class InsightTests(ServiceFixture):
     def codes(self):
         return {(item["code"], item["target"]) for item in insights.collect(self.db)}
 
+    def test_a_name_that_gets_passes_undecrypted_is_told(self):
+        self.shop.sso = True
+        self.db.add_all([models.GlobalConfig(key="portal_host", value="login.example.com"), models.GlobalConfig(key="portal_domain", value="example.com")])
+        self.db.add(models.PassthroughRoute(
+            name="mail", frontend_id=self.web.id, domains_json='["mail.example.com"]', target_address="192.0.2.9", target_port=443, enabled=True,
+        ))
+        self.db.commit()
+        found = [item["data"] for item in insights.collect(self.db) if item["code"] == "pass_goes_through"]
+        self.assertEqual(found, [{"domain": "mail.example.com", "service": "mail", "portal": "example.com"}])
+
     def test_hidden_rule_and_unused_service(self):
         self.rule(self.shop, "shop.example.com", priority=0)
         self.rule(self.shop, "/api", "path_prefix", "shop.example.com", 10)

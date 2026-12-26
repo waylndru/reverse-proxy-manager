@@ -64,8 +64,7 @@ export function Assistants() {
   const remove = async key => { if (await confirmAction({ title: t('Delete {name}?', { name: key.name }), text: t('The program that uses this key loses access at once.'), action: t('Delete') }) && await attempt(() => api(`/assistants/keys/${key.id}`, 'DELETE'), t('Deleted'))) reload(); };
   // Keys stay where they were made: one made here from outside would outlive the right to manage this server.
   if (node) return html`${head}
-    <section class="plate stack"><p>${t('Assistants connect to your main manager and name this server when they mean it. Keys and the public address are set up there.')}</p>
-      <${Switch} checked=${data.may_keep} onChange=${letKeep} label=${t('May keep changes without you')} hint=${t('Then a key that applies changes can also press Keep it. If the assistant is wrong, nothing returns by itself.')} /></section>
+    <section class="plate stack"><p>${t('Assistants connect to your main manager and name this server when they mean it. Keys and the public address are set up there.')}</p></section>
     <section class="plate"><h2>${t('What it did')}</h2>${data.actions.length ? html`<ul class="rows">${data.actions.map(event => html`<li key=${event.id}><div><b>${describeEvent(event)}</b><span>${event.subject}</span></div><span class="when">${dateTime(event.ts)}</span></li>`)}</ul>` : html`<p class="muted">${t('Everything an assistant prepares or applies appears here.')}</p>`}</section>`;
   return html`${head}
     <div class="columns even"><section class="plate"><div class="plate-head"><h2>${t('Keys')}</h2><${Button} icon="plus" onClick=${() => setDialog(true)}>${t('New key')}<//></div>

@@ -500,14 +500,24 @@ def follow_containers(db: Session, resolve) -> list[str]:
     that runs, with nothing but the addresses replaced. A trial goes on, and what it may return
     to is put right in the same way afterwards. Returns the names of the services that moved.
     """
-    from . import containers  # which goes by this module
+    from . import assistant, containers  # which go by this module
+
+    def where(link: str, current: tuple[str, int]) -> tuple[str, int] | None:
+        now = resolve(link, current)
+        if now and now not in (current, containers.NOWHERE):
+            try:  # a container on the network of this machine could come to stand for the manager
+                assistant._keep_out(db, *now)
+            except ValueError:
+                containers.refused.add(now)
+                return containers.NOWHERE
+        return now
 
     with FRONTEND_WRITE_LOCK:
         if restore.interrupted() is not None:
             raise ValueError("Another change is being applied right now")
         links = {}
         for server in db.query(models.Server).filter(models.Server.container != ""):
-            now = resolve(server.container, (server.address, server.port))
+            now = where(server.container, (server.address, server.port))
             links[server.id, server.address, server.port] = server.container
             if now and now != (server.address, server.port):
                 server.address, server.port = now
@@ -519,7 +529,7 @@ def follow_containers(db: Session, resolve) -> list[str]:
         names = {row["id"]: row["name"] for row in tables.get("backends", [])}
         for index, row in enumerate(tables.get("servers", [])):
             link = row.get("container") or links.get((row["id"], row["address"], row["port"]), "")
-            now = resolve(link, (row["address"], row["port"]))
+            now = where(link, (row["address"], row["port"]))
             if now and now != (row["address"], row["port"]):
                 tables["servers"][index] = {**row, "address": now[0], "port": now[1], "container": link}
                 went.setdefault(names.get(row["backend_id"], ""), (link.rpartition(":")[0], now))

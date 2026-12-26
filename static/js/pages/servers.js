@@ -68,7 +68,7 @@ export function Servers() {
     toast(result.told ? t('Disconnected') : t('Disconnected here. It could not be told: delete this manager from the list there.'), result.told ? 'ok' : 'warn');
     reload();
   };
-  const dismiss = async item => { if (await confirmAction({ title: t('Shut out {name}?', { name: item.name }), text: t('That manager can no longer see or change anything here.'), action: t('Shut out') }) && await attempt(() => api(`/controllers/${item.id}`, 'DELETE'), t('Done'))) reload(); };
+  const dismiss = async item => { if (await confirmAction({ title: t('Shut out {name}?', { name: item.name }), text: t('That manager can no longer see or change anything here. What it changed before stays: look through the services, people and blocked clients if you no longer trust it.'), action: t('Shut out') }) && await attempt(() => api(`/controllers/${item.id}`, 'DELETE'), t('Done'))) reload(); };
   const own = { name: data.own.name, ok: true, summary: data.own.summary };
   return html`${head}
     <section class="plate"><ul class="machines"><${Machine} server=${own} version=${data.version}>${node && html`<${Button} onClick=${() => openNode(null)}>${t('Open')}<//>`}<//>

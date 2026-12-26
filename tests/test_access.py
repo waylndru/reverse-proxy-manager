@@ -69,8 +69,24 @@ class SecondFactorTests(DatabaseFixture):
 
 
 class GuardTests(DatabaseFixture):
+    def test_guesses_among_good_requests_are_noticed_and_honest_visitors_are_not(self):
+        def told(*requests, times=300, every=0.5):
+            watch, found = guard.Guard(), []
+            watch._act = lambda *args: found.append(args[1])
+            for number in range(times):
+                for method, path, status in requests:
+                    watch.observe({"type": "http", "ip": "203.0.113.9", "status": status, "srv": "one", "ts": 1000 + number * every,
+                                   "host": "a.example.com", "path": path, "fe": "web", "method": method})
+            time.sleep(0.05)
+            return found[:1]
+        self.assertEqual(told(("POST", "/login", 401), ("GET", "/login", 200)), ["passwords"])
+        self.assertEqual(told(("GET", "/private", 401), ("GET", "/public", 200), times=500), ["passwords"])
+        self.assertEqual(told(("GET", "/private", 401), ("GET", "/private", 200)), [])
+        self.assertEqual(told(("GET", "/socket", 401), ("GET", "/socket", 101)), [])
+        self.assertEqual(told(("GET", "/api/me", 401), ("GET", "/", 200), ("GET", "/style.css", 200), every=5), [])
+
     def judge(self, entries):
-        now = time.time()
+        now = 1_000_000.0
         return guard.Guard._judge(deque((now, *entry) for entry in entries), now)
 
     def test_scanners_are_recognised(self):
@@ -167,11 +183,18 @@ class PortalTests(DatabaseFixture):
         with patch.object(protection, "verify_password", return_value=True):
             self.assertTrue(portal._password_matches(people, header))
         answers = []
-        with portal._password_lock:
+        with portal._password_turn.of("192.0.2.1"):
             asking = threading.Thread(target=lambda: answers.append(portal._password_matches(people, header)), daemon=True)
             asking.start()
             asking.join(5)
             self.assertEqual(answers, [True])
+
+    def test_a_name_nobody_has_is_checked_like_any_other(self):
+        import base64
+        people = [{"username": "anna", "hash": "$6$x$y"}]
+        with patch.object(protection, "verify_password", return_value=True) as check:
+            self.assertFalse(portal._password_matches(people, "Basic " + base64.b64encode(b"olga:any").decode()))
+        check.assert_called_once()
 
     def test_a_signing_key_that_was_cut_short_is_repaired(self):
         import tempfile

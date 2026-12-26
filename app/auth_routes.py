@@ -86,7 +86,10 @@ def login(
     except auth.SecondFactorRequired as exc:
         raise HTTPException(401, {
             "code": "second_factor",
-            "message": "This code does not fit" if exc.args else "Enter the code from your app",
+            "message": (
+                "Too many wrong codes. Try again later" if len(exc.args) > 1
+                else "This code does not fit" if exc.args else "Enter the code from your app"
+            ),
         }) from exc
     if not user:
         locked_until = auth.active_lock_until(db, ip_address)
@@ -180,7 +183,7 @@ def change_password(
     db: Session = Depends(get_db),
     user: models.User = Depends(current_user),
 ):
-    if not auth.verify_password(data.current_password, user.password_hash):
+    if not auth.own_password_matches(db, user, data.current_password):
         auth.add_security_event(
             db,
             "password_change_failed",
@@ -227,7 +230,7 @@ def change_password(
 
 
 def _check_own_password(db: Session, user: models.User, password: str, request: Request) -> None:
-    if auth.verify_password(password, user.password_hash):
+    if auth.own_password_matches(db, user, password):
         return
     ip_address, user_agent = _request_meta(request)
     auth.add_security_event(
@@ -252,6 +255,8 @@ def enable_second_factor(
     db: Session = Depends(get_db),
     user: models.User = Depends(current_user),
 ):
+    if user.totp_secret:
+        raise HTTPException(409, "Switch the second step off first")
     _check_own_password(db, user, data.password, request)
     step = totp.matching_step(data.secret, "".join(data.code.split()))
     if step is None:
@@ -269,12 +274,17 @@ def enable_second_factor(
 
 @router.post("/api/account/second-factor/disable", response_model=schemas.UserOut)
 def disable_second_factor(
-    data: schemas.PasswordConfirm,
+    data: schemas.SecondFactorOff,
     request: Request,
     db: Session = Depends(get_db),
     user: models.User = Depends(current_user),
 ):
     _check_own_password(db, user, data.password, request)
+    if user.totp_secret and (
+        auth.codes_locked(db, user, _request_meta(request)[0]) or totp.verify(user, data.code) is None
+    ):
+        auth.count_wrong_code(db, user)
+        raise HTTPException(400, "This code does not fit")
     user.totp_secret, user.recovery_codes = "", "[]"
     ip_address, user_agent = _request_meta(request)
     auth.add_security_event(

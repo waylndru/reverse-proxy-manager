@@ -19,7 +19,7 @@ A server that will be managed from another one; prints a joining code:
   curl -fsSL URL/bootstrap.sh | sudo bash -s -- --managed
 
 A certain version instead of the latest release:
-  curl -fsSL URL/bootstrap.sh | sudo RPM_REF=v4.11.0 bash
+  curl -fsSL URL/bootstrap.sh | sudo RPM_REF=v4.11.1 bash
 
 Environment:
   RPM_REPO   GitHub owner/repository (default: waylndru/reverse-proxy-manager)

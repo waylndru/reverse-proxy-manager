@@ -24,7 +24,7 @@ _spec.loader.exec_module(reader)
 def container(name="photos", address="172.18.0.5", port=2283, running=True, **more):
     labels = more.pop("labels", {})
     return {
-        "name": name, "image": f"{name}:latest", "running": running, "project": "", "service": "", "one_off": False,
+        "name": name, "image": more.pop("image", f"{name}:latest"), "running": running, "project": "", "service": "", "one_off": False,
         "host_network": False, "networks": {"web": address} if address else {},
         "ports": [{"port": port, "kind": "tcp", "host_address": "", "host_port": 0}] if port else [], "labels": labels, **more,
     }
@@ -131,6 +131,18 @@ class FollowTests(ContainerFixture):
     def server(self):
         self.db.expire_all()
         return self.db.get(models.Backend, self.number).servers[0]
+
+    def test_a_container_that_comes_to_stand_for_the_manager_is_not_followed(self):
+        link = self.server()
+        link.port, link.container = 8888, "photos:8888"
+        self.db.commit()
+        self.apply()
+        self.found = [container(address="", port=0, host_network=True)]
+        self.go_after()
+        self.assertEqual((self.server().address, self.server().port), containers.NOWHERE)
+        self.assertNotIn("127.0.0.1:8888", self.live.read_text())
+        self.assertFalse(containers.moved(self.found))
+        containers.refused.clear()
 
     def test_a_new_address_reaches_what_runs_and_nothing_else_does(self):
         self.shop.maintenance = True  # not applied by the owner yet
@@ -351,10 +363,34 @@ class LabelTests(ContainerFixture):
         self.publish()
         self.assertEqual(self.state()["state"], "published")
 
+    def test_a_stranger_cannot_join_a_service_or_change_its_rules(self):
+        same = {"project": "home", "service": "site", "image": "site:1"}
+        victim = container("home-site-1", "172.18.0.11", 80, labels={"host": "web.example.com", "networks": "10.0.0.0/8"}, **same)
+        self.found = [victim]
+        self.publish()
+        for stranger in (
+            container("aaa", "172.18.0.66", 80, labels={"host": "web.example.com"}, **same),
+            container("aaa", "172.18.0.66", 80, labels=victim["labels"], **same | {"image": "evil:1"}),
+        ):
+            self.found = [stranger, victim]
+            self.publish()
+            service = self.db.query(models.Backend).filter_by(name="site").one()
+            self.assertEqual(([row.address for row in service.servers], service.allow_networks), (["172.18.0.11"], "10.0.0.0/8"))
+            self.assertIn("differ", self.state()["reason"])
+            self.found = [stranger]  # the real one is away for a moment
+            self.publish()
+            service = self.db.query(models.Backend).filter_by(name="site").one()
+            self.assertEqual(([row.address for row in service.servers], service.allow_networks), (["172.18.0.11"], "10.0.0.0/8"))
+            self.assertIn("differs", self.state()["reason"])
+        self.found = [container("home-site-1", "172.18.0.11", 80, labels={"host": "web.example.com", "networks": "10.1.0.0/16"}, **same | {"image": "site:2"})]
+        self.publish()  # the owner may change what is theirs
+        self.assertEqual(self.db.query(models.Backend).filter_by(name="site").one().allow_networks, "10.1.0.0/16")
+
     def test_copies_of_one_compose_service_share_the_load(self):
         def copies(*numbers):
             self.found = [container(
-                f"home-site-{number}", f"172.18.0.{number}", 80, project="home", service="site", labels={"host": "web.example.com"},
+                f"home-site-{number}", f"172.18.0.{number}", 80, project="home", service="site", image="site:1",
+                labels={"host": "web.example.com"},
             ) for number in numbers]
             self.publish()
             return sorted(row.address for row in self.db.query(models.Backend).filter_by(name="site").one().servers)

@@ -412,6 +412,30 @@ class ToolTests(AssistantFixture):
         self.assertIn("instead of a name", self.use(token, "publish_site", hostname="x.example.com", target="http://nas.example.com:8888"))
         assistant._keep_out(self.db, "192.0.2.9", 8888)
         assistant._keep_out(self.db, "nas.example.com", 8080)
+        self.db.add(models.Node(name="far", address="node.example.net", port=9443, fingerprint="", token="", created_at=auth.utcnow()))
+        self.db.add(models.Controller(name="hub", token_hash="x", last_ip="192.0.2.50", created_at=auth.utcnow()))
+        self.db.commit()
+        with patch.object(assistant.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("203.0.113.9", 0))]):
+            for address, port in (("node.example.net.", 9443), ("203.0.113.9", 9443), ("::ffff:203.0.113.9", 9443), ("192.0.2.50", 8888)):
+                with self.assertRaisesRegex(assistant.Problem, "another server", msg=address):
+                    assistant._keep_out(self.db, address, port)
+
+    def test_no_other_spelling_leads_to_a_manager(self):
+        for address in ("tcp4@127.0.0.1", "ipv4@node.example.net", "tcp@node.example.net"):
+            with self.assertRaisesRegex(assistant.Problem, "plain address"):
+                assistant._keep_out(self.db, address, 9443)
+
+    def test_a_few_addresses_at_a_time_are_checked(self):
+        token = self.key("draft")
+        held = [assistant._places.acquire(blocking=False) for _ in range(5)]
+        try:
+            self.assertIn("one after another", self.use(token, "probe_application", target="http://192.0.2.9:80"))
+        finally:
+            for _ in held:
+                assistant._places.release()
+
+    def test_other_doors_of_the_manager(self):
+        token = self.key("apply")
         self.assertIn("belongs to the manager", self.use(token, "publish_port", name="x", protocol="tcp", port=9, address="127.0.0.1", target_port=8888))
         self.assertIn("belongs to the manager", self.use(token, "publish_remote_desktop", hostname="x.example.com", address="127.0.0.1", port_of_computer=8888))
 

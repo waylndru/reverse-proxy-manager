@@ -959,8 +959,9 @@ class SecondFactorConfirm(AuthModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class PasswordConfirm(AuthModel):
+class SecondFactorOff(AuthModel):
     password: str = Field(min_length=1, max_length=128)
+    code: str = Field(default="", max_length=32)
 
 
 class AuthState(BaseModel):
