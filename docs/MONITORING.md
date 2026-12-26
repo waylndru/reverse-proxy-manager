@@ -68,7 +68,8 @@ erases the history and nothing else.
 
 Messages are sent when a server or the web server itself stops or returns, a
 certificate is about to expire, a site starts or stops answering with errors,
-a nightly copy fails, and a configuration is rolled back. A weekly summary can
+a nightly copy fails, a configuration is rolled back, and once when a new version
+of the manager is published. A weekly summary can
 be switched on.
 
 ### Telegram buttons

@@ -65,7 +65,7 @@ const listeners = new Set();
 export const store = {
   ready: false, user: null, configured: true,
   frontends: [], backends: [], passthrough: [], certificates: [], certificateSets: [],
-  changes: null, insights: [], live: null, requests: [], events: [],
+  changes: null, insights: [], release: null, live: null, requests: [], events: [],
   connected: true, toasts: [], applying: false, applied: null,
 };
 export function update(values) {
@@ -197,8 +197,8 @@ const loadSaved = async () => {
   return { frontends, backends, passthrough, certificates, certificateSets };
 };
 const loadReview = async () => {
-  const [changes, insights] = await Promise.all([api('/changes'), api('/insights')]);
-  return { changes, insights };
+  const [changes, insights, release] = await Promise.all([api('/changes'), api('/insights'), api('/release')]);
+  return { changes, insights, release };
 };
 export const refreshReview = () => latest('review', loadReview);
 export async function refresh() {

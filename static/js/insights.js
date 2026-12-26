@@ -55,6 +55,7 @@ const EVENTS = {
   container_moved: '{subject} follows its container {container} to {address}', container_published: '{subject} published for the container {container}: {address}',
   container_lost: '{subject} answers with an error: container {container} does not run, and another one has its address',
   container_changed: '{subject} changed after its container {container}', container_refused: 'Container {subject} cannot get its address: {message}',
+  release_available: 'Version {subject} of the manager is out',
   key_created: 'New assistant key: {subject}', key_deleted: 'Assistant key deleted: {subject}',
 };
 const DONE = {

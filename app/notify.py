@@ -36,6 +36,8 @@ TEXT = {
         "container_lost": "🔴 {subject}: the container {container} does not run, and another one has its address. "
                           "Visitors get an error until it is back.",
         "container_refused": "🟡 The container {subject} asks for an address and cannot get it: {message}",
+        "release_available": "🔵 Reverse Proxy Manager {subject} is out, you have {installed}.\n"
+                             "What is new: {notes}\n\nTo update, run on the server:\n{command}",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager can reach this chat.",
     },
@@ -57,6 +59,8 @@ TEXT = {
         "container_lost": "🔴 {subject}: контейнер {container} не работает, а его адрес занял другой. "
                           "Посетители видят ошибку, пока он не вернётся.",
         "container_refused": "🟡 Контейнер {subject} просит адрес, но получить его не может: {message}",
+        "release_available": "🔵 Вышел Reverse Proxy Manager {subject}, у вас стоит {installed}.\n"
+                             "Что нового: {notes}\n\nЧтобы обновить, выполните на сервере:\n{command}",
         "weekly": "{text}",
         "test": "Reverse Proxy Manager может писать в этот чат.",
     },
