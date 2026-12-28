@@ -17,7 +17,7 @@ from tests.test_privileged_certificates import helper
 ZONE, REF, TOKEN, VALUE = "example.com", "a" * 32, "t" * 48, "v" * 43
 
 
-class Hostinger:
+class _Hostinger:
     """Behaves like its API description says."""
 
     def __init__(self):
@@ -60,7 +60,7 @@ class HelperFixture(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.api, self.folder = Hostinger(), Path(folder.name)
+        self.api, self.folder = _Hostinger(), Path(folder.name)
         for name, value in {
             "HOSTINGER_DIR": self.folder / "hostinger", "MADE_RECORDS": self.folder / "records.json", "DNS_LOCK": self.folder / "lock",
             "hostinger_request": self.api,

@@ -78,8 +78,9 @@ What is different from Cloudflare:
 - Its records have no comments. The root helper therefore writes down which ones it
   made in `/etc/reverse-proxy-manager/dns-records.json`. If this file is lost, for
   example on a new server, the records stay and you delete them at Hostinger.
-- Hostinger refuses requests from some addresses and countries. The manager then says
-  that this server is not let in; another token does not help.
+- Hostinger refuses requests from some addresses, for example of a VPN or tunnel. The
+  manager then says that this server is not let in; another token does not help.
+  Check which way this server takes to `developers.hostinger.com`.
 - Certbot has no part for Hostinger. It calls the root helper instead, also for
   automatic renewals.
 

@@ -2485,8 +2485,8 @@ def _hostinger_problem(exc: urllib.error.HTTPError) -> HostingerError:
         answer = None
     if exc.code == 403 and not isinstance(answer, dict):
         return HostingerError(403, (
-            "Hostinger does not let this server in. Its protection refuses some addresses and countries, "
-            "so the token was not even looked at."
+            "Hostinger does not let this server in. Its protection refuses the address this server comes from, "
+            "often that of a VPN or tunnel; the token was not even looked at."
         ))
     if exc.code == 401:
         return HostingerError(401, "Hostinger rejected the token. Create one in hPanel under Account, API, and check when it expires.")
