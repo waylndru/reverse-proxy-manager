@@ -435,3 +435,11 @@ class RenewalTests(ServiceFixture):
     def test_an_asterisk_needs_the_dns(self):
         self.certificate(10, "*.example.com", "")
         self.assertEqual(self.run_with()[0].call_count, 0)
+        provider = models.DNSProvider(name="friend", provider="hostinger", credential_ref="a" * 32)
+        provider.zones = ["example.com"]
+        self.db.add(provider)
+        self.db.commit()
+        asked, _applied = self.run_with()
+        self.assertEqual({key: asked.call_args.kwargs[key] for key in ("credential_ref", "dns_provider")}, {
+            "credential_ref": "a" * 32, "dns_provider": "hostinger",
+        })

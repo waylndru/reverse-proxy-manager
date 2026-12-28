@@ -16,6 +16,7 @@ import fcntl
 import fnmatch
 import glob
 import grp
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -49,10 +50,14 @@ CERT_DIR = DATA_DIR / "certs"
 DATABASE = DATA_DIR / "reverse_proxy_manager.db"
 HAPROXY_CONFIG = Path("/etc/haproxy/haproxy.cfg")
 LOCK_PATH = Path("/run/reverse-proxy-manager.lock")
+DNS_LOCK = Path("/run/reverse-proxy-manager-dns.lock")
+HELPER = "/usr/local/sbin/reverse-proxy-manager-privileged"
 ACME_WEBROOT = Path("/var/www/acme")
 LE_LIVE_DIR = Path("/etc/letsencrypt/live")
 LE_RENEWAL_DIR = Path("/etc/letsencrypt/renewal")
 CF_CREDENTIAL_DIR = Path("/etc/letsencrypt/reverse-proxy-manager/cloudflare")
+# A token of Hostinger opens the whole account, so the zones it may be used for are kept next to it.
+HOSTINGER_DIR = Path("/etc/letsencrypt/reverse-proxy-manager/hostinger")
 # The certificates of this manager: a file per Certbot lineage with the storage key inside, empty
 # for one from before storage keys. Only root writes here, unlike in CERT_DIR.
 LINEAGES = Path("/etc/letsencrypt/reverse-proxy-manager/lineages")
@@ -76,6 +81,7 @@ SWITCH_MARK = ENGINE_DIR / "switching.json"  # exists while one server hands ove
 TAKEN_OVER = ENGINE_DIR / "taken-over.json"  # servers of others that were stopped for their ports, see give_ports_back
 MASK_MARK = ENGINE_DIR / "masked"  # names the service that is kept from starting during an installation
 INSTALLATION_ID = ENGINE_DIR / "installation-id"
+MADE_RECORDS = ENGINE_DIR / "dns-records.json"  # our records at Hostinger, which has no comments to mark them with
 ENGINES = {
     "haproxy": {"label": "HAProxy", "unit": "haproxy.service", "binary": HAPROXY},
     "nginx": {
@@ -136,6 +142,7 @@ MAX_CONFIG_BYTES = 2_000_000
 MAX_JSON_BYTES = 64_000
 MAX_TABLE_BYTES = 8_000_000  # 100,000 addresses
 LOCK_SECONDS = 10
+CHALLENGE_SECONDS = 90  # how long to wait for the name servers beyond the chosen time
 INSTALL_SECONDS = 5400  # an installation and the way back; the manager waits a little longer
 DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
@@ -145,6 +152,7 @@ CREDENTIAL_REF_RE = re.compile(r"^[a-f0-9]{32}$")
 STORAGE_KEY_RE = re.compile(r"^[a-f0-9]{32}$")
 LINEAGE_RE = re.compile(r"^(?=.{3,240}$)[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+$")
 CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+HOSTINGER_API = "https://developers.hostinger.com/api/dns/v1"
 RECORD_MARK = "Reverse Proxy Manager"  # comment of our DNS records, followed by installation_id()
 
 
@@ -2100,7 +2108,7 @@ def validate_token(value: object) -> str:
         or any(char.isspace() for char in value)
         or any(ord(char) < 33 or ord(char) == 127 for char in value)
     ):
-        raise HelperError("Invalid Cloudflare API token")
+        raise HelperError("Invalid API token")
     return value
 
 
@@ -2231,13 +2239,21 @@ def read_cloudflare_token(reference: object) -> str:
     return validate_token(content[len(prefix):].strip())
 
 
+def validate_zones(payload: dict) -> list[str]:
+    zones = payload.get("zones")
+    if not isinstance(zones, list) or not 1 <= len(zones) <= 20:
+        raise HelperError("zones must contain between 1 and 20 entries")
+    return list(dict.fromkeys(validate_domain(item).lower() for item in zones))
+
+
+def zone_of(domain: str, zones: list[str]) -> str | None:
+    base = domain.removeprefix("*.")
+    return max((zone for zone in zones if base == zone or base.endswith(f".{zone}")), key=len, default=None)
+
+
 def cloudflare_store() -> None:
     payload = read_json()
-    token = validate_token(payload.get("api_token"))
-    raw_zones = payload.get("zones")
-    if not isinstance(raw_zones, list) or not 1 <= len(raw_zones) <= 20:
-        raise HelperError("zones must contain between 1 and 20 entries")
-    zones = list(dict.fromkeys(validate_domain(item) for item in raw_zones))
+    token, zones = validate_token(payload.get("api_token")), validate_zones(payload)
     verified = verify_cloudflare_token(token, zones, True)
     write_cloudflare_credentials(credential_path(payload.get("credential_ref")), token)
     print(json.dumps({"zones": [item["name"] for item in verified]}))
@@ -2325,6 +2341,22 @@ def _record(item: dict, ours: bool) -> dict:
     }
 
 
+def wanted_record(payload: dict, zone: str) -> tuple[str, str, str]:
+    name, kind, content = validate_acme_domain(payload.get("name")), payload.get("type"), payload.get("content")
+    if not zone_of(name, [zone]):
+        raise HelperError(f"'{name}' is outside the zone '{zone}'")
+    try:
+        if kind == "CNAME":
+            content = validate_domain(content)
+        elif kind in {"A", "AAAA"}:
+            content = str({"A": ipaddress.IPv4Address, "AAAA": ipaddress.IPv6Address}[kind](content))
+        else:
+            raise HelperError("Only A, AAAA and CNAME records can be created")
+    except ValueError as exc:
+        raise HelperError("Invalid address for the record") from exc
+    return kind, name, content
+
+
 def cloudflare_records() -> None:
     """List, create or delete records. Only records with our mark can be deleted, none is changed."""
     payload = read_json()
@@ -2349,18 +2381,7 @@ def cloudflare_records() -> None:
             raise HelperError(f"Zone '{zone}' has too many records")
         print(json.dumps({"records": [_record(*pair) for pair in zip(rows, made_here(rows))]}))
     elif action == "create":
-        name, kind, content = validate_acme_domain(payload.get("name")), payload.get("type"), payload.get("content")
-        if name.removeprefix("*.") != zone and not name.endswith(f".{zone}"):
-            raise HelperError(f"'{name}' is outside the zone '{zone}'")
-        try:
-            if kind == "CNAME":
-                content = validate_domain(content)
-            elif kind in {"A", "AAAA"}:
-                content = str({"A": ipaddress.IPv4Address, "AAAA": ipaddress.IPv6Address}[kind](content))
-            else:
-                raise HelperError("Only A, AAAA and CNAME records can be created")
-        except ValueError as exc:
-            raise HelperError("Invalid address for the record") from exc
+        kind, name, content = wanted_record(payload, zone)
         made = cloudflare_request(token, "POST", base, {
             "type": kind, "name": name, "content": content, "ttl": 1,
             "proxied": payload.get("proxied") is True, "comment": own_mark(),
@@ -2383,17 +2404,17 @@ def _challenge_name(domain: str) -> str:
     return f"_acme-challenge.{base}"
 
 
+def validate_names(payload: dict) -> list[str]:
+    names = payload.get("domains")
+    if not isinstance(names, list) or not 1 <= len(names) <= 100:
+        raise HelperError("domains must contain between 1 and 100 entries")
+    return list(dict.fromkeys(validate_acme_domain(item) for item in names))
+
+
 def cloudflare_preflight() -> None:
     payload = read_json()
     token = read_cloudflare_token(payload.get("credential_ref"))
-    raw_zones = payload.get("zones")
-    raw_domains = payload.get("domains")
-    if not isinstance(raw_zones, list) or not 1 <= len(raw_zones) <= 20:
-        raise HelperError("zones must contain between 1 and 20 entries")
-    if not isinstance(raw_domains, list) or not 1 <= len(raw_domains) <= 100:
-        raise HelperError("domains must contain between 1 and 100 entries")
-    zones = list(dict.fromkeys(validate_domain(item) for item in raw_zones))
-    domains = list(dict.fromkeys(validate_acme_domain(item) for item in raw_domains))
+    zones, domains = validate_zones(payload), validate_names(payload)
     zone_info = verify_cloudflare_token(token, zones, False)
     checks = []
     for domain in domains:
@@ -2417,6 +2438,293 @@ def cloudflare_preflight() -> None:
             )
         checks.append({"domain": domain, "challenge": challenge, "zone": zone["name"]})
     print(json.dumps({"ready": True, "checks": checks}))
+
+
+class HostingerError(HelperError):
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(text)
+        self.status = status
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        """The token is for Hostinger alone."""
+        return None
+
+
+_hostinger = urllib.request.build_opener(_Stay)
+
+
+def hostinger_request(token: str, method: str, endpoint: str, payload: dict | None = None) -> object:
+    request = urllib.request.Request(
+        f"{HOSTINGER_API}{endpoint}", data=None if payload is None else json.dumps(payload).encode("utf-8"), method=method,
+        headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json",
+            "User-Agent": "reverse-proxy-manager",
+        },
+    )
+    for last in (False, True):
+        try:
+            with _hostinger.open(request, timeout=20) as response:
+                return json.loads(response.read(4_000_000) or b"null")
+        except urllib.error.HTTPError as exc:
+            pause = exc.headers.get("Retry-After", "") if exc.headers else ""
+            if exc.code == 429 and not last and pause.isdigit() and int(pause) <= 60:
+                time.sleep(int(pause) + 1)
+                continue
+            raise _hostinger_problem(exc) from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise HelperError(f"Hostinger API is unavailable: {type(exc).__name__}") from exc
+    raise AssertionError
+
+
+def _hostinger_problem(exc: urllib.error.HTTPError) -> HostingerError:
+    try:
+        answer = json.loads(exc.read(100_000))
+    except (OSError, http.client.HTTPException, ValueError):
+        answer = None
+    if exc.code == 403 and not isinstance(answer, dict):
+        return HostingerError(403, (
+            "Hostinger does not let this server in. Its protection refuses some addresses and countries, "
+            "so the token was not even looked at."
+        ))
+    if exc.code == 401:
+        return HostingerError(401, "Hostinger rejected the token. Create one in hPanel under Account, API, and check when it expires.")
+    if exc.code == 429:
+        return HostingerError(429, "Hostinger received too many requests; try again in a minute")
+    reason = (answer.get("message") or answer.get("error")) if isinstance(answer, dict) else None
+    return HostingerError(exc.code, (
+        f"Hostinger API rejected the request: {str(reason)[:300]}" if reason else f"Hostinger API request failed with HTTP {exc.code}"
+    ))
+
+
+def read_hostinger(reference: object) -> tuple[str, list[str]]:
+    try:
+        saved = json.loads((HOSTINGER_DIR / f"{validate_credential_ref(reference)}.json").read_text(encoding="utf-8"))
+        return validate_token(saved["api_token"]), validate_zones(saved)
+    except FileNotFoundError as exc:
+        raise HelperError("The token of Hostinger is missing; enter it again under DNS accounts") from exc
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HelperError("The file with the token of Hostinger is invalid") from exc
+
+
+def _short(name: str, zone: str) -> str:
+    return "@" if name == zone else name.removesuffix(f".{zone}")
+
+
+def hostinger_rows(token: str, zone: str) -> list[dict]:
+    try:
+        answer = hostinger_request(token, "GET", f"/zones/{zone}")
+    except HostingerError as exc:
+        if exc.status == 404:
+            raise HostingerError(404, f"This account of Hostinger has no DNS zone '{zone}'") from exc
+        raise
+    if not isinstance(answer, list) or not all(isinstance(item, dict) for item in answer):
+        raise HelperError("The answer of Hostinger cannot be understood")
+    rows = []
+    for item in answer:
+        name = str(item.get("name") or "@").lower().rstrip(".")
+        name = zone if name == "@" else name if zone_of(name, [zone]) else f"{name}.{zone}"
+        kind = str(item.get("type", ""))
+        for value in item.get("records") or []:
+            if not isinstance(value, dict):
+                raise HelperError("The answer of Hostinger cannot be understood")
+            raw = str(value.get("content", ""))
+            content = raw.rstrip(".") if kind in {"CNAME", "ALIAS"} else raw
+            rows.append({
+                "id": record_number(kind, name, content), "type": kind, "name": name, "content": content[:500],
+                "proxied": False, "disabled": bool(value.get("is_disabled")), "raw": raw,
+            })
+    return rows
+
+
+def record_number(kind: str, name: str, content: str) -> str:
+    """Hostinger gives its records no number."""
+    return hashlib.sha256(f"{kind} {name} {content.lower()}".encode()).hexdigest()[:32]
+
+
+@contextmanager
+def made_records(zone: str):
+    """Our records of a zone, each with the time since when it is missing there, or 0. Changes are written down at the end."""
+    with open(DNS_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            saved = json.loads(MADE_RECORDS.read_text(encoding="ascii"))
+            if not isinstance(saved, dict) or not all(
+                isinstance(ours, dict) and all(isinstance(since, int) for since in ours.values()) for ours in saved.values()
+            ):
+                raise ValueError("unknown content")
+        except FileNotFoundError:
+            saved = {}
+        except ValueError:
+            MADE_RECORDS.replace(MADE_RECORDS.with_suffix(".broken"))
+            saved = {}
+        before = json.dumps(saved)
+        yield saved.setdefault(zone, {})
+        saved = {name: ours for name, ours in saved.items() if ours}
+        if json.dumps(saved) != before:
+            write_root_file(MADE_RECORDS, json.dumps(saved).encode("ascii"), 0o600)
+
+
+def hostinger_add(token: str, zone: str, kind: str, name: str, content: str, ttl: int) -> None:
+    hostinger_request(token, "POST", f"/zones/{zone}/records", {
+        "name": _short(name, zone), "type": kind, "content": f"{content}." if kind == "CNAME" else content, "ttl": ttl,
+    })
+
+
+def hostinger_drop(token: str, zone: str, kind: str, name: str, content: str) -> None:
+    """Exactly this value: without ``content`` everything of that name and type would go."""
+    if not content:
+        raise HelperError("Invalid record")
+    hostinger_request(token, "DELETE", f"/zones/{zone}", {
+        "filters": [{"name": _short(name, zone), "type": kind, "content": content}],
+    })
+
+
+def hostinger_store() -> None:
+    payload = read_json()
+    token, zones = validate_token(payload.get("api_token")), validate_zones(payload)
+    path = HOSTINGER_DIR / f"{validate_credential_ref(payload.get('credential_ref'))}.json"
+    for zone in zones:
+        hostinger_rows(token, zone)
+        marker = secrets.token_hex(12)
+        name = f"_reverse-proxy-manager-check-{marker}.{zone}"
+        hostinger_add(token, zone, "TXT", name, marker, 300)
+        for attempt in range(4):
+            try:
+                hostinger_drop(token, zone, "TXT", name, marker)
+                break
+            except HelperError as exc:
+                if attempt < 3 and getattr(exc, "status", 0) == 404:  # it is not there yet
+                    time.sleep(2)
+                    continue
+                raise HelperError(f"The TXT record '{name}' was created as a test but could not be removed. Delete it at Hostinger.") from exc
+    HOSTINGER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_root_file(path, json.dumps({"api_token": token, "zones": zones}).encode("ascii"), 0o600)
+    print(json.dumps({"zones": zones}))
+
+
+def hostinger_delete() -> None:
+    (HOSTINGER_DIR / f"{validate_credential_ref(read_json().get('credential_ref'))}.json").unlink(missing_ok=True)
+    print("Hostinger credentials deleted")
+
+
+def hostinger_records() -> None:
+    """The same as for Cloudflare: only our own records are deleted, none is changed."""
+    payload = read_json()
+    token, zones = read_hostinger(payload.get("credential_ref"))
+    zone, action = validate_domain(payload.get("zone")).lower(), payload.get("action")
+    if zone not in zones:
+        raise HelperError(f"Zone '{zone}' does not belong to this account")
+    if action == "list":
+        rows = hostinger_rows(token, zone)
+        there = {row["id"] for row in rows}
+        with made_records(zone) as ours:
+            # Whoever deleted our record and enters the same later owns the new one. One bad answer proves nothing.
+            now = int(time.time())
+            for number, since in list(ours.items()) if rows else ():
+                if number not in there and since and since < now - 86400:
+                    del ours[number]
+                else:
+                    ours[number] = 0 if number in there else since or now
+            print(json.dumps({"records": [{**row, "raw": None, "made_here": row["id"] in ours} for row in rows]}))
+    elif action == "create":
+        kind, name, content = wanted_record(payload, zone)
+        for row in hostinger_rows(token, zone):
+            # Adding to somebody's record would change it, and make it look like ours.
+            if row["name"] == name and (row["type"] in {kind, "CNAME", "ALIAS"} or kind == "CNAME"):
+                raise HelperError(f"'{name}' already has a record: {row['type']} {row['content']}")
+        number = record_number(kind, name, content)
+        with made_records(zone) as ours:  # first, as the answer may get lost
+            ours[number] = int(time.time())
+        try:
+            hostinger_add(token, zone, kind, name, content, 300)
+        except HostingerError as exc:
+            if exc.status < 500:
+                with made_records(zone) as ours:
+                    ours.pop(number, None)
+            raise
+        print(json.dumps({"record": {
+            "id": number, "type": kind, "name": name, "content": content, "proxied": False, "made_here": True,
+        }}))
+    elif action == "delete":
+        found = next((row for row in hostinger_rows(token, zone) if row["id"] == payload.get("record_id")), None)
+        with made_records(zone) as ours:
+            if not found or found["id"] not in ours:
+                raise HelperError("This record was not made by the manager")
+        hostinger_drop(token, zone, found["type"], found["name"], found["raw"])
+        with made_records(zone) as ours:
+            ours.pop(found["id"], None)
+        print(json.dumps({"deleted": True}))
+    else:
+        raise HelperError("Unknown action")
+
+
+def hostinger_preflight() -> None:
+    payload = read_json()
+    token, stored = read_hostinger(payload.get("credential_ref"))
+    zones, checks = [zone for zone in validate_zones(payload) if zone in stored], []
+    known: dict[str, list[dict]] = {}
+    for domain in validate_names(payload):
+        zone, challenge = zone_of(domain, zones), _challenge_name(domain)
+        if zone is None:
+            raise HelperError(f"Domain '{domain}' is outside the configured Hostinger zones: {', '.join(zones)}")
+        if zone not in known:
+            known[zone] = hostinger_rows(token, zone)
+        for row in known[zone]:
+            if row["name"] == challenge and row["type"] == "CNAME":
+                raise HelperError(
+                    f"'{challenge}' is a CNAME to '{row['content']}'. Remove that CNAME at Hostinger "
+                    "or issue this certificate with the DNS provider that owns the target."
+                )
+        checks.append({"domain": domain, "challenge": challenge, "zone": zone})
+    print(json.dumps({"ready": True, "checks": checks}))
+
+
+def hostinger_challenge(action: str, reference: str, seconds: str = "0") -> None:
+    """Called by Certbot, also at every renewal, once per name. sudo lets nobody else set these variables."""
+    domain, value = validate_acme_domain(os.environ.get("CERTBOT_DOMAIN")), os.environ.get("CERTBOT_VALIDATION", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", value) or not re.fullmatch(r"\d{1,3}", seconds):
+        raise HelperError("Invalid challenge")
+    token, zones = read_hostinger(reference)
+    zone, name = zone_of(domain, zones), _challenge_name(domain)
+    if zone is None:
+        raise HelperError(f"'{domain}' is outside the zones of this account")
+    if action == "remove":
+        try:
+            hostinger_drop(token, zone, "TXT", name, value)
+        except HostingerError as exc:
+            if exc.status != 404:
+                raise
+        return
+    try:
+        hostinger_add(token, zone, "TXT", name, value, 120)
+    finally:  # the other names need their time also when this one failed
+        if os.environ.get("CERTBOT_REMAINING_CHALLENGES", "0") == "0":
+            time.sleep(int(seconds))
+    if os.environ.get("CERTBOT_REMAINING_CHALLENGES", "0") == "0":
+        await_challenge(token, name, value)
+
+
+def await_challenge(token: str, name: str, value: str) -> None:
+    """Let's Encrypt asks the name servers of the zone, so they have to know it. Not knowing is no reason to stop."""
+    silent, missing = 0, []
+    until = time.monotonic() + CHALLENGE_SECONDS
+    while silent < 3 and time.monotonic() < until:
+        try:
+            answer = hostinger_request(token, "GET", f"/propagation/{name}/TXT")
+            servers = answer["authoritative"]["nameservers"]
+            missing = [
+                str(server["nameserver"]) for server in servers
+                if value not in {str(record).strip('"') for record in server.get("records") or []}
+            ]
+            if servers and not missing:
+                return
+        except (HelperError, KeyError, TypeError, AttributeError):
+            silent += 1
+        time.sleep(10)
+    if missing:
+        print(f"The name servers {', '.join(missing)} do not show the record. Is the DNS of this domain at Hostinger?", file=sys.stderr)
 
 
 def cert_destination(domain: str) -> Path:
@@ -2689,18 +2997,33 @@ def issue_certificate() -> None:
         ACME_WEBROOT.joinpath(".well-known", "acme-challenge").mkdir(parents=True, exist_ok=True)
         command.extend(["--webroot", "-w", str(ACME_WEBROOT)])
     else:
-        credentials = credential_path(payload.get("credential_ref"))
-        if not credentials.is_file():
+        provider = payload.get("dns_provider", "cloudflare")
+        if provider not in {"cloudflare", "hostinger"}:
+            raise HelperError("Unknown DNS provider")
+        reference = validate_credential_ref(payload.get("credential_ref"))
+        credentials = credential_path(reference)
+        if provider == "hostinger":
+            read_hostinger(reference)
+        elif not credentials.is_file():
             raise HelperError("Cloudflare credentials are missing")
         propagation_seconds = payload.get("propagation_seconds", 30)
         if not isinstance(propagation_seconds, int) or not 10 <= propagation_seconds <= 300:
             raise HelperError("propagation_seconds must be between 10 and 300")
         timeout += propagation_seconds
-        command.extend([
-            "--dns-cloudflare",
-            "--dns-cloudflare-credentials", str(credentials),
-            "--dns-cloudflare-propagation-seconds", str(propagation_seconds),
-        ])
+        if provider == "hostinger":
+            # Certbot notes both commands down and calls them again when it renews.
+            timeout += CHALLENGE_SECONDS + 60
+            command.extend([
+                "--manual", "--preferred-challenges", "dns",
+                "--manual-auth-hook", f"{HELPER} hostinger-challenge-add {reference} {propagation_seconds}",
+                "--manual-cleanup-hook", f"{HELPER} hostinger-challenge-remove {reference}",
+            ])
+        else:
+            command.extend([
+                "--dns-cloudflare",
+                "--dns-cloudflare-credentials", str(credentials),
+                "--dns-cloudflare-propagation-seconds", str(propagation_seconds),
+            ])
     command.extend([
         "--non-interactive", "--agree-tos", "--email", email,
         "--cert-name", lineage_name,
@@ -2723,7 +3046,7 @@ def renew_certificates() -> None:
     install_deploy_hook()
     result = run(
         [CERTBOT, "renew", "--non-interactive", "--no-random-sleep-on-renew"],
-        timeout=360,
+        timeout=1200,  # several names wait for their DNS one after another; Certbot has to clean up behind itself
     )
     copied = refresh_copies()  # also when Certbot failed, perhaps with a certificate of somebody else
     output = require_success(result, "Certbot renewal")
@@ -2770,9 +3093,12 @@ def delete_lineage() -> None:
 def main() -> None:
     if os.geteuid() != 0:
         raise HelperError("This helper must run as root")
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command in {"hostinger-challenge-add", "hostinger-challenge-remove"} and len(sys.argv) == (4 if command.endswith("add") else 3):
+        hostinger_challenge(command.rpartition("-")[2], *sys.argv[2:])
+        return
     if len(sys.argv) != 2:
         raise HelperError("Exactly one command is required")
-    command = sys.argv[1]
     if command == "apply":
         apply_config(False)
     elif command == "apply-reload":
@@ -2825,6 +3151,14 @@ def main() -> None:
         cloudflare_preflight()
     elif command == "cloudflare-delete":
         cloudflare_delete()
+    elif command == "hostinger-store":
+        hostinger_store()
+    elif command == "hostinger-records":
+        hostinger_records()
+    elif command == "hostinger-test":
+        hostinger_preflight()
+    elif command == "hostinger-delete":
+        hostinger_delete()
     elif command == "install-hook":
         install_deploy_hook()
     elif command == "enrol-lineages":

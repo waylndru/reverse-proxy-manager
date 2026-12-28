@@ -156,7 +156,7 @@ def instructions(level: str) -> str:
         "After preparing, call `review_changes` and tell the owner what is waiting."
     )
     text += (
-        " With an account of Cloudflare in the manager, a host name without a DNS record gets one by itself when the "
+        " With an account of Cloudflare or Hostinger in the manager, a host name without a DNS record gets one by itself when the "
         "changes are applied; `dns` in the answers says what will happen."
     )
     if level == "draft":
@@ -510,7 +510,7 @@ def _prepared(db: Session, **facts) -> dict:
 
 DNS_NOTES = {
     "missing": "There is no DNS record yet.", "points_here": "The DNS record is right.",
-    "points_elsewhere": "The DNS record leads to another address, so visitors do not come here. It is not changed; the owner can do that at Cloudflare.",
+    "points_elsewhere": "The DNS record leads to another address, so visitors do not come here. It is not changed; the owner can do that at the DNS provider.",
     "not_managed": "The manager has no DNS account for this name. The owner has to make sure that it points to this server.",
     "unknown": "The DNS could not be looked at.",
 }
@@ -685,7 +685,7 @@ class RecordFilter(schemas.StrictModel):
 @tool("read", "DNS records", RecordFilter)
 def list_dns_records(db, values, _caller):
     """Without a name: whether the DNS records of all published names lead to this server. With a name:
-    the records at Cloudflare at and below it. `made_here` marks those the manager created; only these
+    the records at the DNS provider at and below it. `made_here` marks those the manager created; only these
     can be deleted here. Works for the zones of the DNS accounts in the manager."""
     zones = sorted({zone for provider in db.query(models.DNSProvider) for zone in provider.zones})
     if not zones:
@@ -698,7 +698,8 @@ def list_dns_records(db, values, _caller):
         raise Problem(f"No DNS account manages '{name}'. Zones: {', '.join(zones)}.")
     found = [row for row in dns.own_records(db, account) if row["name"] == name or row["name"].endswith(f".{name}")]
     return {"count": len(found), "records": [
-        {key: row[key] for key in ("type", "name", "content", "proxied", "made_here")} for row in found[:200]
+        {key: row[key] for key in ("type", "name", "content", "proxied", "made_here")} | ({"switched_off": True} if row.get("disabled") else {})
+        for row in found[:200]
     ]}
 
 
@@ -1010,14 +1011,14 @@ class NewRecord(schemas.StrictModel):
     name: str = Field(max_length=253, description="For example app.example.com or *.example.com")
     type: Literal["A", "AAAA", "CNAME"] = "A"
     content: str = Field(default="", max_length=253, description="IP address, or the name a CNAME leads to; this server when empty")
-    proxied: bool = Field(default=False, description="Let visitors come through Cloudflare. Not for remote desktops, games and other ports")
+    proxied: bool = Field(default=False, description="Let visitors come through Cloudflare, only for its zones. Not for remote desktops, games and other ports")
 
     _validate_name = field_validator("name")(schemas._domain)
 
 
 @tool("apply", "Create a DNS record", NewRecord)
 def create_dns_record(db, values, _caller):
-    """Create a record at Cloudflare at once, without a trial. Not needed for a site that is about to be
+    """Create a record at the DNS provider at once, without a trial. Not needed for a site that is about to be
     published where records are created by themselves. Records that exist are never changed."""
     if values.type == "CNAME" and not values.content:
         raise Problem("Say where the CNAME leads.")
@@ -1031,7 +1032,7 @@ class OldRecord(schemas.StrictModel):
 
 @tool("apply", "Delete a DNS record", OldRecord, destructive=True)
 def delete_dns_record(db, values, _caller):
-    """Delete a record at Cloudflare at once. Works only for records that this manager created."""
+    """Delete a record at the DNS provider at once. Works only for records that this manager created."""
     return {"deleted": dns.remove(db, values.name.strip().lower().rstrip("."), values.type)}
 
 

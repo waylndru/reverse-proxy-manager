@@ -66,7 +66,7 @@ class DNSProviderApiTests(unittest.TestCase):
         token = "cloudflare-test-token-value-123456"
         with patch.object(
             ssl_manager,
-            "store_cloudflare_credentials",
+            "store_dns_credentials",
             return_value={"zones": ["example.com"]},
         ) as store:
             response = self.client.post(
@@ -121,7 +121,7 @@ class DNSProviderApiTests(unittest.TestCase):
             ))
             db.commit()
             provider_id = provider.id
-        with patch.object(ssl_manager, "delete_cloudflare_credentials") as delete:
+        with patch.object(ssl_manager, "delete_dns_credentials") as delete:
             response = self.client.delete(
                 f"/api/dns-providers/{provider_id}",
                 headers=self.headers,
@@ -182,6 +182,26 @@ class DNSProviderApiTests(unittest.TestCase):
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["progress"], 100)
         self.assertEqual(job["certificate_id"], 42)
+
+    def test_hostinger_keeps_the_zones_its_certificates_need(self):
+        with patch.object(ssl_manager, "run_helper_json", side_effect=lambda command, json_input, timeout: {"zones": json_input["zones"]}) as helper:
+            body = {"name": "friend", "provider": "hostinger", "zones": ["example.com"], "api_token": "t" * 40}
+            self.assertEqual(self.client.post("/api/dns-providers", headers=self.headers, json={**body, "provider": "other"}).status_code, 422)
+            made = self.client.post("/api/dns-providers", headers=self.headers, json=body)
+            self.assertEqual((made.status_code, made.json()["provider"], helper.call_args.args), (200, "hostinger", ("hostinger-store",)))
+            with self.factory() as db:
+                db.add(models.Certificate(
+                    domain="example.com", san_domains="*.example.com", cert_type="letsencrypt", cert_path="c", key_path="k",
+                    combined_path="b", dns_provider_id=made.json()["id"],
+                ))
+                db.commit()
+            twice = self.client.post("/api/dns-providers", headers=self.headers, json={**body, "name": "second"})
+            self.assertEqual(twice.status_code, 409, twice.text)
+            path = f"/api/dns-providers/{made.json()['id']}/token"
+            answer = self.client.put(path, headers=self.headers, json={"zones": ["other.org"], "api_token": "n" * 40})
+            self.assertEqual(answer.status_code, 409, answer.text)
+            answer = self.client.put(path, headers=self.headers, json={"zones": ["other.org", "example.com"], "api_token": "n" * 40})
+            self.assertEqual((answer.status_code, helper.call_args.args), (200, ("hostinger-store",)))
 
 
 if __name__ == "__main__":

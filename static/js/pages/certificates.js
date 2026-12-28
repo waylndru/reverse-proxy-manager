@@ -5,8 +5,8 @@ const namesOf = item => [item.domain, ...item.san_domains.split(',').filter(Bool
 const usage = item => store.frontends.filter(frontend => frontend.ssl_cert_id === item.id || frontend.ssl_certificate_ids.includes(item.id)).map(frontend => frontend.name);
 const STEPS = {
   'Preparing certificate request': 'Getting ready', 'Generating a self-signed certificate': 'Creating the certificate',
-  'Checking Cloudflare zone and ACME challenge records': 'Checking the zone at Cloudflare',
-  'Certbot is creating DNS TXT records and waiting for Cloudflare propagation': 'Let’s Encrypt checks the records in DNS. This takes a minute or two.',
+  'Checking the DNS zone and ACME challenge records': 'Checking the DNS zone',
+  'Certbot is creating DNS TXT records and waiting until they are visible': 'Let’s Encrypt checks the records in DNS. This takes a minute or two.',
   'Certbot is validating the HTTP-01 challenge': 'Let’s Encrypt opens your site over port 80',
   'Certificate received; saving metadata': 'The certificate is here, saving it',
   'Certificate issued successfully': 'Choose it in an entry point and apply the changes', 'Certificate issuance failed': 'The certificate was not issued:',
@@ -50,8 +50,8 @@ function IssueDialog({ providers, onClose }) {
     <${Segmented} label=${t('Kind')} value=${form.kind} onChange=${kind => change({ kind })} options=${[['letsencrypt', 'Let’s Encrypt'], ['upload', t('Upload')], ['self-signed', t('Self-signed')]]} />
     <${Field} label=${form.kind === 'upload' ? t('Main host name') : t('Host names')} hint=${form.kind === 'upload' ? '' : t('Separate with spaces, the first one is the main name')}><${Text} class="mono" value=${form.names} onInput=${names => change({ names })} placeholder="example.com www.example.com" required /><//>
     ${form.kind === 'letsencrypt' && html`<${Field} label=${t('E-mail for expiry notices')}><${Text} type="email" value=${form.email} onInput=${email => change({ email })} /><//>
-      <${Field} label=${t('How to prove the names are yours')} error=${wildcard && form.challenge === 'http-01' && t('Names with * can only be proved through DNS')}><${Select} value=${form.challenge} onChange=${challenge => change({ challenge })} options=${[['http-01', t('Over port 80 (HTTP-01)')], ['dns-01', t('Through Cloudflare DNS (DNS-01)')]]} /><//>
-      ${form.challenge === 'dns-01' && (providers.length ? html`<div class="form-grid"><${Field} label=${t('DNS account')}><${Select} value=${form.provider} onChange=${provider => change({ provider })} options=${providers.map(item => [item.id, `${item.name}: ${item.zones.join(', ')}`])} /><//>
+      <${Field} label=${t('How to prove the names are yours')} error=${wildcard && form.challenge === 'http-01' && t('Names with * can only be proved through DNS')}><${Select} value=${form.challenge} onChange=${challenge => change({ challenge })} options=${[['http-01', t('Over port 80 (HTTP-01)')], ['dns-01', t('Through DNS (DNS-01)')]]} /><//>
+      ${form.challenge === 'dns-01' && (providers.length ? html`<div class="form-grid"><${Field} label=${t('DNS account')}><${Select} value=${form.provider} onChange=${provider => change({ provider })} options=${providers.map(item => [item.id, `${item.name} (${DNS[item.provider][0]}): ${item.zones.join(', ')}`])} /><//>
         <${Field} label=${t('Wait for DNS, seconds')}><${Num} min="10" max="300" value=${form.wait} onInput=${wait => change({ wait })} /><//></div>` : html`<p class="field-error">${t('Add a DNS account first.')}</p>`)}`}
     ${form.kind === 'upload' && html`<${Field} wide label=${t('Certificate with its chain (PEM)')}><${Area} class="mono" rows="5" value=${form.cert} onInput=${cert => change({ cert })} placeholder="-----BEGIN CERTIFICATE-----" required /><//>
       <${Field} wide label=${t('Private key (PEM)')}><${Area} class="mono" rows="4" value=${form.key} onInput=${key => change({ key })} required /><//>`}
@@ -70,15 +70,22 @@ function SetDialog({ set, onClose }) {
     <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><${Submit} disabled=${!form.certificate_ids.length}>${t('Save')}<//></footer><//><//>`;
 }
 
+const DNS = {
+  cloudflare: ['Cloudflare', 'https://dash.cloudflare.com/profile/api-tokens', 'The token needs the rights Zone / DNS / Edit and Zone / Zone / Read for the needed zones only.'],
+  hostinger: ['Hostinger', 'https://hpanel.hostinger.com/profile/api', 'Hostinger has no limited tokens: this one opens the whole account. The manager uses it only for the DNS of the zones below, and only root can read it on the server. If it expires, certificates stop renewing.'],
+};
 function ProviderDialog({ provider, onClose }) {
+  const [kind, setKind] = useState(provider?.provider || 'cloudflare');
+  const [label, link, rights] = DNS[kind];
   const [form, setForm] = useState({ name: provider?.name || '', zones: provider?.zones.join(' ') || '', token: '' });
   const save = async () => {
     const zones = form.zones.split(/[\s,]+/).filter(Boolean);
-    if (await attempt(() => (provider ? api(`/dns-providers/${provider.id}/token`, 'PUT', { zones, api_token: form.token }) : api('/dns-providers', 'POST', { name: form.name, zones, api_token: form.token })), t('Token checked and saved'))) onClose();
+    if (await attempt(() => (provider ? api(`/dns-providers/${provider.id}/token`, 'PUT', { zones, api_token: form.token }) : api('/dns-providers', 'POST', { name: form.name.trim() || kind, provider: kind, zones, api_token: form.token })), t('Token checked and saved'))) onClose();
   };
-  return html`<${Dialog} title=${provider ? t('Replace the token of {name}', { name: provider.name }) : t('Cloudflare account')} onClose=${onClose}><${Form} class="stack" onSubmit=${save}>
-    <p>${t('Create a token at Cloudflare with the rights Zone / DNS / Edit and Zone / Zone / Read for the needed zones only.')}</p>
-    ${!provider && html`<${Field} label=${t('Name')}><${Text} value=${form.name} onInput=${name => setForm({ ...form, name })} placeholder="cloudflare" required /><//>`}
+  return html`<${Dialog} title=${provider ? t('Replace the token of {name}', { name: provider.name }) : t('DNS account')} onClose=${onClose}><${Form} class="stack" onSubmit=${save}>
+    ${!provider && html`<${Segmented} label=${t('Provider')} value=${kind} onChange=${setKind} options=${Object.entries(DNS).map(([id, [title]]) => [id, title])} />`}
+    <p>${t(rights)} <a href=${link} target="_blank" rel="noreferrer">${t('Create a token at {name}', { name: label })}</a></p>
+    ${!provider && html`<${Field} label=${t('Name')}><${Text} value=${form.name} onInput=${name => setForm({ ...form, name })} placeholder=${kind} /><//>`}
     <${Field} label=${t('Zones')} hint=${t('Separate with spaces')}><${Text} class="mono" value=${form.zones} onInput=${zones => setForm({ ...form, zones })} placeholder="example.com" required /><//>
     <${Field} label=${t('API token')}><${Text} type="password" autocomplete="off" value=${form.token} onInput=${token => setForm({ ...form, token })} required /><//>
     <footer><${Button} onClick=${onClose}>${t('Cancel')}<//><${Submit}>${t('Check and save')}<//></footer><//><//>`;
@@ -87,7 +94,7 @@ function ProviderDialog({ provider, onClose }) {
 const RECORDS = { points_here: ['ok', 'Leads here'], missing: ['warn', 'No record'], points_elsewhere: ['bad', 'Leads to another address'], unknown: ['idle', 'Could not be checked'] };
 function RecordsDialog({ onClose }) {
   const names = useLoad(() => api('/dns/names'), []);
-  return html`<${Dialog} title=${t('DNS records of the published names')} onClose=${onClose}>${names.error ? html`<p class="field-error">${names.error}</p>` : !names.data ? html`<p class="muted">${t('Asking Cloudflare…')}</p>` : !names.data.length ? html`<p>${t('No published name belongs to a zone of these accounts.')}</p>`
+  return html`<${Dialog} title=${t('DNS records of the published names')} onClose=${onClose}>${names.error ? html`<p class="field-error">${names.error}</p>` : !names.data ? html`<p class="muted">${t('Asking the DNS provider…')}</p>` : !names.data.length ? html`<p>${t('No published name belongs to a zone of these accounts.')}</p>`
     : html`<table class="table"><tbody>${names.data.map(item => html`<tr key=${item.name}><td><${Lamp} state=${RECORDS[item.state][0]} /></td><td class="mono">${item.name}</td><td>${t(RECORDS[item.state][1])} <span class="muted">${item.points_to.join(', ') || item.reason}</span></td>
       <td>${item.state === 'missing' && html`<${Action} onClick=${async () => { if (await attempt(() => api('/dns/names', 'POST', { name: item.name }), t('Record created'))) names.reload(); }}>${t('Create')}<//>`}</td></tr>`)}</tbody></table>`}
     <footer><${Button} onClick=${onClose}>${t('Close')}<//></footer><//>`;
@@ -119,7 +126,7 @@ export function Certificates() {
     <div class="columns even"><section class="plate"><h2>${t('Sets')}</h2><p class="muted">${t('Several certificates for one port')}</p><ul class="address-list">${store.certificateSets.map(set => html`<li key=${set.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'set', set })}>${set.name}</button><span class="muted">${tn('{n} certificate|{n} certificates', set.certificate_ids.length)}</span>
         <button type="button" class="icon-button" aria-label=${t('Delete')} disabled=${set.frontend_names.length > 0} onClick=${() => remove(`/certificate-sets/${set.id}`, set.name, t('The certificates themselves stay.'))}><${Icon} name="trash" /></button></li>`)}</ul>
         <${Button} icon="plus" disabled=${!store.certificates.length} onClick=${() => setDialog({ kind: 'set' })}>${t('New certificate set')}<//></section>
-      <section class="plate"><h2>${t('DNS accounts')}</h2><p class="muted">${t('For certificates with *, servers without port 80 and DNS records')}</p><ul class="address-list">${(providers.data || []).map(item => html`<li key=${item.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'provider', provider: item })}>${item.name}</button><span class="muted">${item.zones.join(', ')}</span>
+      <section class="plate"><h2>${t('DNS accounts')}</h2><p class="muted">${t('For certificates with *, servers without port 80 and DNS records')}</p><ul class="address-list">${(providers.data || []).map(item => html`<li key=${item.id}><button type="button" class="link" onClick=${() => setDialog({ kind: 'provider', provider: item })}>${item.name}</button><span class="muted">${DNS[item.provider][0]}: ${item.zones.join(', ')}</span>
         <button type="button" class="icon-button" aria-label=${t('Delete')} onClick=${() => remove(`/dns-providers/${item.id}`, item.name, t('The stored token will be erased.'))}><${Icon} name="trash" /></button></li>`)}</ul><${Button} icon="plus" onClick=${() => setDialog({ kind: 'provider' })}>${t('Add an account')}<//>${providers.data?.length > 0 && html`<${DnsSettings} onRecords=${() => setDialog({ kind: 'records' })} />`}</section></div>
     ${dialog?.kind === 'records' && html`<${RecordsDialog} onClose=${close} />`}${dialog?.kind === 'issue' && html`<${IssueDialog} providers=${providers.data || []} onClose=${close} />`}${dialog?.kind === 'set' && html`<${SetDialog} set=${dialog.set} onClose=${close} />`}${dialog?.kind === 'provider' && html`<${ProviderDialog} provider=${dialog.provider} onClose=${close} />`}`;
 }
