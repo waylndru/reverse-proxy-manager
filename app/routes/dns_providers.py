@@ -17,6 +17,14 @@ def list_dns_providers(db: Session = Depends(get_db)):
     return db.query(models.DNSProvider).order_by(models.DNSProvider.name).all()
 
 
+def _refuse_taken(db: Session, zones: list[str], own: models.DNSProvider | None = None) -> None:
+    """With a zone in two accounts, records could go to the one that no longer serves it."""
+    for other in db.query(models.DNSProvider):
+        taken = set(zones).intersection(other.zones).difference(own.zones if own else ())
+        if other is not own and taken:
+            raise HTTPException(409, f"The zone '{sorted(taken)[0]}' belongs to the account '{other.name}'. Remove it there first")
+
+
 @router.post("/api/dns-providers", response_model=schemas.DNSProviderOut)
 def create_dns_provider(
     data: schemas.DNSProviderCreate,
@@ -25,9 +33,11 @@ def create_dns_provider(
 ):
     if db.query(models.DNSProvider).filter(models.DNSProvider.name == data.name).first():
         raise HTTPException(409, "A DNS provider with this name already exists")
+    _refuse_taken(db, data.zones)
     credential_ref = secrets.token_hex(16)
     try:
-        result = ssl_manager.store_cloudflare_credentials(
+        result = ssl_manager.store_dns_credentials(
+            data.provider,
             credential_ref,
             data.zones,
             data.api_token,
@@ -37,7 +47,7 @@ def create_dns_provider(
     now = datetime.now(timezone.utc)
     provider = models.DNSProvider(
         name=data.name,
-        provider="cloudflare",
+        provider=data.provider,
         credential_ref=credential_ref,
         token_fingerprint=f"sha256:{hashlib.sha256(data.api_token.encode()).hexdigest()[:12]}",
         verified_at=now,
@@ -57,7 +67,7 @@ def create_dns_provider(
         db.commit()
     except Exception:
         db.rollback()
-        ssl_manager.delete_cloudflare_credentials(credential_ref)
+        ssl_manager.delete_dns_credentials(data.provider, credential_ref)
         raise
     db.refresh(provider)
     return provider
@@ -73,8 +83,15 @@ def rotate_dns_provider_token(
     provider = db.get(models.DNSProvider, provider_id)
     if not provider:
         raise HTTPException(404, "DNS provider not found")
+    _refuse_taken(db, data.zones, provider)
+    if provider.provider == "hostinger":  # the zones decide what its token may be used for, also when a certificate renews
+        for certificate in db.query(models.Certificate).filter_by(dns_provider_id=provider.id):
+            for name in (certificate.domain, *filter(None, certificate.san_domains.split(","))):
+                if not any(f".{name}".endswith(f".{zone}") for zone in data.zones):
+                    raise HTTPException(409, f"The certificate for '{name}' needs its zone here to renew")
     try:
-        result = ssl_manager.store_cloudflare_credentials(
+        result = ssl_manager.store_dns_credentials(
+            provider.provider,
             provider.credential_ref,
             data.zones,
             data.api_token,
@@ -109,7 +126,8 @@ def preflight_dns_provider(
     if not provider:
         raise HTTPException(404, "DNS provider not found")
     try:
-        return ssl_manager.test_cloudflare_credentials(
+        return ssl_manager.test_dns_credentials(
+            provider.provider,
             provider.credential_ref,
             provider.zones,
             data.domains,
@@ -134,7 +152,7 @@ def delete_dns_provider(
     if any(job["status"] in {"queued", "running"} for job in list(CERTIFICATE_JOBS.values())):
         raise HTTPException(409, "A certificate is being issued right now; try again when that is done")
     try:
-        ssl_manager.delete_cloudflare_credentials(provider.credential_ref)
+        ssl_manager.delete_dns_credentials(provider.provider, provider.credential_ref)
     except RuntimeError as exc:
         raise HTTPException(500, str(exc)) from exc
     user = db.get(models.User, request.state.user_id)

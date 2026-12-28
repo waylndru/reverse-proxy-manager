@@ -84,7 +84,7 @@ def _create_certificate_record(
                 _update_certificate_job(
                     job_id,
                     status="running",
-                    stage="Checking Cloudflare zone and ACME challenge records",
+                    stage="Checking the DNS zone and ACME challenge records",
                     progress=20,
                 )
                 provider = db.get(models.DNSProvider, data.dns_provider_id)
@@ -92,7 +92,8 @@ def _create_certificate_record(
                     raise ValueError("DNS provider not found")
                 domains = [data.domain]
                 domains.extend(item for item in data.san_domains.split(",") if item)
-                ssl_manager.test_cloudflare_credentials(
+                ssl_manager.test_dns_credentials(
+                    provider.provider,
                     provider.credential_ref,
                     provider.zones,
                     domains,
@@ -102,8 +103,7 @@ def _create_certificate_record(
                     job_id,
                     status="running",
                     stage=(
-                        "Certbot is creating DNS TXT records and waiting for "
-                        "Cloudflare propagation"
+                        "Certbot is creating DNS TXT records and waiting until they are visible"
                     ),
                     detail=(
                         "This normally takes 30–90 seconds. Keep this window open; "
@@ -129,6 +129,7 @@ def _create_certificate_record(
                 data.challenge_type,
                 credential_ref,
                 data.propagation_seconds,
+                provider.provider if provider else "",
             )
         else:
             raise HTTPException(400, "Invalid cert_type. Use 'self-signed' or 'letsencrypt'")

@@ -69,7 +69,7 @@ maintenance.
 A certificate is copied as it is. If it comes from Let’s Encrypt, the program
 that renewed it does not work any more, so the manager takes over: thirty days
 before the end it has the certificate issued anew and applies it. Names with an
-asterisk need a [Cloudflare account](CERTIFICATES.md#cloudflare-dns-01) for that.
+asterisk need a [DNS account](CERTIFICATES.md#dns-accounts) for that.
 You hear about any other certificate before it ends.
 
 ## Going back later

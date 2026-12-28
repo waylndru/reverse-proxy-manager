@@ -89,11 +89,11 @@ a phone.
   3389. `pc.example.com` and `server.example.com` open different machines,
   signing in (NLA) and certificates stay untouched.
   [How it works](docs/SERVERS.md#remote-desktops-by-name)
-- **Certificates**: Let’s Encrypt over HTTP-01 or Cloudflare DNS-01, wildcards,
+- **Certificates**: Let’s Encrypt over HTTP-01 or DNS-01 (Cloudflare, Hostinger), wildcards,
   uploads, sets for one port, automatic renewal.
 - **Route check**: enter an address and see which rule, service and server get
   the request, and what the web server answers.
-- **DNS records**: a newly published name gets its record at Cloudflare by
+- **DNS records**: a newly published name gets its record at Cloudflare or Hostinger by
   itself. [How it works](docs/CERTIFICATES.md#dns-records)
 - **AI assistants**: Claude and other programs that speak MCP look after the
   server with you. Ask from your phone why a site does not open, or have a new
@@ -214,7 +214,7 @@ To install a certain release, branch or commit, name it in `RPM_REF`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/waylndru/reverse-proxy-manager/main/bootstrap.sh \
-  | sudo RPM_REF=v4.11.1 bash
+  | sudo RPM_REF=v4.12.0 bash
 ```
 
 Going back to an older release this way is not supported, because its database
@@ -262,7 +262,7 @@ statistics socket.
 - [AI assistants: connecting Claude, permissions, safety](docs/ASSISTANTS.md)
 - [Monitoring, notifications and data kept](docs/MONITORING.md)
 - [Authentication and account recovery](docs/AUTHENTICATION.md)
-- [Certificates, HTTP-01 and Cloudflare DNS-01](docs/CERTIFICATES.md)
+- [Certificates, HTTP-01 and DNS-01](docs/CERTIFICATES.md)
 - [Storage, backup retention and restore](docs/STORAGE.md)
 - [Logging and diagnostics](docs/LOGGING.md)
 - [Command-line reference](docs/CLI.md)
@@ -442,7 +442,7 @@ as plain ES modules without a build step. Nothing is loaded from other sites,
 and there is no telemetry. The server itself contacts others for:
 
 - certificates from Let's Encrypt;
-- DNS records at Cloudflare if you add an account, and `1.1.1.1` to learn the
+- DNS records at Cloudflare or Hostinger if you add an account, and `1.1.1.1` to learn the
   public address of the server unless you enter it;
 - new versions of the web servers, at haproxy.org, nginx.org, github.com,
   Launchpad, haproxy.debian.net and the package sources of the system;

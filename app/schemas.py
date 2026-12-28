@@ -785,6 +785,7 @@ class CertUpload(StrictModel):
 
 class DNSProviderCreate(StrictModel):
     name: str
+    provider: Literal["cloudflare", "hostinger"] = "cloudflare"
     zones: list[str] = Field(min_length=1, max_length=20)
     api_token: str = Field(min_length=20, max_length=512)
 

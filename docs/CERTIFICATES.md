@@ -1,7 +1,7 @@
 # Certificates
 
 Reverse Proxy Manager supports self-signed and uploaded certificates plus Let's
-Encrypt issuance through HTTP-01 or Cloudflare DNS-01. Certificate operations do
+Encrypt issuance through HTTP-01 or DNS-01 (Cloudflare, Hostinger). Certificate operations do
 not attach a certificate to a frontend and do not apply the generated
 configuration. Frontend changes still take effect only through **Apply** on the
 **Changes** page.
@@ -24,7 +24,12 @@ Before issuing:
 
 HTTP-01 does not support wildcard names.
 
-## Cloudflare DNS-01
+## DNS accounts
+
+DNS-01 proves a name through a TXT record. The manager creates it at Cloudflare or
+Hostinger; the zone has to be served by the name servers of that provider.
+
+### Cloudflare
 
 DNS-01 can issue normal and wildcard certificates. Port 80 and A/AAAA records
 are not required for issuance. Cloudflare's proxied/unproxied switch does not
@@ -55,6 +60,30 @@ The directory is mode `0700`; credential files are root-owned mode `0600`.
 The database stores only the provider type, zone names, opaque credential
 reference, verification time and a short SHA-256 fingerprint.
 
+### Hostinger
+
+1. Open **hPanel → Account → API** (https://hpanel.hostinger.com/profile/api).
+2. Create a token and note when it expires: after that day certificates stop
+   renewing until you enter a new one.
+3. Add an account under **Certificates, DNS accounts**, choose **Hostinger**, enter
+   the zones and paste the token. The check creates a TXT record and removes it.
+
+What is different from Cloudflare:
+
+- Hostinger has no tokens for DNS only. This one can do everything the account can,
+  including purchases and servers. The manager uses it for the DNS of the zones you
+  entered and nothing else. It is kept, with these zones, in
+  `/etc/letsencrypt/reverse-proxy-manager/hostinger/<credential-ref>.json`, which only
+  root can read, and the web part of the manager never gets it back.
+- Its records have no comments. The root helper therefore writes down which ones it
+  made in `/etc/reverse-proxy-manager/dns-records.json`. If this file is lost, for
+  example on a new server, the records stay and you delete them at Hostinger.
+- Hostinger refuses requests from some addresses, for example of a VPN or tunnel. The
+  manager then says that this server is not let in; another token does not help.
+  Check which way this server takes to `developers.hostinger.com`.
+- Certbot has no part for Hostinger. It calls the root helper instead, also for
+  automatic renewals.
+
 ## DNS records
 
 With **Create missing DNS records** under **Certificates, DNS accounts** the
@@ -63,17 +92,17 @@ manager also creates the record of a newly published name:
 - It happens when the changes are applied, for names in the zones of the DNS
   accounts. A record that exists is never changed, wherever it leads.
 - The record is an `A` record (`AAAA` for an IPv6 address) without Cloudflare's
-  proxy. Its comment is `Reverse Proxy Manager` and a number of this installation,
+  proxy. At Cloudflare its comment is `Reverse Proxy Manager` and a number of this installation,
   so that two managers can share a zone.
 - When the name is deleted or the change is undone, the record goes too, but only
-  if it has that comment and still leads to this server. While a change is on
+  if this manager made it and it still leads to this server. While a change is on
   trial no record is deleted.
 - The address is the one that most published names in the zone already lead to,
   otherwise the address this server has on the internet. If the two differ and
   neither is confirmed, the manager creates nothing and asks you to enter the
   address. Enter it yourself if visitors arrive at another one.
 - Up to 50 names are handled at once; the others are reported.
-- If Cloudflare does not answer, the sites work all the same. The journal says so,
+- If the provider does not answer, the sites work all the same. The journal says so,
   and **Check the records of the published names** creates what is missing.
 
 The token for certificates has the needed rights already.
@@ -85,7 +114,7 @@ the apex `example.com`. When a wildcard is the first name you enter, the manager
 therefore makes `example.com` the primary name and adds `*.example.com` as a
 SAN.
 
-Choose **Through Cloudflare DNS (DNS-01)**, select a DNS account, enter the
+Choose **Through DNS (DNS-01)**, select a DNS account, enter the
 names and press **Issue**. Before Certbot starts, the manager checks that:
 
 - every requested name belongs to one of the configured zones;
@@ -100,7 +129,7 @@ The web interface starts certificate issuance as a background server job and
 polls its authenticated status endpoint. The dialog remains open and shows a
 progress bar with the current step:
 
-- Cloudflare/ACME preflight;
+- check of the DNS zone;
 - Certbot validation and DNS propagation waiting;
 - certificate metadata storage;
 - completion or the exact safe error returned by the server.
@@ -181,7 +210,7 @@ All Let's Encrypt certificates are automatically renewable. Each Certbot
 lineage retains its own authenticator:
 
 - existing HTTP-01 lineages renew through webroot;
-- DNS-01 lineages renew through their stored Cloudflare credential file.
+- DNS-01 lineages renew with the stored token of their DNS account.
 
 The manager invokes plain `certbot renew --non-interactive`, only without its
 random delay; it never forces one authenticator across all lineages. The deploy hook copies the renewed lineage

@@ -64,7 +64,7 @@ def renew(db: Session) -> None:
         try:
             fresh = ssl_manager.request_letsencrypt(
                 plain, ",".join(name for name in names if name != plain), challenge_type="dns-01" if provider else "http-01",
-                credential_ref=provider.credential_ref if provider else None,
+                credential_ref=provider.credential_ref if provider else None, dns_provider=provider.provider if provider else "",
             )
         except (RuntimeError, ValueError) as exc:
             _failed[row.id] = time.monotonic()

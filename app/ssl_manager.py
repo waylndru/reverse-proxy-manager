@@ -214,6 +214,7 @@ def request_letsencrypt(
     challenge_type: str = "http-01",
     credential_ref: str | None = None,
     propagation_seconds: int = 30,
+    dns_provider: str = "",
 ) -> dict:
     domains = [domain]
     if san_domains:
@@ -229,12 +230,14 @@ def request_letsencrypt(
             "storage_key": storage_key,
         }
         if credential_ref:
-            payload["credential_ref"] = credential_ref
+            if not dns_provider:
+                raise ValueError("whose credentials are these?")
+            payload |= {"credential_ref": credential_ref, "dns_provider": dns_provider}
         result = run_helper_json(
             "certbot-issue",
             json_input=payload,
-            # Certbot itself is limited to 180 s plus the DNS propagation delay.
-            timeout=240 + (propagation_seconds if challenge_type == "dns-01" else 0),
+            # Certbot itself is limited to 180 s plus the DNS propagation delay, and 150 s more for Hostinger.
+            timeout=(390 if dns_provider == "hostinger" else 240) + (propagation_seconds if challenge_type == "dns-01" else 0),
         )
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(str(exc)) from exc
@@ -255,20 +258,21 @@ def request_letsencrypt(
 
 def renew_certificates() -> tuple[bool, str]:
     try:
-        message = run_helper("certbot-renew", timeout=420)
+        message = run_helper("certbot-renew", timeout=1260)
         return True, message
     except (PrivilegedOperationError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
 
 
-def store_cloudflare_credentials(
+def store_dns_credentials(
+    provider: str,
     credential_ref: str,
     zones: list[str],
     api_token: str,
 ) -> dict:
     try:
         return run_helper_json(
-            "cloudflare-store",
+            f"{provider}-store",
             json_input={
                 "credential_ref": credential_ref,
                 "zones": zones,
@@ -280,14 +284,15 @@ def store_cloudflare_credentials(
         raise RuntimeError(str(exc)) from exc
 
 
-def test_cloudflare_credentials(
+def test_dns_credentials(
+    provider: str,
     credential_ref: str,
     zones: list[str],
     domains: list[str],
 ) -> dict:
     try:
         return run_helper_json(
-            "cloudflare-test",
+            f"{provider}-test",
             json_input={
                 "credential_ref": credential_ref,
                 "zones": zones,
@@ -299,10 +304,10 @@ def test_cloudflare_credentials(
         raise RuntimeError(str(exc)) from exc
 
 
-def delete_cloudflare_credentials(credential_ref: str) -> None:
+def delete_dns_credentials(provider: str, credential_ref: str) -> None:
     try:
         run_helper(
-            "cloudflare-delete",
+            f"{provider}-delete",
             json_input={"credential_ref": credential_ref},
             timeout=20,
         )

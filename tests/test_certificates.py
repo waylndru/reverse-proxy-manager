@@ -92,7 +92,7 @@ class CreationTests(CertificateFixture):
             email="admin@example.com",
         )
         with (
-            patch.object(ssl_manager, "test_cloudflare_credentials"),
+            patch.object(ssl_manager, "test_dns_credentials"),
             patch.object(ssl_manager, "request_letsencrypt", side_effect=issue),
             patch.object(ssl_manager, "delete_letsencrypt_lineage") as delete,
         ):

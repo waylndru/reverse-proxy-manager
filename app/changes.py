@@ -245,7 +245,7 @@ def _tables_of(backup: str) -> dict:
 def follow_names(db: Session, before: dict, after: dict, final: bool = True) -> list[dict]:
     """DNS records for new names, and none for removed ones as soon as nothing can bring them back.
 
-    Cloudflare may be slow, so this belongs outside of the lock that keeping and undoing wait for."""
+    The DNS provider may be slow, so this belongs outside of the lock that keeping and undoing wait for."""
     names = dns.follow(db, before, after)
     return names + (dns.forget(db, before, after) or []) if final else names
 

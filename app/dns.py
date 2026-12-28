@@ -1,4 +1,4 @@
-"""Names in the DNS of Cloudflare for what is published here.
+"""Names in the DNS of Cloudflare or Hostinger for what is published here.
 
 A record is created when a new name is put to work, not when it is prepared, and removed when
 the name is gone for good. Only records that carry the mark of the manager are ever removed, and
@@ -19,7 +19,9 @@ from .engines import applied
 from .privileged import PrivilegedOperationError, run_helper_json
 
 AUTO, ADDRESS = "dns_auto", "dns_address"
-KINDS = ("A", "AAAA", "CNAME")
+KINDS = ("A", "AAAA", "CNAME", "ALIAS")
+POINTERS = ("CNAME", "ALIAS")  # they name another name
+LABELS = {"cloudflare": "Cloudflare", "hostinger": "Hostinger"}
 MOST_AT_ONCE = 50
 ENTER_IT = "Enter it under Certificates, DNS accounts."
 UNSURE = f"It is not certain which address this server has on the internet. {ENTER_IT}"
@@ -57,14 +59,14 @@ def account_for(db: Session, name: str) -> tuple[models.DNSProvider, str] | None
 def _ask(provider: models.DNSProvider, zone: str, action: str, **values) -> dict:
     try:
         return run_helper_json(
-            "cloudflare-records",
+            f"{provider.provider}-records",
             json_input={"credential_ref": provider.credential_ref, "zone": zone, "action": action, **values},
-            timeout=60,
+            timeout=150 if provider.provider == "hostinger" else 60,  # it asks for a pause after 90 requests
         )
     except (PrivilegedOperationError, OSError, ValueError) as exc:
         raise DnsProblem(str(exc)) from exc
     except Exception as exc:  # subprocess.TimeoutExpired
-        raise DnsProblem("Cloudflare did not answer in time") from exc
+        raise DnsProblem(f"{LABELS[provider.provider]} did not answer in time") from exc
 
 
 def records(provider: models.DNSProvider, zone: str, address: str = "") -> list[dict]:
@@ -149,7 +151,8 @@ def _locate(db: Session, known: list[dict]) -> tuple[str, bool]:
         return chosen, True
     here = published(applied.tables())
     used = Counter(
-        row["content"] for row in known if row["type"] == "A" and row["name"] in here and _public(row["content"])
+        row["content"] for row in known
+        if row["type"] == "A" and row["name"] in here and _public(row["content"]) and not row.get("disabled")
     )
     outside = _seen_from_outside()
     usual = used.most_common(1)[0][0] if used else outside
@@ -185,6 +188,7 @@ def own_records(db: Session, account: tuple[models.DNSProvider, str]) -> list[di
 
 def _of(known: list[dict], name: str) -> list[dict]:
     """What answers for a name: its own records, else those of the nearest wildcard."""
+    known = [row for row in known if not row.get("disabled")]
     own = [row for row in known if row["name"] == name and row["type"] in KINDS]
     if own:
         return own
@@ -198,7 +202,7 @@ def _of(known: list[dict], name: str) -> list[dict]:
 
 
 def _leads_to(row: dict, address: str, known: list[dict], depth: int = 0) -> bool:
-    if row["type"] != "CNAME":
+    if row["type"] not in POINTERS:
         return row["content"] == address
     target = row["content"].lower().rstrip(".")
     inside = _of(known, target)
@@ -218,7 +222,8 @@ def _judge(known: list[dict], name: str, address: str, sure: bool = True) -> tup
     if any(_leads_to(row, address, known) for row in rows):
         return "points_here", targets
     # A wildcard that leads elsewhere does not keep a name from having a record of its own.
-    exact = any(row["name"] == name for row in rows)
+    off = [f"{row['type']} {row['content']} (switched off)" for row in known if row["name"] == name and row.get("disabled")]
+    exact, targets = bool(off) or any(row["name"] == name for row in rows), targets + off
     return ("points_elsewhere", targets) if exact else ("missing", targets)
 
 
@@ -247,14 +252,16 @@ def create(db: Session, name: str, kind: str = "A", content: str = "", proxied: 
     account = account_for(db, name)
     if account is None:
         raise DnsProblem(f"No DNS account manages '{name}'")
+    if proxied and account[0].provider != "cloudflare":
+        raise DnsProblem("Only Cloudflare can stand between visitors and this server; leave `proxied` off")
     known, here = _open(db, account)
     content = content or own_address(db, known)
     if kind == "A" and ":" in content:
         kind = "AAAA"
     taken = [row for row in known if row["name"] == name and row["type"] in KINDS]
-    if any(row["type"] == kind and row["content"].lower() == content.lower() for row in taken):
+    if any(row["type"] == kind and row["content"].lower() == content.lower() and not row.get("disabled") for row in taken):
         raise DnsProblem(f"'{name}' already leads to {content}")
-    if any("CNAME" in (row["type"], kind) or row["type"] == kind for row in taken):
+    if any(row["type"] in POINTERS or kind == "CNAME" or row["type"] == kind for row in taken):
         raise DnsProblem(
             f"'{name}' already has a record: {', '.join(row['type'] + ' ' + row['content'] for row in taken)}. "
             "Records that exist are not changed."
@@ -278,7 +285,7 @@ def remove(db: Session, name: str, kind: str = "") -> list[str]:
     ours = [row for row in rows if row["made_here"]]
     if not ours:
         raise DnsProblem(
-            f"The record of '{name}' was not made by this manager; the owner can delete it at Cloudflare" if rows
+            f"The record of '{name}' was not made by this manager; the owner can delete it at {LABELS[account[0].provider]}" if rows
             else f"'{name}' has no record"
         )
     for row in ours:
