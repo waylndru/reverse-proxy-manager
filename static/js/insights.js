@@ -20,7 +20,7 @@ const FINDINGS = {
   service_unused: ['Nothing leads to {service}', 'Add an address to it or delete it.'],
   maintenance_on: ['{service} is closed for maintenance', 'Visitors see the maintenance page.'],
   no_servers: ['{service} has no servers', 'Requests to it end with error 503.'],
-  no_health_check: ['{service} is not checked', '{engine} will keep sending requests even if it stops.'],
+  no_health_check: ['{service} is not checked', '{engine} will keep sending requests even if it stops, and you will not be told.'],
   certificate_expired: ['The certificate for {domain} has expired', 'Browsers refuse to open these sites.'],
   default_stats_password: ['Statistics are open with admin / admin', 'Anyone who can reach port {port} can read them.'],
   many_errors: ['{percent}% of requests end with a server error', 'Look at the errors of the last 15 minutes.'],

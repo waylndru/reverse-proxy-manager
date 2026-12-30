@@ -118,6 +118,20 @@ def _only_applied(items: list[dict]) -> list[dict]:
     return [item for item in items if item["host"] in names and item["port"] in ports]
 
 
+def _unchecked() -> set[str]:
+    """Services whose owner switched the checks off everywhere; nobody wants to hear about them."""
+    tables = applied.tables()
+    checks: dict[int, list[bool]] = {}
+    for server in tables.get("servers", []):
+        if server["enabled"]:
+            checks.setdefault(server["backend_id"], []).append(bool(server.get("check", True)))
+    return {
+        row["name"] for row in tables.get("backends", []) if row["id"] in checks and not any(checks[row["id"]])
+    } | {
+        f"rpm_pt_tls_{row['id']}" for row in tables.get("passthrough_routes", []) if not row.get("health_check", True)
+    }
+
+
 class SiteWatch:
     def __init__(self) -> None:
         self.sites: dict[str, dict] = {}
@@ -157,7 +171,8 @@ class SiteWatch:
         if not serving and not (collector.snapshot.get("ts") and applied.tables()):
             return
         with SessionLocal() as db:
-            items = _only_applied(sitecheck.targets(db))
+            unchecked = _unchecked()
+            items = [item for item in _only_applied(sitecheck.targets(db)) if item["backend"] not in unchecked]
             results = sitecheck.check_all(items)
             # What is only prepared does not silence anything yet.
             services = applied.tables().get("backends")
