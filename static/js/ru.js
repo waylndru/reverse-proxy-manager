@@ -130,7 +130,7 @@ export default {
   "{service} has no servers": "У {service} нет серверов",
   "Requests to it end with error 503.": "Запросы к нему заканчиваются ошибкой 503.",
   "{service} is not checked": "{service} не проверяется",
-  "{engine} will keep sending requests even if it stops.": "{engine} будет слать запросы, даже если он остановится.",
+  "{engine} will keep sending requests even if it stops, and you will not be told.": "{engine} будет слать запросы, даже если он остановится, и уведомления об этом не придёт.",
   "The certificate for {domain} has expired": "Сертификат {domain} истёк",
   "Browsers refuse to open these sites.": "Браузеры не открывают эти сайты.",
   "Statistics are open with admin / admin": "Статистика открыта с паролем admin / admin",

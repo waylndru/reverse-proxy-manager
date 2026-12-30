@@ -448,6 +448,24 @@ class SiteWatchTests(JournalFixture):
         self.check(0, 0, ok=False)
         self.assertEqual(self.watch.sites, {})
 
+    def test_a_service_without_checks_is_left_alone(self):
+        self.tables["backends"] = [{"id": 1, "name": "shop"}]
+        self.tables["servers"] = [{**server, "check": index == 0} for index, server in enumerate(self.SERVERS)]
+        self.assertEqual(self.check(0, 0), ["site_down"])  # one server is still checked
+        self.tables["servers"][0]["enabled"] = 0
+        with patch.object(watch.journal, "store_minute") as store:
+            self.assertEqual(self.check(0, 0, 200, 0, 0), ["site_down"])
+        store.assert_not_called()
+        self.assertEqual((self.watch.sites, self.watch.trouble), ({}, {}))
+        self.tables["servers"] = []  # they may be in the extra directives
+        self.assertEqual(self.check(200), ["site_down", "site_up"])
+
+    def test_a_passthrough_route_without_checks_is_left_alone(self):
+        for check, expected in ((False, {"rpm_pt_tls_3"}), (True, set())):
+            route = {"id": 3, "domains": ["a.example.com"], "health_check": check}
+            with patch.object(watch.applied, "tables", return_value={"passthrough_routes": [route]}):
+                self.assertEqual(watch._unchecked(), expected)
+
     def test_a_restart_does_not_repeat_the_message(self):
         self.check((0, 301), (0, 301), ports=(443, 80))
         self.watch = watch.SiteWatch()
